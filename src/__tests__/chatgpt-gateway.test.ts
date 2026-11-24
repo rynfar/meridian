@@ -1020,6 +1020,70 @@ describe("owned mode signs its own seats in", () => {
     }
   })
 
+  it("lists the waiting redirect listener for a relay and finishes the sign-in through /callback/<id>", async () => {
+    const proxy = await server("owned")
+    await proxy.chatGpt!.acquire()
+    const previousKey = process.env.MERIDIAN_API_KEY
+    try {
+      const key = "relay-test-api-key"
+      process.env.MERIDIAN_API_KEY = key
+      const listingPath = "/profiles/chatgpt/connect/callbacks"
+      const keyHeaders = { "x-api-key": key }
+      const get = (path: string, headers: Record<string, string> = {}) => proxy.app.fetch(new Request(`http://localhost${path}`, { headers }))
+      const listCallbacks = async () => {
+        const res = await get(listingPath, keyHeaders)
+        expect(res.status).toBe(200)
+        expect(res.headers.get("cache-control")).toBe("no-store")
+        return (await res.json() as { callbacks: Array<{ id: string; path: string; redirect: { port: number }; localListener: boolean }> }).callbacks
+      }
+      expect(await listCallbacks()).toEqual([])
+
+      const startedResponse = await proxy.app.fetch(new Request("http://localhost/profiles/chatgpt/connect/start", {
+        method: "POST", headers: { ...keyHeaders, "content-type": "application/json" }, body: "{}",
+      }))
+      expect(startedResponse.status).toBe(200)
+      const started = await startedResponse.json() as { connectId: string; authorizeUrl: string }
+      const state = new URL(started.authorizeUrl).searchParams.get("state")!
+      const listed = await listCallbacks()
+      expect(listed).toHaveLength(1)
+      expect(listed[0]).toMatchObject({ path: `/callback/${listed[0]!.id}`, redirect: { port: 1455 }, localListener: false })
+      expect(JSON.stringify(listed)).not.toContain(state)
+
+      expect((await get(listingPath)).status).toBe(401)
+      const login = await proxy.app.fetch(new Request("http://localhost/login", {
+        method: "POST", headers: { origin: "http://localhost" }, body: new URLSearchParams({ key }),
+      }))
+      expect(login.status).toBe(302)
+      const cookie = login.headers.get("set-cookie")?.split(";", 1)[0]
+      if (!cookie) throw new Error("Admin login did not set a session cookie")
+      const browserListing = await get(listingPath, { cookie, origin: "http://localhost" })
+      expect(browserListing.status).toBe(200)
+      expect(await browserListing.json()).toEqual({ callbacks: listed })
+      expect((await get(listingPath, { cookie, origin: "https://elsewhere.example" })).status).toBe(403)
+
+      const unknown = await get(`/callback/not-an-id/auth/callback?code=one-time&state=${state}`)
+      expect(unknown.status).toBe(404)
+      expect(codeExchanges).toBe(0)
+
+      const relayed = await get(`${listed[0]!.path}/auth/callback?code=one-time&state=${state}`)
+      expect(relayed.status).toBe(200)
+      expect(relayed.headers.get("cache-control")).toBe("no-store")
+      expect(await relayed.text()).toContain("is connected to Meridian")
+      expect(codeExchanges).toBe(1)
+      const status = await (await get(`/profiles/chatgpt/connect/status?connectId=${started.connectId}`, keyHeaders)).json()
+      expect(status).toMatchObject({ status: "completed", accountUserId: "user-9__workspace-9" })
+
+      expect(await listCallbacks()).toEqual([])
+      const replay = await get(`${listed[0]!.path}/auth/callback?code=again&state=${state}`)
+      expect(replay.status).toBe(404)
+      expect(codeExchanges).toBe(1)
+    } finally {
+      if (previousKey === undefined) delete process.env.MERIDIAN_API_KEY
+      else process.env.MERIDIAN_API_KEY = previousKey
+      proxy.chatGpt!.release()
+    }
+  })
+
   it("signs a seat in by device code under the name typed for it, keeping the derived id as an alias", async () => {
     const seatId = "user-9__workspace-9"
     const firstPoll = Promise.withResolvers<void>()

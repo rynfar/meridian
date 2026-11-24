@@ -228,7 +228,20 @@ describe("auth audit: every registered prefix is protected when MERIDIAN_API_KEY
   // a sign-in page that required being signed in would be unreachable. Both require
   // same-origin headers on POST, mint/clear cookies only for admin routes, and
   // disclose nothing.
-  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/login", "/logout"])
+  //
+  // The review for `/callback/:id/*`:
+  //
+  //   what it is      the same OAuth redirect, relayed from the browser's
+  //                   machine to a loopback listener that only exists on this
+  //                   one (oauthCallbacks.ts). The relay learned the id from
+  //                   GET /profiles/chatgpt/connect/callbacks (same-origin,
+  //                   and admin-auth gated when a key is configured).
+  //   why not gated   it is still a browser redirect, with no API key.
+  //   what guards it  the 128-bit id exists only while a sign-in waits and is
+  //                   a 404 otherwise; behind it the provider's `state` must
+  //                   match a waiting sign-in and the code needs the PKCE
+  //                   verifier held in this process.
+  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/callback/x/*", "/login", "/logout"])
 
   it("rejects unauthenticated requests to every non-public route prefix", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
