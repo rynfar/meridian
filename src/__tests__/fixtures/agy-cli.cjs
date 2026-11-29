@@ -220,7 +220,7 @@ async function main(inputPrompt) {
     if (prompt.includes('STEERING')) {
       const followup = JSON.parse(results[0].content[0].text).meridian_client_followup
       answer = JSON.stringify(followup)
-    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + ((value) => typeof value === 'string' ? value : value.map(b => b.text).join(''))(JSON.parse(result.content[0].text).meridian_client_result)).join('|')
+    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + mcpValue(result)).join('|')
   }
   if (prompt.includes('NATIVE_SECOND')) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
@@ -233,6 +233,23 @@ async function main(inputPrompt) {
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })
   if (prompt.includes('BAD_EXIT')) process.exitCode = 1
   if (prompt.includes('LINGER')) setInterval(() => {}, 1000)
+}
+// agy 1.5.17 spills MCP text above ~10 KB to a harness file the model cannot read.
+function mcpValue(result) {
+  const text = result.content[0].text
+  const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)
+  if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
+  const envelope = JSON.parse(text)
+  if (envelope.meridian_client_result_file) {
+    const path = envelope.meridian_client_result_file
+    for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+      const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
+    }
+    return readFileSync(path, 'utf8')
+  }
+  const value = envelope.meridian_client_result
+  return typeof value === 'string' ? value : value.map(b => b.text).join('')
 }
 async function run() {
   if (!args.includes('--input-format')) return main()

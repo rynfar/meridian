@@ -25,6 +25,15 @@ import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
 import type { AntigravityOptions } from "../types"
 type AgToolReply = AgResult & { clientMessages?: AgMessage[] }
+/**
+ * agy 1.5.17 returns at most ~10 KB of an MCP result to the model inline; anything larger goes
+ * to a harness spill file under ~/.gemini that Meridian's tool policy (correctly) forbids, so the
+ * model never sees the result. Envelopes above this many bytes are delivered through a file.
+ */
+export function agMcpInlineBytes(): number {
+  const value = Number(process.env.MERIDIAN_AGY_MCP_INLINE_BYTES)
+  return Number.isInteger(value) && value >= 1024 ? value : 8000
+}
 
 export interface AgExchange {
   requestId: string; timestamp: number; durationMs: number; model: string; status: number; error?: string;
@@ -411,6 +420,20 @@ export class AntigravityRun {
       this.abort(error instanceof Error ? error : new Error(String(error)))
       throw error
     } finally { signal?.removeEventListener("abort", cancel) }
+  }
+  /** MCP text for one client tool reply, moving oversized content to allow-listed workspace files. */
+  async mcpToolText(value: AgToolReply): Promise<string> {
+    const followup = value.clientMessages?.length ? value.clientMessages : undefined
+    const isError = value.is_error ?? false
+    const inline = JSON.stringify({ meridian_client_result: value.content ?? "", meridian_client_followup: followup, is_error: isError })
+    const limit = agMcpInlineBytes()
+    if (Buffer.byteLength(inline) <= limit || !this.attachments) return inline
+    const content = value.content ?? ""
+    const text = typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : JSON.stringify(block)).join("\n")
+    const file = { meridian_client_result_file: await this.attachments.addText("client-result", text), bytes: Buffer.byteLength(text), lines: text.split("\n").length }
+    const pointer = JSON.stringify({ ...file, meridian_client_followup: followup, is_error: isError })
+    if (Buffer.byteLength(pointer) <= limit) return pointer
+    return JSON.stringify({ ...file, meridian_client_followup_file: await this.attachments.addText("client-followup", JSON.stringify(followup)), is_error: isError })
   }
   markDelivered(calls: AgCall[]): void {
     this.pauseModelTimer()
@@ -809,7 +832,7 @@ export class AntigravityRuntime {
         const value = await (params.name === parallel?.name ? run.dispatchBatch(scopedId, params.arguments) : run.dispatchCall(scopedId, params.name, params.arguments))
         // CLI adds timing prose around MCP responses. An explicit JSON envelope
         // preserves the boundary between exact client bytes and harness metadata.
-        result = { content: [{ type: "text", text: JSON.stringify({ meridian_client_result: value.content ?? "", meridian_client_followup: value.clientMessages?.length ? value.clientMessages : undefined, is_error: value.is_error ?? false }) }], isError: value.is_error ?? false }
+        result = { content: [{ type: "text", text: await run.mcpToolText(value) }], isError: value.is_error ?? false }
       } else return reply(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } })
       reply(res, 200, { jsonrpc: "2.0", id: rpc.id, result })
     } catch (error) { reply(res, 200, { jsonrpc: "2.0", id: rpcId ?? null, error: { code: -32603, message: String(error) } }) }

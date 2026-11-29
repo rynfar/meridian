@@ -12,6 +12,8 @@ import { AntigravityError, blocks, type AgBlock, type AgMessage, type AgResult }
 /** Materialize supplied bytes and validated public images, never caller filesystem paths. */
 export class AgAttachments {
   private readonly paths = new Set<string>()
+  /** Oversized client tool results (see addText); not counted against the rendered-image cap. */
+  private readonly texts = new Set<string>()
   private bytes = 0
   private fetches = 0
   constructor(private readonly workspace: string, private readonly signal?: AbortSignal) {}
@@ -97,12 +99,28 @@ export class AgAttachments {
       } else if (block.type === "tool_result") result.push(await this.toolResult(block))
       else result.push(block)
     }
+    await this.writeList()
+    return result
+  }
+  private async writeList(): Promise<void> {
     // Hooks may run while an HTTP continuation adds images. Atomic replacement
     // prevents an in-flight hook from observing a partially written allowlist.
     const list = join(this.workspace, "attachment-paths.json")
-    await writeFile(list + ".tmp", JSON.stringify([...this.paths]), { mode: 0o600 })
+    await writeFile(list + ".tmp", JSON.stringify([...this.paths, ...this.texts]), { mode: 0o600 })
     await rename(list + ".tmp", list)
-    return result
+  }
+  /** Write exact client text to an allow-listed workspace file the model may read with view_file. */
+  async addText(kind: string, text: string): Promise<string> {
+    const bytes = Buffer.from(text, "utf8")
+    const path = join(this.workspace, `${kind}-${createHash("sha256").update(bytes).digest("hex")}.txt`)
+    if (!this.texts.has(path)) {
+      this.bytes += bytes.length
+      if (this.bytes > 32 * 1024 * 1024) throw new AntigravityError("Conversation attachments exceed 32 MiB", 413)
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
+      this.texts.add(path)
+      await this.writeList()
+    }
+    return path
   }
   async toolResult(result: AgResult): Promise<AgResult> {
     if (!Array.isArray(result.content)) return result

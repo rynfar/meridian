@@ -230,6 +230,25 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]?.id, content: "corrected" }] }] })
     expect((await decode(response)).content[0]?.text).toBe("corrected")
   })
+  it("delivers tool results above agy's inline MCP limit through an allow-listed file", async () => {
+    {
+      const { send, runtime } = fixture()
+      runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "10000"
+      for (const content of ["small result", "large result line\n".repeat(4000) + "END-\u00e9-\u4e2d"]) {
+        const request = initial()
+        const first = await decode(await send(request))
+        const call = first.content.find((b: { type: string }) => b.type === "tool_use")!
+        const answer = await decode(await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] }] }))
+        expect(answer.content[0]!.text).toBe(content)
+      }
+      const blocksRequest = initial()
+      const first = await decode(await send(blocksRequest))
+      const call = first.content.find((b: { type: string }) => b.type === "tool_use")!
+      const parts = [{ type: "text", text: "a".repeat(9000) }, { type: "text", text: "b".repeat(9000) }]
+      const answer = await decode(await send({ ...blocksRequest, messages: [...blocksRequest.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: parts, is_error: true }] }] }))
+      expect(answer.content[0]!.text).toBe("FAILED:" + "a".repeat(9000) + "\n" + "b".repeat(9000))
+    }
+  })
   it("holds MCP until the matching HTTP tool result and preserves is_error", async () => {
     const { send, runtime } = fixture()
     const request = initial()
