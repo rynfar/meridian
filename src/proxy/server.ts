@@ -118,7 +118,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
-import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields } from "./tokenRefresh"
+import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields } from "./tokenRefresh"
 import { authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
@@ -563,10 +563,23 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
   // A profile adopted from a followed instance is that instance's to maintain;
   // its plan is re-read there.
   const adopted = new Set(adoptedProfiles().map(p => p.id))
+  const macosMaintainedKeys = usesMacosCredentialStore() ? new Set<string>() : undefined
+  let needsDefaultFallback = false
   for (const profile of profiles) {
     const resolved = resolveProfile(config.profiles, config.defaultProfile, profile.id)
     const store = credentialStoreForProfile(resolved)
-    if (store) await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => {})
+    if (store) {
+      if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
+      await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
+    } else if (macosMaintainedKeys && Object.keys(resolved.env).length === 0) {
+      needsDefaultFallback = true
+    }
+  }
+  if (macosMaintainedKeys && needsDefaultFallback) {
+    const store = createPlatformCredentialStore()
+    if (store.refreshKey === undefined || !macosMaintainedKeys.has(store.refreshKey)) {
+      await ensureFreshToken(store, undefined, true).catch(() => false)
+    }
   }
 }
 
@@ -13170,11 +13183,11 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     }
   })
 
-  // Background OAuth token refresh: keeps the refresh chain warm even when
-  // the proxy sits idle. Without it, an unused refresh token can be
-  // invalidated server-side after sitting unused for an extended period.
-  // Idempotent — re-calling start() on a hot-reload is a no-op.
-  startBackgroundRefresh()
+  // On macOS the profile sweep below already renews every reachable store.
+  // The process-wide timer would separately probe the bare Keychain item.
+  const credentialsReadOnly = isCredentialsReadOnly()
+  const useDefaultRefreshScheduler = !credentialsReadOnly && !usesMacosCredentialStore()
+  if (useDefaultRefreshScheduler) startBackgroundRefresh()
 
   // Logins, logouts and new logins found on disk, in the log and in the
   // persisted diagnostics, so a logout can be read against the deadline it fell
@@ -13188,10 +13201,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     claudeLog("auth.lifecycle", { profiles: ids, ...transition.event })
   })
 
-  // Profile-scoped OAuth token refresh: the default scheduler above only
-  // watches the default Claude credential store. Multi-profile credentials
-  // live under each profile's CLAUDE_CONFIG_DIR, so poll the discovered
-  // profile list and refresh any browser-login profile that is near expiry.
+  // Profile-scoped OAuth token refresh: poll the current profiles, including
+  // the implicit default when there are none, and renew tokens near expiry.
   //
   // Both timers below are skipped under MERIDIAN_CREDENTIALS_READONLY. The
   // refresh one obviously so. The keepalive is less obvious but no less
@@ -13199,9 +13210,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   // CLI against the profile's CLAUDE_CONFIG_DIR and so is the CLI's own
   // opportunity to rotate and rewrite the credential file — a write this
   // process cannot intercept, because it happens in a subprocess. Not arming
-  // the timer is the only way to prevent it. (startBackgroundRefresh above
-  // self-gates; see its own guard.)
-  const credentialsReadOnly = isCredentialsReadOnly()
+  // the timer is the only way to prevent it.
 
   const PROFILE_TOKEN_REFRESH_MS = 45_000
   let profileTokenRefreshInterval: ReturnType<typeof setInterval> | undefined
@@ -13255,7 +13264,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         const chatGptRenewalStopped = chatGptRenewal?.stop()
         stopFollowPolling()
         stopFollowUsagePolling()
-        stopBackgroundRefresh()
+        if (useDefaultRefreshScheduler) stopBackgroundRefresh()
         stopAuthLifecycleLog()
         stopUpdateCheck()
 

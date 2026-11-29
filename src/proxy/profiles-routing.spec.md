@@ -262,6 +262,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   log. A profile without an override is cached under its own id, which the
   default-context refresh never served, so the keepalive skips it and requests
   refresh it.
+- **On macOS only the per-server profile sweep schedules OAuth token maintenance.** It runs at startup and every 45 seconds, resolves the current profiles on each pass, and renews access tokens within five minutes of expiry. It includes the default Keychain item when there are no profiles, a Claude subscription profile uses that item, or an `api` or `oauth-token` profile has no resolved environment overrides and falls back to the default Claude context. Fallback profiles share one default check and do not add another when a subscription profile already checks that item. This replaces the separate process-wide timer on macOS, not the `claude auth status` keepalive. File-backed scheduling is unchanged.
 - **Banked resets are explicit-only** (owner-approved 2026-10-26, #1429).
   `GET /v1/usage/quota/all` lists each Claude profile's grants; only
   `POST /v1/usage/quota/reset` with an explicit `profile`, `grantId` and
