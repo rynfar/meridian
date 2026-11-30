@@ -576,17 +576,43 @@ describe("stops Meridian decides on still replay", () => {
   }
 
   it("after the session-turn watchdog", async () => {
-    process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = "300"
+    const holdMs = 300
+    process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = String(holdMs)
     const proxy = app()
     const key = `stop-watchdog-${crypto.randomUUID()}`
-    const reader = await exposeSecondTurn(proxy, key)
-    while (!(await reader.read()).done) { /* the watchdog ends the stream */ }
-    await settle()
+    const schedule = globalThis.setTimeout
+    const watchdogs: Array<{ readonly fire: () => void; readonly timer: ReturnType<typeof setTimeout> }> = []
+    const captureWatchdog = <Args extends unknown[]>(callback: (...args: Args) => void, delay?: number, ...args: Args) => {
+      if (delay !== holdMs) return schedule(callback, delay, ...args)
+      // Keep a real timer handle for teardown, but let client exposure, not the clock, fire the watchdog.
+      const timer = schedule(() => undefined, delay)
+      watchdogs.push({ fire: () => callback(...args), timer })
+      return timer
+    }
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+      Object.assign(captureWatchdog, { __promisify__: schedule.__promisify__ }),
+    )
+    try {
+      const reader = await exposeSecondTurn(proxy, key)
+      expect(watchdogs).toHaveLength(2)
+      const interruptedWatchdog = watchdogs.at(-1)
+      if (!interruptedWatchdog) throw new Error("The interrupted turn did not arm a watchdog")
+      interruptedWatchdog.fire()
+      while (!(await reader.read()).done) { /* the watchdog ends the stream */ }
 
-    const after = await proxy.fetch(strict(key, [...FIRST_TURN, NEXT_USER, THIRD_USER], false))
-    expect(after.status).toBe(200)
-    await after.json()
-    expect(calls[2]!.resume).toBeUndefined()
+      const [opening, interrupted] = calls
+      expect(opening?.sessionId).toBeDefined()
+      expect(interrupted?.resume).toBe(opening?.sessionId)
+      const after = await proxy.fetch(strict(key, [...FIRST_TURN, NEXT_USER, THIRD_USER], false))
+      expect(after.status).toBe(200)
+      await after.json()
+      const replay = calls[2]
+      if (!replay) throw new Error("The follow-up did not reach the SDK")
+      expect(replay.resume).toBeUndefined()
+    } finally {
+      timerSpy.mockRestore()
+      for (const { timer } of watchdogs) clearTimeout(timer)
+    }
   })
 
   it("after a forced shutdown that lands right after the client's own stop", async () => {
