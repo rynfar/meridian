@@ -90,6 +90,12 @@ what the conversation said, so the process continues. Only the comparison
 trims; the history Meridian keeps, renders and replays is unchanged. Inner
 whitespace, user and system text, tool calls and tool results stay exact.
 
+Durable answers, native session prefixes and interrupted retry permits written
+before normalization remain readable through an exact lookup with the previous
+key. New records use the normalized key. Exact unfinished request guards are
+still recognized as uncertain after an upgrade, and using a retry permit
+clears both key forms for the request. The original scopes and expiry apply.
+
 ## Input and context budgets
 
 Keep the existing byte guard and apply a separate estimated token guard to

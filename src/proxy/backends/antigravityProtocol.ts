@@ -285,6 +285,10 @@ export function stable(value: unknown): string {
   if (value && typeof value === "object") return "{" + Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, val]) => JSON.stringify(key) + ":" + stable(val)).join(",") + "}"
   return JSON.stringify(value) ?? "null"
 }
+/** Previous identity retained for exact lookups of records written before normalization. */
+export function exactHistoryKey(messages: AgMessage[]): string {
+  return stable(messages.map(message => ({ role: message.role, content: blocks(message) })))
+}
 /** Conversation identity for continuation and reuse. Boundary whitespace of
  *  assistant text is not part of it; see the backend SPEC, *History identity*. */
 export function historyKey(messages: AgMessage[]): string {
