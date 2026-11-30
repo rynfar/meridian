@@ -114,8 +114,11 @@ This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
 A separate estimated context budget reserves output space and uses submitted
 inputs, observed output and reported input usage. Reused processes take only
-new messages or results. When a new user continuation would exceed the budget,
-retire the cached process and start a bounded fresh replay. Do not partially
+new messages or results. A user message sent to a reused or restored
+conversation describes the JSON as the new input and directs the backend to
+use earlier answers and completed tool calls from the same conversation. The
+warm admission estimate includes this prompt text. When a continuation would
+exceed the budget, retire the cached process and start a bounded fresh replay. Do not partially
 resolve an oversized client tool batch.
 
 Cold replay defaults to one bounded input. It retains the latest user request
