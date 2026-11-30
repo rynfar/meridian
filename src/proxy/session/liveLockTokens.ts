@@ -1,20 +1,27 @@
+import { randomUUID } from "node:crypto"
 import { captureProcessIncarnation, type ProcessIncarnation } from "./processIncarnation"
 
 /**
  * Owner tokens of the locks and recovery claims an operation in this process
  * is taking or holding: cross-process turn locks, the session-lifecycle lock,
  * the session-store lock and their recovery claims. A lock or claim stamped
- * with this process's exact incarnation whose token is not here was left
- * behind by a release that failed, so it is abandoned, not live. Kept on
- * `globalThis` so a second copy of this module in the same process shares it
- * instead of reading the other copy's live locks as abandoned.
+ * with this process's incarnation and this registry's identifier belongs to
+ * this registry. If its token is absent, its operation has ended. Copies of
+ * this module in one JavaScript context share the registry through
+ * `globalThis`. A worker or another context with the same PID has its own
+ * registry and cannot release a lock held by this one.
  *
  * Hold a token before its lock or claim can be published, and drop it once
  * the release attempt is over, whatever its outcome.
  */
 const LIVE_LOCK_TOKENS: unique symbol = Symbol.for("meridian.session.liveLockTokens")
-const lockTokenRegistry = globalThis as typeof globalThis & { [LIVE_LOCK_TOKENS]?: Set<string> }
-const liveLockTokens = lockTokenRegistry[LIVE_LOCK_TOKENS] ??= new Set<string>()
+const registries = globalThis as typeof globalThis & {
+  [LIVE_LOCK_TOKENS]?: { id: string, held: Set<string> }
+}
+const registry = registries[LIVE_LOCK_TOKENS] ??= { id: randomUUID(), held: new Set<string>() }
+const liveLockTokens = registry.held
+
+export const lockRegistryId = registry.id
 
 /** The last delay repeats until the abandoned lock is gone. */
 export const DEFAULT_RELEASE_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000, 60_000]
@@ -39,9 +46,9 @@ export function sameProcessIncarnation(left: ProcessIncarnation, right: ProcessI
     && left.startIdKind === right.startIdKind
 }
 
-/** A lock or claim this exact process published and no operation here holds. */
-export function abandonedBySelf(owner: { token: string, incarnation: ProcessIncarnation }): boolean {
-  if (liveLockTokens.has(owner.token)) return false
+/** A lock or claim this registry published and no operation here holds. */
+export function abandonedBySelf(owner: { token: string, incarnation: ProcessIncarnation, lockRegistryId?: string }): boolean {
+  if (owner.lockRegistryId !== lockRegistryId || liveLockTokens.has(owner.token)) return false
   const current = captureProcessIncarnation()
   return current !== undefined && sameProcessIncarnation(owner.incarnation, current)
 }

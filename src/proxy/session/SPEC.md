@@ -213,18 +213,19 @@ prove the owner dead, so every later turn on that conversation waited behind it
 until the proxy restarted.
 
 So a release that fails still ends the lease, and this process keeps the
-tokens of the leases it holds (`liveLockTokens.ts`). A lock stamped with this
-process's incarnation whose token is not among them is abandoned: an acquire in
-this process reclaims it at once through the normal recovery claim, with no
+tokens its registry holds (`liveLockTokens.ts`). A lock whose owner record
+matches the process incarnation and registry ID is abandoned if the registry
+no longer holds the token. An acquire in that context reclaims it at once through the normal recovery claim, with no
 staleness wait. This grants nothing a successful release would not have; the
 lease had already been released. A lease that is never released (the turn
 watchdog's abort, or the fence kept after a mandatory cleanup failure) still
 holds its token and is never reclaimed this way. The token is held from before
 the lock directory is published, so no acquire in this process can see a live
-lease's lock without its token. The token set lives on `globalThis`, so a
-second copy of the module in one process cannot read the other copy's live
-leases as abandoned. Worker threads have their own `globalThis`; none of them
-takes these locks.
+lease's lock without its token. Copies of the module in one context share
+the registry on `globalThis`. Each worker or other JavaScript context has a
+distinct registry ID even when it shares a PID. Reader contexts with different
+registry IDs, or older owner records without an ID, use the existing stale
+and dead-owner rules.
 
 Another process cannot prove the lock abandoned, so the owning process also
 keeps clearing it in the background (`releaseRetryDelaysMs`, whose last delay
@@ -252,12 +253,12 @@ turn) now follow the turn-lock rule, through the same token set:
 - The owner token is held from before the lock (or claim) can be published
   until its release attempt is over, whatever the outcome. A claim whose
   publication fails partway is dropped at once, since nothing then holds it.
-- A lock or claim stamped with this process's exact incarnation whose token is
-  not held is abandoned and is retired at once, without the staleness wait.
-  Another process's lock or claim is still retired only once stale and once
-  its owner is proven dead; for the lifecycle lock, an unparseable owner still
-  needs a lock that predates the current boot (#1548). The store lock still
-  fails closed without a parseable owner.
+- A lock or claim owned by this registry whose token is no longer held is
+  retired at once. Locks owned elsewhere still require staleness and a proven
+  dead owner. Recovery claims owned elsewhere still require a proven dead
+  owner. For the lifecycle lock, an unparseable owner still requires a lock
+  that predates the current boot (#1548). The store lock still fails closed
+  without a parseable owner.
 - A failed release of the lifecycle or async store lock is retried in the
   background on the same schedule as turn locks (1 s, 5 s, 30 s, then every
   60 s, `DEFAULT_RELEASE_RETRY_DELAYS_MS`), so other processes sharing the store
@@ -287,7 +288,7 @@ one: it writes the candidate completely before linking it. Stale recovery
 therefore reclaims an unparseable lock once its mtime predates the current
 boot (`predatesBoot` in `processIncarnation.ts`); one written during this boot
 still fails closed. A parseable lock is still recovered only from a proven
-dead owner, or from this process when its own release failed (above).
+dead owner, or from the same registry when its own release failed (above).
 
 Kept fsynced: recovery claims, since an unreadable claim would block recovery
 of its generation even after a reboot; `session-gc.json` and the store files;

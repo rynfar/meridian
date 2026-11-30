@@ -65,6 +65,7 @@ import {
   abandonedBySelf,
   dropLockToken,
   holdLockToken,
+  lockRegistryId,
   retryAbandonedLockRelease,
 } from "./session/liveLockTokens"
 import {
@@ -270,6 +271,7 @@ interface CanonicalStoreLockOwner {
   pid: number
   hostname: string
   token: string
+  lockRegistryId?: string
   incarnation: ProcessIncarnation
 }
 
@@ -291,6 +293,7 @@ function parseCanonicalStoreLockOwner(contents: string): CanonicalStoreLockOwner
       pid: owner.pid,
       hostname: owner.hostname,
       token: owner.token,
+      lockRegistryId: typeof owner.lockRegistryId === "string" ? owner.lockRegistryId : undefined,
       incarnation,
     }
   } catch {
@@ -545,6 +548,7 @@ async function acquireLock(lockPath: string, waitMs = getLockWaitMs(), staleMs =
     pid: process.pid,
     hostname: hostname(),
     token: ownerToken,
+    lockRegistryId,
     incarnation,
   })
   const deadline = performance.now() + waitMs
@@ -705,6 +709,7 @@ function acquireLegacyMaintenanceLockSync(lockPath: string, waitMs = getLockWait
     pid: process.pid,
     hostname: hostname(),
     token: ownerToken,
+    lockRegistryId,
     incarnation,
   })
   const deadline = performance.now() + waitMs

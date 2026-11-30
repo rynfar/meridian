@@ -14,6 +14,7 @@
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import { createHash } from "node:crypto"
+import { once } from "node:events"
 import * as fs from "node:fs"
 import {
   chmodSync,
@@ -30,8 +31,10 @@ import {
 import * as fsPromises from "node:fs/promises"
 import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
+import { Worker } from "node:worker_threads"
 import * as durable from "../proxy/session/durableFileSystem"
 import { CrossProcessTurnCoordinator } from "../proxy/session/crossProcessTurnCoordinator"
+import { lockRegistryId } from "../proxy/session/liveLockTokens"
 import { captureProcessIncarnation } from "../proxy/session/processIncarnation"
 import { getRecoveryClaimPath } from "../proxy/session/recoveryClaim"
 import {
@@ -98,6 +101,7 @@ function writeOwnRecoveryClaim(path: string, generation: string, token: string):
     version: 2,
     generation,
     token,
+    lockRegistryId,
     pid: process.pid,
     hostname: hostname(),
     createdAt: 1,
@@ -223,6 +227,29 @@ describe("session lifecycle lock", () => {
       release.resolve()
       syncSpy.mockRestore()
     }
+  })
+
+  it("never takes over a lifecycle lock held by a worker with the same process ID", async () => {
+    const storeDir = makeRoot("lifecycle-worker")
+    const lock = join(storeDir, "session-gc.json.lock")
+    const gate = new Int32Array(new SharedArrayBuffer(4))
+    const worker = new Worker(new URL("./fixtures/lifecycle-lock-worker.ts", import.meta.url), {
+      workerData: { storeDir, release: gate.buffer },
+    })
+    const exit = new Promise<number>((resolve) => worker.once("exit", resolve))
+    try {
+      const [holder] = await once(worker, "message", { signal: AbortSignal.timeout(4_000) })
+      expect(holder).toEqual({ pid: process.pid })
+      const before = readFileSync(lock, "utf8")
+      await expect(reconcile([], { storeDir, lockWaitMs: 80, lockRetryMs: 5 }))
+        .rejects.toBeInstanceOf(SessionLifecycleLockError)
+      expect(readFileSync(lock, "utf8")).toBe(before)
+    } finally {
+      Atomics.store(gate, 0, 1)
+      Atomics.notify(gate, 0)
+      expect(await exit).toBe(0)
+    }
+    expect(existsSync(lock)).toBe(false)
   })
 
   it("retires a recovery claim this process left behind", async () => {

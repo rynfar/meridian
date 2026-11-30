@@ -69,6 +69,7 @@ import {
   abandonedBySelf,
   dropLockToken,
   holdLockToken,
+  lockRegistryId,
   retryAbandonedLockRelease,
 } from "./session/liveLockTokens"
 import {
@@ -1435,7 +1436,7 @@ async function withSidecarLock<T>(
     const incarnation = captureProcessIncarnation()
     if (!incarnation) throw new SessionLifecycleLockError("cannot capture lock owner process incarnation")
     const ownerToken = randomUUID()
-    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: ownerToken, incarnation })
+    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: ownerToken, lockRegistryId, incarnation })
     const deadline = performance.now() + nonNegativeOption(options.lockWaitMs, DEFAULT_LOCK_WAIT_MS, "lockWaitMs")
     const retryMs = option(options.lockRetryMs, DEFAULT_LOCK_RETRY_MS, "lockRetryMs")
     const staleMs = option(options.lockStaleMs, DEFAULT_LOCK_STALE_MS, "lockStaleMs")
@@ -1518,6 +1519,7 @@ interface CanonicalLifecycleLockOwner {
   pid: number
   hostname: string
   token: string
+  lockRegistryId?: string
   incarnation: ProcessIncarnation
 }
 
@@ -1541,6 +1543,7 @@ function parseCanonicalLifecycleLockOwner(contents: string): CanonicalLifecycleL
       pid: owner.pid,
       hostname: owner.hostname,
       token: owner.token,
+      lockRegistryId: typeof owner.lockRegistryId === "string" ? owner.lockRegistryId : undefined,
       incarnation,
     }
   } catch {

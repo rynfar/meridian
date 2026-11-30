@@ -32,6 +32,7 @@ import {
   abandonedBySelf,
   dropLockToken,
   holdLockToken,
+  lockRegistryId,
 } from "./liveLockTokens"
 import {
   captureProcessIncarnation,
@@ -75,6 +76,7 @@ export interface CrossProcessTurnLease {
 
 interface OwnerRecord {
   token: string
+  lockRegistryId?: string
   pid: number
   hostname: string
   createdAt: number
@@ -550,6 +552,7 @@ export class CrossProcessTurnCoordinator {
     if (!incarnation) throw new Error("cannot capture turn-lock owner process incarnation")
     const owner: OwnerRecord = {
       token: randomUUID(),
+      lockRegistryId,
       pid: process.pid,
       hostname: hostname(),
       createdAt: Date.now(),
@@ -559,6 +562,7 @@ export class CrossProcessTurnCoordinator {
     holdLockToken(owner.token)
     const candidate = `${lockPath}.candidate-${process.pid}-${owner.token}`
     let published = false
+    let acquired = false
     try {
       await mkdir(candidate, { mode: 0o700 })
       await writeFile(join(candidate, OWNER_FILE), JSON.stringify(owner), {
@@ -581,12 +585,12 @@ export class CrossProcessTurnCoordinator {
         throw error
       }
 
-      return this.createLease(lockPath, owner, Date.now() - arrivedAt)
+      const lease = this.createLease(lockPath, owner, Date.now() - arrivedAt)
+      acquired = true
+      return lease
     } finally {
-      if (!published) {
-        dropLockToken(owner.token)
-        await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
-      }
+      if (!acquired) dropLockToken(owner.token)
+      if (!published) await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 

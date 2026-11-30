@@ -12,6 +12,7 @@ import {
   abandonedBySelf,
   dropLockToken,
   holdLockToken,
+  lockRegistryId,
   lockTokenIsHeld,
 } from "../proxy/session/liveLockTokens"
 import { captureProcessIncarnation, type ProcessIncarnation } from "../proxy/session/processIncarnation"
@@ -33,28 +34,31 @@ afterEach(() => {
 
 describe("live lock tokens", () => {
   it("are shared through globalThis by every copy of the module", () => {
-    const registry = (globalThis as typeof globalThis & Record<symbol, Set<string> | undefined>)[Symbol.for("meridian.session.liveLockTokens")]
+    const registry = (globalThis as typeof globalThis & Record<symbol, { id: string, held: Set<string> } | undefined>)[Symbol.for("meridian.session.liveLockTokens")]
+    expect(registry?.id).toBe(lockRegistryId)
     holdLockToken("shared-token")
     try {
-      expect(registry?.has("shared-token")).toBe(true)
+      expect(registry?.held.has("shared-token")).toBe(true)
     } finally {
       dropLockToken("shared-token")
     }
-    expect(registry?.has("shared-token")).toBe(false)
+    expect(registry?.held.has("shared-token")).toBe(false)
   })
 
-  it("only this exact incarnation can abandon a lock by itself", () => {
+  it("only the owning registry can abandon a lock in this exact incarnation", () => {
     const current = captureProcessIncarnation()
     if (!current) throw new Error("test process incarnation unavailable")
-    expect(abandonedBySelf({ token: "not-held", incarnation: current })).toBe(true)
+    expect(abandonedBySelf({ token: "not-held", incarnation: current, lockRegistryId })).toBe(true)
+    expect(abandonedBySelf({ token: "legacy", incarnation: current })).toBe(false)
+    expect(abandonedBySelf({ token: "other-context", incarnation: current, lockRegistryId: "other" })).toBe(false)
     holdLockToken("held")
     try {
-      expect(abandonedBySelf({ token: "held", incarnation: current })).toBe(false)
+      expect(abandonedBySelf({ token: "held", incarnation: current, lockRegistryId })).toBe(false)
     } finally {
       dropLockToken("held")
     }
-    expect(abandonedBySelf({ token: "other-start", incarnation: { ...current, startId: `${current.startId}-other` } })).toBe(false)
-    expect(abandonedBySelf({ token: "other-pid", incarnation: { ...current, pid: current.pid + 1 } })).toBe(false)
+    expect(abandonedBySelf({ token: "other-start", lockRegistryId, incarnation: { ...current, startId: `${current.startId}-other` } })).toBe(false)
+    expect(abandonedBySelf({ token: "other-pid", lockRegistryId, incarnation: { ...current, pid: current.pid + 1 } })).toBe(false)
   })
 
   it("are held across the store lock's async publication and release, then dropped", async () => {
