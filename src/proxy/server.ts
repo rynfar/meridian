@@ -12260,7 +12260,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // the codex adapter is selected (forces passthrough; preset OFF).
   // See src/proxy/openaiResponses.ts for the translation logic.
   const handleResponsesClaude = (c: Context) => withTranslatedAdmission(c, "openai", async (owner, token) => {
-    const rawBody = await c.req.json() as ResponsesRequest
+    let rawBody: ResponsesRequest
+    try {
+      rawBody = await c.req.json<ResponsesRequest>()
+    } catch (error) {
+      if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return cancelledResponse("openai")
+      }
+      if (!(error instanceof SyntaxError)) throw error
+      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be valid JSON"), 400)
+    }
     const refused = admissionRefusal(owner, "openai")
     if (refused) return refused
     const anthropicBody = translateResponsesToAnthropic(rawBody)
