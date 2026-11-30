@@ -177,10 +177,12 @@ same session. [Evidence](docs/maintenance/evidence/omp-side-call-regrouped-20261
 `node scripts/e2e-omp-side-call-in-flight.mjs --omp=<omp> --agent-dir=<dir>
 --log=<meridian log> [--model=opus] [--expect=fork|replay]` covers side calls
 sent while a turn is in flight, as omp's completion probes and `/btw` are. Same
-setup. After a first turn, `omp -c` runs a turn that calls one `sleep` tool and
-then writes a paragraph; the hook sends side call A when the tool starts (omp
-fills in `No result provided` for it) and side call B once the reply after the
-tool has streamed some text. With `fork` it asserts A is
+setup. After a first turn, `omp -c --mode=rpc` runs a turn that calls one
+`sleep` tool and then writes a paragraph. The hook sends side call A when the
+tool starts (omp fills in `No result provided` for it) and side call B once the
+reply after the tool has streamed some text. The harness keeps RPC open until
+the main turn ends and both side calls return completed answers. With `fork`
+it asserts A is
 `auxiliary=fork:checkpoint`, B `auxiliary=fork:in-flight` (with `checkpoint+`
 while the turn has not published yet), both read more cache than they write,
 and the next turn continues right after the hooked turn. `replay` asserts both

@@ -9,7 +9,7 @@
  * `runEphemeralTurn` from a scratch hook at two points of a resumed turn:
  *
  *   1. omp -p: the first turn, which stores the conversation's SDK session.
- *   2. omp -c with the hook: a turn that runs one bash tool and then writes a
+ *   2. Headless omp RPC with the hook: a resumed turn that runs one bash tool and then writes a
  *      short reply. When the tool starts, the hook sends side call A: the
  *      stored session waits on that tool call and omp fills in a result for
  *      it (`auxiliary=fork:checkpoint`). When the reply after the tool starts
@@ -34,11 +34,13 @@
  * `replay`: both are answered from a fresh replay (the behaviour before).
  */
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomBytes } from "node:crypto"
+import { createInterface } from "node:readline"
+import { setTimeout as delay } from "node:timers/promises"
 
 const arg = (name, fallback) => {
   const hit = process.argv.find(value => value.startsWith(`--${name}=`))
@@ -58,21 +60,28 @@ const marker = `MARKER_${randomBytes(4).toString("hex").toUpperCase()}`
 
 // Side call A when the tool starts, side call B when the reply after it
 // starts streaming. Neither is awaited inside the event, so the turn keeps
-// running while they are answered; agent_end waits for both before omp exits.
-// Each outcome goes to a file the harness checks: omp must get an answer.
+// running while they are answered. RPC keeps the client alive until both
+// side replies arrive and the main turn ends.
 const hook = join(root, "in-flight-hook.ts")
-const outcomes = join(root, "side-calls.jsonl")
-writeFileSync(hook, `import { appendFileSync } from "node:fs"
-const pending = []
-let toolSeen = false, toolDone = false, sentA = false, sentB = false
-const record = (label, outcome) => appendFileSync(${JSON.stringify(outcomes)}, JSON.stringify({ label, ...outcome }) + "\\n")
-const side = (ctx, label) => pending.push(
-  ctx.runEphemeralTurn({ promptText: "In three words, what is happening right now?" })
-    .then(r => record(label, { reply: r.replyText }))
-    .catch(e => record(label, { error: String(e) })))
+const outcomes = { A: join(root, "side-a.json"), B: join(root, "side-b.json") }
+writeFileSync(hook, `import { renameSync, writeFileSync } from "node:fs"
+const outcomes = ${JSON.stringify(outcomes)}
+let toolDone = false, sentA = false, sentB = false
+const record = (label, outcome) => {
+  const path = outcomes[label]
+  writeFileSync(path + ".tmp", JSON.stringify(outcome))
+  renameSync(path + ".tmp", path)
+}
+const side = (ctx, label) => {
+  void ctx.runEphemeralTurn({
+    promptText: "In three words, what is happening right now?",
+    signal: AbortSignal.timeout(90_000),
+  })
+    .then(r => record(label, { reply: r.replyText, stop: r.assistantMessage?.stopReason }))
+    .catch(e => record(label, { error: String(e) }))
+}
 export default function (pi) {
   pi.on("tool_execution_start", async (_event, ctx) => {
-    toolSeen = true
     if (sentA) return
     sentA = true
     side(ctx, "A")
@@ -87,20 +96,62 @@ export default function (pi) {
     sentB = true
     side(ctx, "B")
   })
-  pi.on("agent_end", async () => {
-    await Promise.all(pending)
-    console.error("SIDE_CALLS " + pending.length + " tool=" + toolSeen)
-  })
 }
 `)
 
-function turn(prompt, { resume, withHook }) {
-  const args = ["-p", "--no-extensions", ...(withHook ? [`--hook=${hook}`] : []),
-    "--session-dir", sessionDir, "--model", model, ...(resume ? ["-c"] : []), prompt]
+function turn(prompt, resume = false) {
+  const args = ["-p", "--no-extensions", "--session-dir", sessionDir, "--model", model,
+    ...(resume ? ["-c"] : []), prompt]
   return execFileSync(omp, args, {
     cwd: root, encoding: "utf8", timeout: 400_000, stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
   }).trim()
+}
+
+async function hookedTurn(prompt) {
+  const child = spawn(omp, ["--mode=rpc", "--no-ui", "--no-extensions", `--hook=${hook}`,
+    "--session-dir", sessionDir, "--model", model, "-c"], {
+    cwd: root, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+  })
+  let failure
+  let closed
+  const joined = new Promise(resolve => child.once("close", (code, signal) => {
+    closed = { code, signal }
+    resolve()
+  }))
+  child.once("error", error => { failure = error })
+  child.stdin.once("error", error => { failure = error })
+  let response
+  let finished = false
+  const lines = createInterface({ input: child.stdout })
+  lines.on("line", line => {
+    try {
+      const event = JSON.parse(line)
+      if (event.type === "response" && event.id === "in-flight") response = event
+      if (event.type === "agent_end" && event.isTerminal !== false) finished = true
+    } catch (error) {
+      failure = new Error("Could not read Oh My Pi's RPC output", { cause: error })
+    }
+  })
+  try {
+    child.stdin.write(JSON.stringify({ type: "prompt", id: "in-flight", message: prompt }) + "\n")
+    const deadline = Date.now() + 180_000
+    while (Date.now() < deadline) {
+      if (failure) throw failure
+      assert(!closed, `Oh My Pi exited before its side replies (${JSON.stringify(closed)})`)
+      if (response) assert(response.success, "Oh My Pi rejected the RPC prompt")
+      if (finished && Object.values(outcomes).every(path => existsSync(path))) return
+      await delay(25)
+    }
+    throw Error(`RPC deadline: main ended=${finished}, recorded sides=${Object.entries(outcomes)
+      .filter(([, path]) => existsSync(path)).map(([label]) => label).join(",")}`)
+  } finally {
+    lines.close()
+    child.stdin.end()
+    const escalation = setTimeout(() => child.kill("SIGKILL"), 2_000)
+    try { await joined } finally { clearTimeout(escalation) }
+  }
 }
 
 const logLines = offset => readFileSync(logPath, "utf8").slice(offset).split("\n")
@@ -112,11 +163,10 @@ const requestId = line => line.match(/\[PROXY\] (\S+) /)?.[1]
 const brief = line => line.replace(/ sdkActive=\S+ sdkQueued=\S+/, "").replace(/ msgs=.*/, "")
 
 try {
-  turn(`The marker is ${marker}. Remember it and reply only ACK1.`, { resume: false, withHook: false })
+  turn(`The marker is ${marker}. Remember it and reply only ACK1.`)
 
   const start = readFileSync(logPath, "utf8").length
-  turn("Run the bash command `sleep 12 && echo slept` once, then reply with a paragraph of about 80 words on what `sleep` does.",
-    { resume: true, withHook: true })
+  await hookedTurn("Run the bash command `sleep 12 && echo slept` once, then reply with a paragraph of about 80 words on what `sleep` does.")
   const run = logLines(start)
   const requests = run.filter(isConversationRequest)
   const sides = requests.filter(isSide)
@@ -124,7 +174,7 @@ try {
   assert.equal(sides.length, 2, `expected two side calls, got ${sides.length}`)
 
   const before = readFileSync(logPath, "utf8").length
-  const answer = turn("What is the marker? Reply with the marker only.", { resume: true, withHook: false })
+  const answer = turn("What is the marker? Reply with the marker only.", true)
   const next = logLines(before).filter(isConversationRequest).at(-1)
   assert.ok(next, "no main omp request reached Meridian on the last turn")
 
@@ -147,10 +197,9 @@ try {
   console.log(JSON.stringify(report, null, 2))
 
   assert.match(answer, new RegExp(marker))
-  const replies = readFileSync(outcomes, "utf8").trim().split("\n").map(line => JSON.parse(line))
-  for (const label of ["A", "B"]) {
-    const outcome = replies.find(r => r.label === label)
-    assert.ok(outcome?.reply?.trim(), `side call ${label} gave omp no answer: ${JSON.stringify(outcome)}`)
+  for (const [label, path] of Object.entries(outcomes)) {
+    const outcome = JSON.parse(readFileSync(path, "utf8"))
+    assert(outcome.reply?.trim() && outcome.stop === "stop", `side call ${label} gave omp no completed answer: ${JSON.stringify(outcome)}`)
   }
   assert.match(next, / lineage=continuation /)
   const [a, b] = sides
