@@ -14,6 +14,7 @@ export class AgAttachments {
   private readonly paths = new Set<string>()
   /** Oversized client tool results (see addText); not counted against the rendered-image cap. */
   private readonly texts = new Set<string>()
+  private writeTail = Promise.resolve()
   private bytes = 0
   private fetches = 0
   constructor(private readonly workspace: string, private readonly signal?: AbortSignal) {}
@@ -99,10 +100,15 @@ export class AgAttachments {
       } else if (block.type === "tool_result") result.push(await this.toolResult(block))
       else result.push(block)
     }
-    await this.writeList()
+    await this.writeInOrder(() => this.replaceList())
     return result
   }
-  private async writeList(): Promise<void> {
+  private writeInOrder<T>(write: () => Promise<T>): Promise<T> {
+    const pending = this.writeTail.then(write)
+    this.writeTail = pending.then(() => undefined, () => undefined)
+    return pending
+  }
+  private async replaceList(): Promise<void> {
     // Hooks may run while an HTTP continuation adds images. Atomic replacement
     // prevents an in-flight hook from observing a partially written allowlist.
     const list = join(this.workspace, "attachment-paths.json")
@@ -113,14 +119,17 @@ export class AgAttachments {
   async addText(kind: string, text: string): Promise<string> {
     const bytes = Buffer.from(text, "utf8")
     const path = join(this.workspace, `${kind}-${createHash("sha256").update(bytes).digest("hex")}.txt`)
-    if (!this.texts.has(path)) {
-      this.bytes += bytes.length
-      if (this.bytes > 32 * 1024 * 1024) throw new AntigravityError("Conversation attachments exceed 32 MiB", 413)
-      await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
-      this.texts.add(path)
-      await this.writeList()
-    }
-    return path
+    return this.writeInOrder(async () => {
+      if (this.signal?.aborted) throw new AntigravityError("Attachment processing cancelled", 499)
+      if (!this.texts.has(path)) {
+        if (this.bytes + bytes.length > 32 * 1024 * 1024) throw new AntigravityError("Conversation attachments exceed 32 MiB", 413)
+        this.bytes += bytes.length
+        await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
+        this.texts.add(path)
+      }
+      await this.replaceList()
+      return path
+    })
   }
   async toolResult(result: AgResult): Promise<AgResult> {
     if (!Array.isArray(result.content)) return result

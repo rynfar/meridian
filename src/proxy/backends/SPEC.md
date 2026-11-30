@@ -44,6 +44,12 @@ belong to [`chatgpt-backend`](../chatgpt/SPEC.md).)
 - The native attachment viewer accepts only exact paths staged by Meridian.
   The hook checks `read_file` against `Path` and `view_file` against
   `AbsolutePath`. Both viewers are disabled during history priming.
+- Client tool results that exceed the inline MCP budget use exact files in the
+  active run's private workspace. Text stays text and structured blocks stay a
+  JSON array. Meridian publishes the allow-list before returning a file pointer.
+  Concurrent file publications are serialized per run and identical results
+  share one staged file. The existing attachment byte cap includes spilled
+  client result and followup files.
 - Client setup writes where the client itself reads: Pi's directory is resolved
   by the shared `piAgentDirectory()` (`PI_CODING_AGENT_DIR` with Pi's own `~`
   expansion), the same as `meridian setup --client pi`.

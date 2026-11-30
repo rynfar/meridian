@@ -246,7 +246,9 @@ function mcpValue(result) {
       const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
       if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
     }
-    return readFileSync(path, 'utf8')
+    const raw = readFileSync(path, 'utf8')
+    if (envelope.meridian_client_result_file_encoding !== 'json') return raw
+    return JSON.stringify(JSON.parse(raw))
   }
   const value = envelope.meridian_client_result
   return typeof value === 'string' ? value : value.map(b => b.text).join('')

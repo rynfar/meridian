@@ -429,8 +429,14 @@ export class AntigravityRun {
     const limit = agMcpInlineBytes()
     if (Buffer.byteLength(inline) <= limit || !this.attachments) return inline
     const content = value.content ?? ""
-    const text = typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : JSON.stringify(block)).join("\n")
-    const file = { meridian_client_result_file: await this.attachments.addText("client-result", text), bytes: Buffer.byteLength(text), lines: text.split("\n").length }
+    const structured = Array.isArray(content)
+    const text = structured ? JSON.stringify(content, null, 2) : content
+    const file = {
+      meridian_client_result_file: await this.attachments.addText("client-result", text),
+      ...(structured ? { meridian_client_result_file_encoding: "json" } : {}),
+      bytes: Buffer.byteLength(text),
+      lines: text.split("\n").length,
+    }
     const pointer = JSON.stringify({ ...file, meridian_client_followup: followup, is_error: isError })
     if (Buffer.byteLength(pointer) <= limit) return pointer
     return JSON.stringify({ ...file, meridian_client_followup_file: await this.attachments.addText("client-followup", JSON.stringify(followup)), is_error: isError })
