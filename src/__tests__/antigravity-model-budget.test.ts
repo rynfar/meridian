@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'bun:test'
+import { agContextBudget, agHistoryLimits } from '../proxy/backends/antigravityHistory'
+import { AntigravityRuntime } from '../proxy/backends/antigravityRuntime'
+
+describe('Antigravity per-model context budget', () => {
+  it('preserves the established budget and limits the measured GPT-OSS variant', () => {
+    expect(agContextBudget('gemini-4-neon-high')).toBe(480_000)
+    expect(agContextBudget('claude-opus-5-5-low')).toBe(480_000)
+    expect(agContextBudget('claude-sonnet-5-5-low')).toBe(480_000)
+    expect(agContextBudget('gpt-oss-120b-medium')).toBe(120_000)
+    expect(agContextBudget('gpt-oss-other')).toBe(480_000)
+    expect(agContextBudget('vendor-new-model')).toBe(480_000)
+  })
+
+  it('captures the explicit budget once for each runtime and applies it to every model', async () => {
+    const original = process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = '300000'
+    const runtime = new AntigravityRuntime()
+    try {
+      process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = '90000'
+      expect(runtime.historyLimits.contextBudget('claude-sonnet-5-5-low')).toBe(300_000)
+      expect(runtime.historyLimits.contextBudget('gpt-oss-120b-medium')).toBe(300_000)
+    } finally {
+      if (original === undefined) delete process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
+      else process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = original
+      await runtime.close()
+    }
+  })
+
+  it('preserves the range for the explicit override', () => {
+    expect(agHistoryLimits({}).contextBudget('gpt-oss-120b-medium')).toBe(120_000)
+    expect(agHistoryLimits({ MERIDIAN_AGY_MAX_CONTEXT_TOKENS: '300000' }).contextBudget('gpt-oss-120b-medium')).toBe(300_000)
+    expect(() => agHistoryLimits({ MERIDIAN_AGY_MAX_CONTEXT_TOKENS: '600000' })).toThrow()
+  })
+})
