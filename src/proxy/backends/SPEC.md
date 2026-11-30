@@ -121,6 +121,11 @@ warm admission estimate includes this prompt text. When a continuation would
 exceed the budget, retire the cached process and start a bounded fresh replay. Do not partially
 resolve an oversized client tool batch.
 
+`gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
+because agy reports a 131,072-token window. Other model IDs retain the
+480,000-token default. An explicit startup override applies across model
+IDs.
+
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
 dropping older completed units. The operator can opt into multi-step history
