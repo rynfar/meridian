@@ -42,6 +42,10 @@ Code: `src/proxy/session/`, plus `sessionStore.ts`, `sessionLifecycle.ts` and
   `recoveryClaim`).
 - JSON bookkeeping is the default; `MERIDIAN_BOOKKEEPING=sqlite` is explicit and
   a SQLite directory never falls back to JSON.
+- SQLite bootstrap inspection uses the bounded startup retry when a listed
+  retirement intent disappears, or either the public hardlink or the directory
+  listing changes before ownership can be established. A stable hardlink without
+  matching provenance still fails closed.
 - JSON durable mutations serialize per store path in invocation order and return
   promises. Callers await completion before reading their result or releasing
   publication ownership. Inputs are owned before the first yield, and the
