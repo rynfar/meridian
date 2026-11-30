@@ -478,6 +478,8 @@ interface CacheKeepaliveRegistration {
 interface PriorityAttemptExposure {
   committed: boolean
   reason?: string
+  /** Explicit local validation refusal before this hop reaches the SDK. */
+  rejectedBeforeSdk?: boolean
 }
 
 interface HandleMessagesOptions {
@@ -2200,6 +2202,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ? start
               : await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken, requestAbort, activeExposure)
             lastInner = inner
+            if (attemptOwnerToken && exposure.rejectedBeforeSdk && !isCancelled() && !(await settle("release"))) {
+              await enqueue(unavailableFrame())
+              return
+            }
             const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled })
             if (verdict.kind === "suppressed") {
               // Cancel BEFORE joining cleanup, then read the final exposure
@@ -2405,6 +2411,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     for (const [attempt, candidate] of options.candidateIds.entries()) {
       if (sharedQuota.has(candidate)) continue
       const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken)
+      const requestSignal = options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+      if (attemptOwnerToken && exposure.rejectedBeforeSdk && !requestSignal.aborted) {
+        if (!(await settleAttempt("release"))) return unavailableAttemptResponse()
+        return inner
+      }
       // A non-SSE answer is decided here and keeps its HTTP status. Once an
       // account streams, headers go out and the remaining candidates are
       // tried inside the stream.
@@ -3597,6 +3608,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
         const thinkingCompatibilityError = haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
         if (thinkingCompatibilityError) {
+          if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
           return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingCompatibilityError } }, 400)
         }
         const requestedDisplay = thinking && thinking.type !== "disabled" ? thinking.display : undefined

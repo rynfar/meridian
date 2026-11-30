@@ -61,6 +61,11 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   conversations drain back to a recovered preferred account
   (`priorityFailback: next-user-turn` additionally allows an attested human turn
   to fail back).
+- A durable priority attempt is released after an explicit Haiku thinking
+  validation rejection before SDK execution. The router settles the exact
+  claim before returning the validation error. The client can then correct
+  and retry the same attested turn. Other validation or runtime errors do
+  not by themselves authorize relinquishing the claim.
 - **`active+priority`** puts the manually active profile first and the priority
   order behind it, and the active profile **outranks** an existing session
   assignment: here the head moves only because a human or supervisor moved it,

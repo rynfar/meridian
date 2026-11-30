@@ -585,6 +585,38 @@ describe("priority routing", () => {
     }
   })
 
+  it.each([false, true])("releases a durable attempt after pre-SDK Haiku validation (stream=%s)", async stream => {
+    process.env.MERIDIAN_PRIORITY_FAILBACK = "next-user-turn"
+    const sessionId = "priority-haiku-validation"
+    const headers = trustedOpenCodeTurnHeaders(sessionId, "human-1")
+    const app = createTestApp()
+    const send = (disabled: boolean) => app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({
+        model: "claude-haiku-5-5",
+        max_tokens: 128,
+        stream,
+        messages: [{ role: "user", content: "Reply briefly." }],
+        ...(disabled ? { thinking: { type: "disabled" } } : {}),
+      }),
+    }))
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rejected = await send(true)
+      expect(rejected.status).toBe(400)
+      expect((await rejected.json()) as unknown).toMatchObject({
+        error: { type: "invalid_request_error", message: expect.stringContaining("cannot reliably honor thinking: disabled") },
+      })
+      expect(capturedSdkCalls).toHaveLength(0)
+    }
+    const corrected = await send(false)
+    expect(corrected.status).toBe(200)
+    await corrected.text()
+    expect(capturedSdkCalls).toHaveLength(1)
+    expect(durableRoute(sessionId).profileId).toBe("work")
+  })
+
   it("routes unpinned requests to the highest-priority profile", async () => {
     const app = createTestApp()
     const res = await post(app, {}, "priority routes preferred unique message")
