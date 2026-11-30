@@ -279,6 +279,68 @@ it("retries inspection when a bootstrap hardlink appears after directory enumera
   }
 })
 
+it("retries inspection when a listed alias links after the public inode snapshot", () => {
+  const guard = join(directory, MAINTENANCE_GUARD_FILENAME)
+  const temporary = `${guard}.tmp-${process.pid}-${randomUUID()}`
+  const owner = captureProcessIncarnation()
+  expect(owner).toBeDefined()
+  writeFileSync(temporary + ".owner.json", JSON.stringify(owner), { mode: 0o600 })
+  writeFileSync(temporary, "fixture", { mode: 0o600 })
+
+  const statPath = fs.lstatSync
+  let publishedAfterSnapshot = false
+  const stat = (...args: Parameters<typeof statPath>) => {
+    if (args[0] === temporary && !publishedAfterSnapshot) {
+      fs.linkSync(temporary, guard)
+      publishedAfterSnapshot = true
+    }
+    return Reflect.apply(statPath, fs, args)
+  }
+  const lstat = spyOn(fs, "lstatSync").mockImplementation(stat as typeof statPath)
+  try {
+    expect(() => bootstrapResidues(guard)).toThrow(BookkeepingBusyError)
+    expect(publishedAfterSnapshot).toBe(true)
+    expect(bootstrapResidues(guard)).toEqual([
+      { path: basename(temporary), kind: "bootstrap-alias", verdict: "live" },
+    ])
+  } finally {
+    lstat.mockRestore()
+  }
+})
+
+it("inspects safely when a bootstrap alias disappears before its stat", () => {
+  const guard = join(directory, MAINTENANCE_GUARD_FILENAME)
+  const temporary = `${guard}.tmp-${process.pid}-${randomUUID()}`
+  writeFileSync(temporary + ".owner.json", JSON.stringify(captureProcessIncarnation()), { mode: 0o600 })
+  writeFileSync(temporary, "fixture", { mode: 0o600 })
+  const statPath = fs.lstatSync
+  let unlinked = false
+  const stat = (...args: Parameters<typeof statPath>) => {
+    if (args[0] === temporary && !unlinked) {
+      unlinkSync(temporary)
+      unlinked = true
+    }
+    return Reflect.apply(statPath, fs, args)
+  }
+  const lstat = spyOn(fs, "lstatSync").mockImplementation(stat as typeof statPath)
+  try {
+    expect(() => bootstrapResidues(guard)).not.toThrow()
+    expect(unlinked).toBe(true)
+    expect(bootstrapResidues(guard)).toEqual([])
+  } finally {
+    lstat.mockRestore()
+  }
+})
+
+it("rejects a listed alias hardlinked to an inode other than the public guard", () => {
+  const guard = join(directory, MAINTENANCE_GUARD_FILENAME)
+  const temporary = `${guard}.tmp-${process.pid}-${randomUUID()}`
+  writeFileSync(temporary + ".owner.json", JSON.stringify(captureProcessIncarnation()), { mode: 0o600 })
+  writeFileSync(temporary, "fixture", { mode: 0o600 })
+  fs.linkSync(temporary, join(directory, "foreign-alias"))
+  expect(() => bootstrapResidues(guard)).toThrow("foreign bootstrap hardlink")
+})
+
 it("rejects a stable hardlink without a recorded bootstrap owner", () => {
   const guard = join(directory, MAINTENANCE_GUARD_FILENAME)
   const foreign = join(directory, "unrecorded-alias")
