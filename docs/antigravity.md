@@ -577,9 +577,10 @@ account credentials, and allow at most three redirects and 6 MiB per image.
 The existing 8 MiB request limit includes base64 bytes. Meridian validates the
 encoding and media signature, writes the supplied bytes into its private turn
 workspace, and replaces them with attachment references in the CLI prompt.
-Only exact generated attachment paths are allowed through `view_file`; no
-caller filesystem path is read by Meridian. Files disappear when the turn
-process exits. The CLI can retain its own conversation records as usual.
+Only exact generated attachment paths are allowed through the native viewer.
+agy 1.5 uses `read_file` with `Path`. Older viewer requests use `view_file`
+with `AbsolutePath`. Files disappear when the turn process exits. The CLI can
+retain its own conversation records as usual.
 Actual Pi/OpenCode attachment and read-tool flows have been verified with PNGs;
 other accepted formats still depend on the selected model's vision support.
 
