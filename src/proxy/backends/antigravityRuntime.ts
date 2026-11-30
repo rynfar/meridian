@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, assertAgStep, planAgHistory } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
@@ -579,14 +579,18 @@ export class AntigravityRuntime {
     this.interruptedJoins.set(key, joining)
     try { await joining } finally { this.interruptedJoins.delete(key) }
   }
-  private continuationKey(request: AgRequest): string {
-    return createHash("sha256").update(contractKey(request) + historyKey(request.messages) + stable(request.tool_choice)).digest("hex")
+  private continuationKey(request: AgRequest, history = historyKey): string {
+    return createHash("sha256").update(contractKey(request) + history(request.messages) + stable(request.tool_choice)).digest("hex")
   }
   canRetryContinuation(request: AgRequest): boolean {
     if (this.options.allowNativeBrowser || this.options.allowNativeSubagents) return false
     const key = this.continuationKey(request)
     for (const [id, expires] of this.interruptedContinuations) if (expires <= Date.now()) this.interruptedContinuations.delete(id)
-    return this.interruptedContinuations.has(key) || !!this.state?.get("interrupted-continuations", key, "")
+    if (this.interruptedContinuations.has(key)) return true
+    if (!this.state) return false
+    if (this.state.get("interrupted-continuations", key, "")) return true
+    const previous = this.continuationKey(request, exactHistoryKey)
+    return previous !== key && !!this.state.get("interrupted-continuations", previous, "")
   }
   rememberInterruptedContinuation(request: AgRequest): void {
     const key = this.continuationKey(request), expires = Date.now() + 30 * 60_000
@@ -597,7 +601,11 @@ export class AntigravityRuntime {
   }
   forgetInterruptedContinuation(request: AgRequest): void {
     const key = this.continuationKey(request)
-    this.state?.delete("interrupted-continuations", key, "")
+    if (this.state) {
+      this.state.delete("interrupted-continuations", key, "")
+      const previous = this.continuationKey(request, exactHistoryKey)
+      if (previous !== key) this.state.delete("interrupted-continuations", previous, "")
+    }
     this.interruptedContinuations.delete(key)
   }
   mcpUrl = ""
