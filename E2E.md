@@ -147,7 +147,8 @@ cache_read 16k, cache_write 46).
 real omp client against a running Meridian set up as for the regrouped-messages
 harness above. A scratch hook runs one side call through omp's own
 `runEphemeralTurn` (the path of its idle recap and composer predictions) after
-the first turn, then `omp -c` sends the second turn. With `fork` (the default)
+the first turn. The harness keeps omp running in headless RPC mode until the
+side reply is received, then `omp -c` sends the second turn. With `fork` (the default)
 it asserts the side call is served as `lineage=continuation … auxiliary=fork`,
 reads more cache than it writes, and that the second turn resumes the same
 session the side call forked. `auxiliary` asserts a fresh-replay side call,

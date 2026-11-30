@@ -8,8 +8,10 @@
  * own id, `<session>:side:<id>`, in `X-Claude-Code-Session-Id`. This harness
  * makes the real omp client run one through the same API from a scratch hook:
  *
- *   1. omp -p: the first turn; on `agent_end` the hook runs one side call.
- *   2. omp -c: the second turn, which must resume the stored SDK session.
+ *   1. Start omp in headless RPC mode and prompt the first turn. Its
+ *      `agent_end` hook requests a side call. Keep omp running until it receives
+ *      the reply.
+ *   2. Start a second omp with `-c`. It must resume the stored SDK session.
  *
  * Needs a running Meridian (a built tree on a spare port, with its own
  * MERIDIAN_CONFIG_DIR / MERIDIAN_SESSION_DIR) whose stdout+stderr go to
@@ -35,10 +37,12 @@
  * replayed as `auxiliary=replay:regrouped`, a reason later builds never log.
  */
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createInterface } from "node:readline"
+import { setTimeout as delay } from "node:timers/promises"
 import { randomBytes } from "node:crypto"
 
 const arg = (name, fallback) => {
@@ -61,15 +65,34 @@ const marker = `MARKER_${randomBytes(4).toString("hex").toUpperCase()}`
 // One side call through omp's own runEphemeralTurn, the path its idle recap
 // and composer predictions take, after the first turn's reply.
 const hook = join(root, "side-call-hook.ts")
-writeFileSync(hook, `let ran = false
+const outcomePath = join(root, "side-outcome.json")
+writeFileSync(hook, `import { renameSync, writeFileSync } from "node:fs"
+const outcome = ${JSON.stringify(outcomePath)}
+const record = result => {
+  writeFileSync(outcome + ".tmp", JSON.stringify(result))
+  renameSync(outcome + ".tmp", outcome)
+}
+let ran = false
 export default function (pi) {
-  pi.on("agent_end", async (_event, ctx) => {
+  pi.on("agent_end", (_event, ctx) => {
     if (ran) return
     ran = true
-    globalThis.__harnessSideCall = true
-    const { replyText } = await ctx.runEphemeralTurn({ promptText: "Summarise this session in three words." })
-      .finally(() => { globalThis.__harnessSideCall = false })
-    console.error("SIDE_CALL_REPLY " + JSON.stringify(replyText))
+    // Start after the handler exits so an ordinary recap is not tied to
+    // the lifecycle or timeout of the agent_end hook.
+    ctx.setTimeout(async () => {
+      globalThis.__harnessSideCall = true
+      try {
+        const result = await ctx.runEphemeralTurn({
+          promptText: "Summarise this session in three words.",
+          signal: AbortSignal.timeout(70_000),
+        })
+        record({ text: result.replyText, stop: result.assistantMessage?.stopReason })
+      } catch (error) {
+        record({ error: String(error) })
+      } finally {
+        globalThis.__harnessSideCall = false
+      }
+    }, 0)
   })
 }
 `)
@@ -91,14 +114,63 @@ writeFileSync(reminderHook, `export default function (pi) {
 }
 `)
 
-function turn(prompt, { resume, withHook }) {
-  const args = ["-p", "--no-extensions", ...(withHook ? [`--hook=${hook}`] : []),
-    ...(reminder ? [`--hook=${reminderHook}`] : []),
-    "--session-dir", sessionDir, "--model", model, ...(resume ? ["-c"] : []), prompt]
+function resumeTurn(prompt) {
+  const args = ["-p", "--no-extensions", ...(reminder ? [`--hook=${reminderHook}`] : []),
+    "--session-dir", sessionDir, "--model", model, "-c", prompt]
   return execFileSync(omp, args, {
     cwd: root, encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
   }).trim()
+}
+
+async function performFirstTurn(prompt) {
+  const args = ["--mode=rpc", "--no-ui", "--no-extensions", `--hook=${hook}`,
+    ...(reminder ? [`--hook=${reminderHook}`] : []), "--session-dir", sessionDir, "--model", model]
+  const child = spawn(omp, args, {
+    cwd: root, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+  })
+  let stop
+  let spawnError
+  const closed = new Promise(resolve => child.once("close", (code, signal) => {
+    stop = { code, signal }
+    resolve()
+  }))
+  child.once("error", error => { spawnError = error })
+  let promptResponse
+  let mainFinished = false
+  const lines = createInterface({ input: child.stdout })
+  lines.on("line", line => {
+    // RPC stdout carries one JSON object per line.
+    try {
+      const event = JSON.parse(line)
+      if (event.type === "response" && event.id === "first") promptResponse = event
+      if (event.type === "agent_end") mainFinished = true
+    } catch (error) {
+      spawnError = new Error("Could not read Oh My Pi's RPC output", { cause: error })
+    }
+  })
+  try {
+    child.stdin.write(JSON.stringify({ type: "prompt", id: "first", message: prompt }) + "\n")
+    const deadline = Date.now() + 90_000
+    while (Date.now() < deadline) {
+      if (spawnError) throw spawnError
+      assert(!stop, `Oh My Pi exited before the side reply (${JSON.stringify(stop)})`)
+      if (promptResponse) assert.equal(promptResponse.success, true, "Oh My Pi rejected the prompt")
+      if (mainFinished && existsSync(outcomePath)) break
+      await delay(25)
+    }
+    assert(mainFinished, "Oh My Pi did not finish its main turn")
+    assert(existsSync(outcomePath), "Oh My Pi did not finish its side call")
+    const outcome = JSON.parse(readFileSync(outcomePath, "utf8"))
+    assert(outcome.text?.trim() && outcome.stop === "stop", outcome.error ?? "Oh My Pi received no completed side reply")
+    console.log(JSON.stringify({ sideReply: { stop: outcome.stop, characters: outcome.text.trim().length } }))
+  } finally {
+    lines.close()
+    child.stdin.end()
+    const escalation = setTimeout(() => child.kill("SIGKILL"), 1_500)
+    try { await closed } finally { clearTimeout(escalation) }
+  }
 }
 
 // This run's Meridian log lines, from `offset` on.
@@ -110,13 +182,13 @@ const requestId = line => line.match(/\[PROXY\] (\S+) /)?.[1]
 
 try {
   const start = readFileSync(logPath, "utf8").length
-  turn(`The marker is ${marker}. Remember it and reply only ACK1.`, { resume: false, withHook: true })
+  await performFirstTurn(`The marker is ${marker}. Remember it and reply only ACK1.`)
   const firstTurn = logLines(start).filter(isConversationRequest)
   assert.equal(firstTurn.length, 2, "expected the first turn and one side call")
   const side = firstTurn[1]
 
   const before = readFileSync(logPath, "utf8").length
-  const answer = turn("What is the marker? Reply with the marker only.", { resume: true, withHook: false })
+  const answer = resumeTurn("What is the marker? Reply with the marker only.")
   const main = logLines(before).filter(isConversationRequest).at(-1)
   assert.ok(main, "no main omp request reached Meridian on the second turn")
 
