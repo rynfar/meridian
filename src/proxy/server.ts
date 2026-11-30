@@ -181,6 +181,7 @@ import { inspectExecutionHistory } from "./executionHistory"
 import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
+import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
 import { authKeepaliveTargets, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, type ResolvedProfile } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
@@ -2843,6 +2844,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("profile.pin_unknown", { requestId: requestMeta.requestId, profile: unknownPin })
           return unknownProfileResponse(unknownPin)
         }
+        const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
+        if (!cacheTtl.ok) {
+          claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
+          return invalidCacheTtlResponse()
+        }
         const body = options.body
         // #874: `max_tokens` is required on /v1/messages and is a hard cap on
         // output, but nothing on this path ever read it. Honour it through the
@@ -3279,9 +3285,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the lineage and also covers an auxiliary fork: the fork still reads
         // the conversation's cache (TTL is not part of a cache hit), and the
         // tail only it writes, which no later turn of the conversation reads,
-        // is written at the cheaper 5-minute rate.
-        const envOverrides = requestMeta.auxiliaryRequest
-          ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" }
+        // is written at the cheaper 5-minute rate. Other requests may also
+        // opt in to the same pin with x-meridian-cache-ttl.
+        const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
+        const envOverrides = cacheTtlEnv
+          ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
         // clientWorkingDirectory = the client's local path (may not exist here);
@@ -3818,66 +3826,26 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const advancedAcrossProcesses = arrivalRevision !== undefined
           ? arrivalRevision !== currentDurableRevision && !waitedOutOwnInterruption(arrivalRevision, interruptedClaim)
           : durableMappingAtTurn.status === "found"
-        // NOTE: agent-specific (claude-code, pi, opencode) — trailing system reminder: claude-cli's
-        // mid-conversation-system feature, Oh My Pi upgrading developer-origin notes to a
-        // mid-conversation `system` turn after tool results, and OpenCode 2 sending an instruction
-        // update (a changed AGENTS.md, a date rollover, an MCP or skill catalog change) as a native
-        // `system` update after tool results. Fresh replay already delivers the reminder as user
-        // text, so resuming only avoids rewriting the whole history cache. The opencode adapter is
-        // also the default for unrecognised clients: safety comes from the single echo of the
-        // exact pending tool IDs plus the validated stored history prefix, not from knowing
-        // the client. See allowTrailingSystemReminder.
-        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi" || adapterBase === "opencode"
-          ? { allowTrailingSystemReminder: true }
-          : undefined
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
         // (forksAuxiliaryRequests) has it read the conversation's lineage, to
-        // fork the conversation's session when the request adds nothing but
-        // the turn in flight and a side prompt (auxiliaryLineage). A legacy
-        // mapping without a transcript locator would need a durable write to
-        // attach one first, so it replays fresh instead.
+        // fork the conversation's session when it adds nothing but user text
+        // to a completed turn (auxiliaryLineage). A legacy mapping without a
+        // transcript locator would need a durable write to attach one first,
+        // so it replays fresh instead.
         const auxiliaryFork = independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
           ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
           : undefined
         const forkLineage = auxiliaryFork?.lineage
-        // The fork's SDK delta: what follows the stored session, without the
-        // reply still streaming when the side call started. The indices come
-        // from lineageMessages; a forking adapter keeps them aligned with the
-        // body (see forksAuxiliaryRequests).
-        const forkDelta = forkLineage?.type === "continuation"
-          ? (auxiliaryFork?.inFlight
-            ? [...(body.messages || []).slice(forkLineage.resumeFrom, auxiliaryFork.inFlight.from), ...(body.messages || []).slice(auxiliaryFork.inFlight.to)]
-            : (body.messages || []).slice(forkLineage.resumeFrom))
-          : undefined
-        // Over a pending tool checkpoint the fork resumes at the tool call, as
-        // the conversation's next turn does, so its delta must settle that
-        // batch the way the checkpoint resume below requires.
-        const forkPending = forkLineage?.type === "continuation" ? forkLineage.session.passthroughToolCallIds : undefined
-        const forkCheckpointDelta = forkPending?.length && forkDelta
-          ? coalesceCompleteToolResultContinuation(forkDelta, forkPending, trailingSystemReminderOptions)
-          : undefined
-        // A structured resume sends only user messages, so a system note
-        // before the last message would be lost; a fresh replay keeps it.
-        const forkLosesNote = forkDelta !== undefined && forkDelta.some((m: { content: unknown }) => hasMultimodalContent(m.content))
-          && forkDelta.slice(0, -1).some((m: { role: string }) => m.role === "system")
-        const forkRefusal = forkPending?.length && !forkCheckpointDelta ? "checkpoint-delta"
-          : forkLosesNote ? "structured-system-note"
-          : undefined
-        const auxiliaryResume = forkLineage?.type === "continuation" && !forkRefusal
+        const auxiliaryResume = forkLineage?.type === "continuation"
           && forkLineage.session.currentTranscript?.sessionId === forkLineage.session.claudeSessionId
           ? forkLineage
           : undefined
         // Why a forking adapter's side call replays fresh, for the request log.
         let auxiliaryRefusal: string | undefined = auxiliaryFork && !auxiliaryResume
-          ? auxiliaryFork.refusal ?? forkRefusal ?? "no-transcript-locator"
+          ? auxiliaryFork.refusal ?? "no-transcript-locator"
           : undefined
-        // What a fork had to bridge, for the request log: a pending tool
-        // checkpoint and the reply still in flight.
-        const auxiliaryForkShape = auxiliaryResume
-          ? [forkPending?.length ? "checkpoint" : "", auxiliaryFork?.inFlight ? "in-flight" : ""].filter(Boolean).join("+")
-          : ""
         let lineageResult: LineageResult = auxiliaryResume
           ?? (isIndependentSession
             ? { type: "diverged", reason: "independent-request" }
@@ -4001,8 +3969,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const durableCheckpointIds = durableMappingAtTurn.status === "found"
           ? durableMappingAtTurn.session.passthroughToolCallIds
           : undefined
-        // An auxiliary request carries the working session key but never
-        // advances its pending tool checkpoint: a fork over it is unpublished.
+        // NOTE: agent-specific (claude-code, pi, opencode) — trailing system reminder: claude-cli's
+        // mid-conversation-system feature, Oh My Pi upgrading developer-origin notes to a
+        // mid-conversation `system` turn after tool results, and OpenCode 2 sending an instruction
+        // update (a changed AGENTS.md, a date rollover, an MCP or skill catalog change) as a native
+        // `system` update after tool results. Fresh replay already delivers the reminder as user
+        // text, so resuming only avoids rewriting the whole history cache. The opencode adapter is
+        // also the default for unrecognised clients: safety comes from the single echo of the
+        // exact pending tool IDs plus the validated stored history prefix, not from knowing
+        // the client. See allowTrailingSystemReminder.
+        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi" || adapterBase === "opencode"
+          ? { allowTrailingSystemReminder: true }
+          : undefined
+        // An auxiliary request carries the working session key but must not
+        // continue its pending tool checkpoint.
         const durableCheckpointContinuation = independentCause !== "auxiliary-request" && durableCheckpointIds?.length
           && durableMappingAtTurn.status === "found"
           && matchesStoredLineagePrefix(interruptedResumeProof ?? durableMappingAtTurn.session, lineageMessages)
@@ -4300,7 +4280,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const msgCount = Array.isArray(body.messages) ? body.messages.length : 0
         const toolCount = body.tools?.length ?? 0
         const sdkSnapshot = sdkSemaphore.snapshot
-        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? ` auxiliary=fork${auxiliaryForkShape ? `:${auxiliaryForkShape}` : ""}` : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
+        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? " auxiliary=fork" : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
         plog(`[PROXY] ${requestLogLine} msgs=${msgSummary}`)
         diagnosticLog.session(`${requestLogLine}`, requestMeta.requestId)
 
@@ -4381,9 +4361,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ...allMessages.slice(resumeFrom + 1),
             ]
           } else if (resumeFrom !== undefined && resumeFrom < allMessages.length) {
-            messagesToConvert = auxiliaryResume && lineageResult === auxiliaryResume && forkDelta
-              ? forkDelta
-              : allMessages.slice(resumeFrom)
+            messagesToConvert = allMessages.slice(resumeFrom)
           } else {
             messagesToConvert = getLastUserMessage(allMessages)
           }
@@ -4399,14 +4377,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Rewinding to a tool-use checkpoint is valid only when the immediate
         // delta settles that exact batch. Coalesce any subsequent queued user
         // turns so multimodal tool results remain on the final SDK input.
-        // An auxiliary fork already settled its delta before it was logged.
-        const checkpointContinuation = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
-          ? forkCheckpointDelta
-          : coalesceCompleteToolResultContinuation(
-            messagesToConvert,
-            passthroughToolCallIds ?? [],
-            trailingSystemReminderOptions,
-          )
+        const checkpointContinuation = coalesceCompleteToolResultContinuation(
+          messagesToConvert,
+          passthroughToolCallIds ?? [],
+          trailingSystemReminderOptions,
+        )
         // A settled batch followed by an interrupted turn: a full replay would
         // re-read the entire session and can exceed the context window the
         // resumed session fits in.
@@ -12112,6 +12087,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const requestedProfile = c.req.header("x-meridian-profile")
     if (requestedProfile) internalHeaders["x-meridian-profile"] = requestedProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
     const xApiKey = c.req.header("x-api-key")
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
@@ -12271,6 +12248,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (authz) internalHeaders["authorization"] = authz
     const xProfile = c.req.header("x-meridian-profile")
     if (xProfile) internalHeaders["x-meridian-profile"] = xProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
 
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
