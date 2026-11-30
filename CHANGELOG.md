@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.95.1](https://github.com/rynfar/meridian/compare/meridian-v1.95.0...meridian-v1.95.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **antigravity:** accept agy 1.5 read_file for supplied attachments ([#1603](https://github.com/rynfar/meridian/issues/1603)) ([a6ef9ff](https://github.com/rynfar/meridian/commit/a6ef9ff9b32d7ed00c688c3619ae44081779c696))
+* **bookkeeping:** retry SQLite bootstrap when the scan changes ([#1623](https://github.com/rynfar/meridian/issues/1623)) ([52b6958](https://github.com/rynfar/meridian/commit/52b6958e25df3643a705a8a20536fba60e821566))
+* **pi:** fork Oh My Pi side calls on a regrouped history ([#1617](https://github.com/rynfar/meridian/issues/1617)) ([c6d7b4e](https://github.com/rynfar/meridian/commit/c6d7b4ea86c047df3cdb3e2804660c862b7dec27))
+* **pi:** fork Oh My Pi side calls sent while a turn is in flight ([#1610](https://github.com/rynfar/meridian/issues/1610)) ([7d1f3c0](https://github.com/rynfar/meridian/commit/7d1f3c014e7047b83a26b3625125aa7ec0af7071))
+* **routing:** release priority claims on pre-SDK Haiku rejection ([#1622](https://github.com/rynfar/meridian/issues/1622)) ([46a3f3b](https://github.com/rynfar/meridian/commit/46a3f3b5bd3b9543cc08090d9cd06d7228c17758))
+* **session:** reclaim lifecycle and store locks whose own release failed ([#1616](https://github.com/rynfar/meridian/issues/1616)) ([c695d83](https://github.com/rynfar/meridian/commit/c695d836771c749faad4de355408795e4fb7f0ca))
+
+## [1.95.0](https://github.com/rynfar/meridian/compare/meridian-v1.94.0...meridian-v1.95.0) (2026-11-30)
+
+
+### Features
+
+* bound Antigravity warm context and cold replay ([#1567](https://github.com/rynfar/meridian/issues/1567)) ([54c352b](https://github.com/rynfar/meridian/commit/54c352b76a518305bf629146207fa2b66842a38b))
+* keep Claude accounts on Extra Usage behind those with plan allowance ([#1550](https://github.com/rynfar/meridian/issues/1550)) ([2f3d27f](https://github.com/rynfar/meridian/commit/2f3d27f2b597d3e13ec55e3f2c1dbbf4c8eb55bc))
+* let a request choose five-minute prompt-cache entries ([#1579](https://github.com/rynfar/meridian/issues/1579)) ([cd37bba](https://github.com/rynfar/meridian/commit/cd37bba91f28ecbdf8f4765ec57a93ddd97c8932))
+
+
+### Bug Fixes
+
+* **antigravity:** pause model deadlines while waiting for client tools ([#1560](https://github.com/rynfar/meridian/issues/1560)) ([23d5c9b](https://github.com/rynfar/meridian/commit/23d5c9bcee70b083cf7fd6088f19494ac57f8677))
+* **antigravity:** recover complete history after failed tool continuations ([#1561](https://github.com/rynfar/meridian/issues/1561)) ([d065fb0](https://github.com/rynfar/meridian/commit/d065fb02cddddfe37d1d8582b449e4a83cd45f51))
+* normalize Anthropic requests for Antigravity ([#1562](https://github.com/rynfar/meridian/issues/1562)) ([8235f8c](https://github.com/rynfar/meridian/commit/8235f8cc8db8b3e1ece13870e0a7ce5b591af480))
+* **session:** keep a proxy's transcript bookkeeping in the store it was created for ([#1599](https://github.com/rynfar/meridian/issues/1599)) ([b051e2d](https://github.com/rynfar/meridian/commit/b051e2dcdb50d28c9cf7998c0c5e61241f9faafa))
+
 ## [1.94.0](https://github.com/rynfar/meridian/compare/meridian-v1.93.0...meridian-v1.94.0) (2026-11-22)
 
 

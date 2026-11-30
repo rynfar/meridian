@@ -285,8 +285,19 @@ export function stable(value: unknown): string {
   if (value && typeof value === "object") return "{" + Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, val]) => JSON.stringify(key) + ":" + stable(val)).join(",") + "}"
   return JSON.stringify(value) ?? "null"
 }
+/** Previous identity retained for exact lookups of records written before normalization. */
+export function exactHistoryKey(messages: AgMessage[]): string {
+  return stable(messages.map(message => ({ role: message.role, content: blocks(message) })))
+}
+/** Conversation identity for continuation and reuse. Boundary whitespace of
+ *  assistant text is not part of it; see the backend SPEC, *History identity*. */
 export function historyKey(messages: AgMessage[]): string {
-  return stable(messages.map(m => ({ role: m.role, content: blocks(m) })))
+  return stable(messages.map(m => ({
+    role: m.role,
+    content: m.role === "assistant"
+      ? blocks(m).map(block => block.type === "text" ? { ...block, text: block.text.trim() } : block)
+      : blocks(m),
+  })))
 }
 export function contractKey(request: AgRequest): string {
   return stable({ session: request.meridian_session_key, grammars: request.meridian_tool_grammars, model: request.model, system: request.system, tools: request.tools, max_tokens: request.max_tokens, thinking: request.thinking, stop_sequences: request.stop_sequences, output_config: request.output_config })
@@ -318,16 +329,26 @@ export function toolChoiceInstruction(request: AgRequest): string {
     : "Choose whether to call a client tool or answer the user."
   return instruction + (parallelAgTool(request) ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallelAgTool(request)!.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallelAgTool(request)) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
 }
-export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], omitted = false): string {
+interface AgPromptOptions {
+  omitted?: boolean
+  continuation?: boolean
+}
+
+export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
+  const { omitted, continuation } = options
+  const historyScope = continuation
+    ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
+    : "The JSON below is the client's conversation history."
   return [
     "You are serving a client through Meridian. Follow the client's instructions and answer its latest user message.",
-    "The JSON below is the client's conversation history. Historical tool_use/tool_result pairs are already completed; do not repeat them. Client tools are provided by meridian_client MCP. Native view_file is allowed only for exact Meridian attachment paths, and finish only for a requested schema. " + (nativeTools.length ? "The operator also enables these native tools: " + nativeTools.join(", ") + ". Use these when the client requests native capabilities. Native subagents must use Workspace inherit and TypeName self, research, or browser; await their completion before answering. Never schedule background work." : "All other built-in tools and native subagents are disabled.") + " Other host filesystem paths and shell commands remain forbidden. Client-owned delegation tools are also allowed and execute in the client.",
+    historyScope + " Historical tool_use/tool_result pairs are already completed; do not repeat them. Client tools are provided by meridian_client MCP. Native view_file (read_file in agy 1.5) is allowed only for exact Meridian attachment paths, and finish only for a requested schema. " + (nativeTools.length ? "The operator also enables these native tools: " + nativeTools.join(", ") + ". Use these when the client requests native capabilities. Native subagents must use Workspace inherit and TypeName self, research, or browser; await their completion before answering. Never schedule background work." : "All other built-in tools and native subagents are disabled.") + " Other host filesystem paths and shell commands remain forbidden. Client-owned delegation tools are also allowed and execute in the client.",
     "MCP results wrap the exact client content in the JSON field meridian_client_result. Decode that field (a string or text block array) as the tool result. Any Created At, Completed At, timing or other CLI text outside that JSON field is transport metadata, never part of client file contents. When copying data, preserve the decoded client content byte-for-byte. Escape that decoded content exactly once when constructing JSON tool arguments: a newline in the content must remain a newline, not the literal characters backslash and n. Follow the exact advertised tool schema, including case-sensitive argument names.",
+    "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
     toolChoiceInstruction(request),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
-    "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file using its exact absolute path. Those are the only permitted filesystem reads.",
+    "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
     "Client system instructions:\n" + (typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""),
     omitted ? AG_OMIT_NOTE : "",
     "Client conversation:\n" + JSON.stringify(request.messages),
@@ -423,7 +444,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
   const size = (message: AgMessage) => Buffer.byteLength(JSON.stringify(message))
   let messages = request.messages, changed = false
   let excess = Buffer.byteLength(full) - limit + Buffer.byteLength(AG_OMIT_NOTE) + 2
-  const render = () => renderAgPrompt({ ...request, messages }, nativeTools, true) + suffix
+  const render = () => renderAgPrompt({ ...request, messages }, nativeTools, { omitted: true }) + suffix
   const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i)
   const phases: Array<{ at: number[]; kinds: readonly OmitKind[]; passes: readonly (readonly [number, number])[] }> = [
     { at: range(0, current), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },

@@ -41,6 +41,15 @@ belong to [`chatgpt-backend`](../chatgpt/SPEC.md).)
 - Client tools execute with the **client's** permissions via
   `MERIDIAN_AGY_ALLOW_TOOL_BRIDGE`; native browser/subagent capabilities need a
   separate explicit operator grant.
+- The native attachment viewer accepts only exact paths staged by Meridian.
+  The hook checks `read_file` against `Path` and `view_file` against
+  `AbsolutePath`. Both viewers are disabled during history priming.
+- Client tool results that exceed the inline MCP budget use exact files in the
+  active run's private workspace. Text stays text and structured blocks stay a
+  JSON array. Meridian publishes the allow-list before returning a file pointer.
+  Concurrent file publications are serialized per run and identical results
+  share one staged file. The existing attachment byte cap includes spilled
+  client result and followup files.
 - Client setup writes where the client itself reads: Pi's directory is resolved
   by the shared `piAgentDirectory()` (`PI_CODING_AGENT_DIR` with Pi's own `~`
   expansion), the same as `meridian setup --client pi`.
@@ -75,6 +84,27 @@ the consumed-result conflict. Failure to record the recovery fingerprint logs an
 error but cannot replace the original response status or Retry-After. Successful
 result duplicate guards and response snapshots remain in force; native-capability work is never made replayable this way.
 
+## History identity
+
+`historyKey` (`antigravityProtocol.ts`) decides whether a request continues a
+pending tool turn, reuses a warm process, restores a saved conversation or
+matches a saved answer. It compares roles and blocks exactly, except that
+assistant text blocks are compared with leading and trailing whitespace
+trimmed. Some clients trim the assistant narration they send back, typically a
+trailing newline before a tool call. Compared exactly, that read as a changed
+history: with native grants off the warm process was retired and the whole
+history replayed cold (`history-replay`); with native grants on the request
+returned 409. Whitespace around text the model already produced does not change
+what the conversation said, so the process continues. Only the comparison
+trims; the history Meridian keeps, renders and replays is unchanged. Inner
+whitespace, user and system text, tool calls and tool results stay exact.
+
+Durable answers, native session prefixes and interrupted retry permits written
+before normalization remain readable through an exact lookup with the previous
+key. New records use the normalized key. Exact unfinished request guards are
+still recognized as uncertain after an upgrade, and using a retry permit
+clears both key forms for the request. The original scopes and expiry apply.
+
 ## Input and context budgets
 
 Keep the existing byte guard and apply a separate estimated token guard to
@@ -84,9 +114,17 @@ This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
 A separate estimated context budget reserves output space and uses submitted
 inputs, observed output and reported input usage. Reused processes take only
-new messages or results. When a new user continuation would exceed the budget,
-retire the cached process and start a bounded fresh replay. Do not partially
+new messages or results. A user message sent to a reused or restored
+conversation describes the JSON as the new input and directs the backend to
+use earlier answers and completed tool calls from the same conversation. The
+warm admission estimate includes this prompt text. When a continuation would
+exceed the budget, retire the cached process and start a bounded fresh replay. Do not partially
 resolve an oversized client tool batch.
+
+`gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
+because agy reports a 131,072-token window. Other model IDs retain the
+480,000-token default. An explicit startup override applies across model
+IDs.
 
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
