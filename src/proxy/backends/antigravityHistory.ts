@@ -6,26 +6,11 @@ export interface AgHistoryLimits {
   stepBytes: number
   stepTokens: number
   maxSteps: number
-  contextTokens: number
+  contextBudget: (model: string) => number
 }
 
-export const AG_DEFAULT_CONTEXT_TOKENS = 480_000
-export const AG_MODEL_CONTEXT_BUDGETS = [
-  // Gemini's 512K window is the verified source for the existing 480K safety budget.
-  { family: 'gemini-', tokens: AG_DEFAULT_CONTEXT_TOKENS, source: 'verified 512K window, 32K safety reserve' },
-  // Conservative assumptions until agy models metadata or vendor documentation confirms these windows.
-  { family: 'claude-', tokens: 200_000, source: 'conservative assumption; confirm with agy model metadata or vendor documentation' },
-  { family: 'gpt-oss-', tokens: 128_000, source: 'conservative assumption; confirm with agy model metadata or vendor documentation' },
-] as const
-
-export function agContextBudget(model: string, env: Record<string, string | undefined> = process.env): number {
-  const raw = env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
-  if (raw !== undefined && raw !== '') {
-    const value = Number(raw)
-    if (!Number.isSafeInteger(value) || value < 1 || value > 512_000) throw new Error('MERIDIAN_AGY_MAX_CONTEXT_TOKENS must be an integer from 1 to 512000')
-    return value
-  }
-  return AG_MODEL_CONTEXT_BUDGETS.find(entry => model.startsWith(entry.family))?.tokens ?? AG_DEFAULT_CONTEXT_TOKENS
+export function agContextBudget(model: string): number {
+  return model === 'gpt-oss-120b-medium' ? 120_000 : 480_000
 }
 
 export function agHistoryLimits(env: Record<string, string | undefined> = process.env): AgHistoryLimits {
@@ -38,12 +23,15 @@ export function agHistoryLimits(env: Record<string, string | undefined> = proces
   }
   const enabled = env.MERIDIAN_AGY_CHUNKED_HISTORY
   if (enabled !== undefined && enabled !== '' && enabled !== '0' && enabled !== '1') throw new Error('MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1')
+  const contextTokenOverride = env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
+    ? integer('MERIDIAN_AGY_MAX_CONTEXT_TOKENS', 480_000, 512_000)
+    : undefined
   return {
     chunked: enabled === '1',
     stepBytes: integer('MERIDIAN_AGY_HISTORY_STEP_BYTES', 180_000, 190_000),
     stepTokens: integer('MERIDIAN_AGY_MAX_STEP_TOKENS', 52_000, 63_000),
     maxSteps: integer('MERIDIAN_AGY_HISTORY_MAX_STEPS', 12, 64),
-    contextTokens: agContextBudget('gemini-default', env),
+    contextBudget: model => contextTokenOverride ?? agContextBudget(model),
   }
 }
 
