@@ -12,7 +12,7 @@ const emit = value => {
 }
 const nativePrompts = []
 async function main(inputPrompt) {
-  if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.17')
+  if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.13')
   if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High')
   let prompt = args[args.indexOf('-p') + 1]
   if (inputPrompt !== undefined) prompt = inputPrompt
@@ -75,9 +75,17 @@ async function main(inputPrompt) {
   if (prompt.includes('IMAGE_PROBE')) {
     const paths = JSON.parse(readFileSync('attachment-paths.json', 'utf8'))
     if (paths.length !== 1 || !prompt.includes(paths[0]) || prompt.includes('iVBORw0KGgo')) throw new Error('Image reference missing or bytes leaked')
+    // agy 1.5 exposes the viewer as read_file({Path}); older builds used view_file({AbsolutePath}).
     for (const [path, decision] of [[paths[0], 'allow'], ['/etc/passwd', 'deny'], [paths[0] + '/../policy.cjs', 'deny']]) {
-      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall: { name: 'view_file', args: { AbsolutePath: path } } }), encoding: 'utf8' })
-      if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch')
+      for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+        const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+        if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch: ' + toolCall.name)
+      }
+    }
+    // The parameter names stay tool-specific: an attachment path under the other tool's key is not accepted.
+    for (const toolCall of [{ name: 'read_file', args: { AbsolutePath: paths[0] } }, { name: 'view_file', args: { Path: paths[0] } }]) {
+      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('Image policy accepted a mismatched argument: ' + toolCall.name)
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
@@ -212,7 +220,7 @@ async function main(inputPrompt) {
     if (prompt.includes('STEERING')) {
       const followup = JSON.parse(results[0].content[0].text).meridian_client_followup
       answer = JSON.stringify(followup)
-    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + ((value) => typeof value === 'string' ? value : value.map(b => b.text).join(''))(JSON.parse(result.content[0].text).meridian_client_result)).join('|')
+    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + mcpValue(result)).join('|')
   }
   if (prompt.includes('NATIVE_SECOND')) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
@@ -225,6 +233,25 @@ async function main(inputPrompt) {
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })
   if (prompt.includes('BAD_EXIT')) process.exitCode = 1
   if (prompt.includes('LINGER')) setInterval(() => {}, 1000)
+}
+// agy 1.5.17 spills MCP text above ~10 KB to a harness file the model cannot read.
+function mcpValue(result) {
+  const text = result.content[0].text
+  const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)
+  if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
+  const envelope = JSON.parse(text)
+  if (envelope.meridian_client_result_file) {
+    const path = envelope.meridian_client_result_file
+    for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+      const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
+    }
+    const raw = readFileSync(path, 'utf8')
+    if (envelope.meridian_client_result_file_encoding !== 'json') return raw
+    return JSON.stringify(JSON.parse(raw))
+  }
+  const value = envelope.meridian_client_result
+  return typeof value === 'string' ? value : value.map(b => b.text).join('')
 }
 async function run() {
   if (!args.includes('--input-format')) return main()

@@ -147,7 +147,8 @@ cache_read 16k, cache_write 46).
 real omp client against a running Meridian set up as for the regrouped-messages
 harness above. A scratch hook runs one side call through omp's own
 `runEphemeralTurn` (the path of its idle recap and composer predictions) after
-the first turn, then `omp -c` sends the second turn. With `fork` (the default)
+the first turn. The harness keeps omp running in headless RPC mode until the
+side reply is received, then `omp -c` sends the second turn. With `fork` (the default)
 it asserts the side call is served as `lineage=continuation … auxiliary=fork`,
 reads more cache than it writes, and that the second turn resumes the same
 session the side call forked. `auxiliary` asserts a fresh-replay side call,
@@ -159,6 +160,40 @@ Recorded 2026-11-16 on Linux x64, Node 24.22.3, omp 18.20.3, Claude Code
 fresh replay before); the second turn started while the side call was still
 answering and resumed the first turn's session (`lineage=continuation`, read
 15k, wrote 63). [Evidence](docs/maintenance/evidence/1553-omp-side-call-fork-20261116/README.md).
+
+`--reminder` adds a second hook whose `context` handler gives the first user
+message of the conversation's turns, but not of the side call, one extra
+reminder-only block: the regrouped shape a production side call had on
+2026-11-26. The harness checks the side call's first message has one block
+fewer. With `--expect=auxiliary` it is the baseline for builds before
+regrouped side calls forked (up to `d065fb02`) and asserts
+`auxiliary=replay:regrouped`, a reason later builds never log. Recorded
+2026-11-26 on Linux x64, Node 24.22.3,
+omp 19.2.1, Claude Code 2.1.322, `opus`: on main the side call replayed fresh
+(`auxiliary=replay:regrouped`); with the regrouped fork it was
+`auxiliary=fork`, read 17k and wrote 127, and the second turn continued the
+same session. [Evidence](docs/maintenance/evidence/omp-side-call-regrouped-20261126/README.md).
+
+`node scripts/e2e-omp-side-call-in-flight.mjs --omp=<omp> --agent-dir=<dir>
+--log=<meridian log> [--model=opus] [--expect=fork|replay]` covers side calls
+sent while a turn is in flight, as omp's completion probes and `/btw` are. Same
+setup. After a first turn, `omp -c --mode=rpc` runs a turn that calls one
+`sleep` tool and then writes a paragraph. The hook sends side call A when the
+tool starts (omp fills in `No result provided` for it) and side call B once the
+reply after the tool has streamed some text. The harness keeps RPC open until
+the main turn ends and both side calls return completed answers. With `fork`
+it asserts A is
+`auxiliary=fork:checkpoint`, B `auxiliary=fork:in-flight` (with `checkpoint+`
+while the turn has not published yet), both read more cache than they write,
+and the next turn continues right after the hooked turn. `replay` asserts both
+replay fresh, the behaviour before.
+
+Recorded 2026-11-25 on Linux x64, Node 24.22.3, omp 19.1.1, Claude Code
+2.1.322, `opus`: on upstream main both side calls replayed fresh
+(`auxiliary=replay:pending-tool`, the first wrote 7k); with the change A forked
+with `checkpoint` and B with `checkpoint+in-flight`, each reading 16k and
+writing 270 and 77 cache tokens on the final head, and the next turn continued.
+[Evidence](docs/maintenance/evidence/omp-side-call-in-flight-20261125/README.md).
 
 ## Priority affinity across a restart
 
@@ -950,24 +985,6 @@ unchanged across the run. The same session verified the ported 1.5.5
 subscription-configuration probe (TSV `response` envelope) through
 `e2e-antigravity-account-settings.mjs` (`TSV_EFFECTIVE_SETTINGS_OBSERVED`,
 binary hash stable before/after).
-
-**Verified 2026-11-25 (agy 1.5.17 gate move, 1M Gemini window):** Linux arm64
-(Oracle Cloud Ampere), Node 22, official `agy` 1.5.17 linux-arm64 release, a Pro
-and an Ultra subscription account. `agy -p /config --output-format json` keeps the
-1.5.5/1.5.13 TSV `response` shape with `useG1Credits` `false` and empty
-`customModelsConfig`, `modelProvider` and `gcp`. `agy models` keeps the tab-separated
-catalog. `agy acp` `session/new` reports `usage_update.size` 1048576 for the Gemini
-default and no change when switching between Gemini models; switching to
-`claude-sonnet-4-6` or `claude-opus-4-6-thinking` reports 250000, and
-`gpt-oss-120b-medium` reports 131072. Through the proxy: non-streaming and streaming
-text each returned exactly one copy of the requested marker; a client tool call and
-its continuation returned 200 with one final marker; a single 2.6 MB request (about
-690,000 cached tokens after split ingestion) with one code at the start and one in
-the middle returned 200, and `gemini-3.8-flash-low` answered both codes. The same
-request was rejected with 400 under the previous 480,000-token budget. A Claude Code
-client through an Anthropic-compatible gateway repeated the long recall with
-`gemini-3.8-flash-high` (683,053 cache-read tokens, both codes correct). The Pi and
-OpenCode live gates were not re-run for this move.
 
 **Verified 2026-11-22 (agy 1.5.13 gate move):** Linux x64 (WSL2), Node 22.15.1,
 official `agy` 1.5.13, `gemini-3.8-flash-low`, Pi 1.3.0. Unchanged main refused
@@ -7647,6 +7664,8 @@ Run the direct gate with `--blank-reminder` in both response modes, with and wit
 Repeat every case above with `--agent pi`. Oh My Pi upgrades developer-origin notes (advisor, async results, todo nudges) to a mid-conversation `system` turn after tool results, producing the same tail. The gate sends `x-meridian-agent: pi` and additionally requires telemetry to record `adapter=pi`, so a pass cannot come from Claude Code detection.
 
 Repeat every case above with `--agent opencode`. This protocol gate requires `E2E_CLIENT_PLUGIN_PATH` pointing to an installed `dist/meridian-v2/index.js` and `E2E_PLUGIN_PATH` pointing to the installed OpenCode server scrub. It executes the real V2 HTTP hook in an owned host fixture and verifies server scrub loading before inference, then hook invocation/error counts afterward. This does not replace the actual OpenCode 2.0.21 client before/after gate or E41/E42 acceptance. OpenCode 2 sends instruction updates (a changed `AGENTS.md`, a date rollover, an MCP or skill catalog change) as a native mid-conversation `system` turn after tool results on models that accept system updates, producing the same tail. The gate sends `x-meridian-agent: opencode`, an OpenCode user agent and an `x-opencode-session` key, and requires telemetry to record `adapter=opencode`.
+
+For LiteLLM, set `E2E_LITELLM_BIN` to the executable from `litellm[proxy]==1.108.0` and run the gate with `--agent passthrough` in both response modes. The real gateway forwards the fixture's stable `x-litellm-session-id` and Messages payload to Meridian. Require `adapter=passthrough`, checkpoint resume and delivery of the result and reminder through the real SDK. Repeat with `--revise-history` to verify replay, or use `--expect-replay` on the unfixed baseline.
 
 Run `bun scripts/e2e-claude-code-client.mjs` for the full installed Claude Code 2.1.259 → Meridian → real SDK loop. `E2E_CLAUDE_CLIENT` can name that exact client binary. The fixture isolates the outer client's settings and enables its `CLAUDE_CODE_FORCE_MID_CONVERSATION_SYSTEM` flag; `--bare` suppresses the shape and is unsuitable. The real CLI reads a disposable fixture, sends its native `<total_tokens>` system reminder, then resumes for an ordinary follow-up. Require both proxy continuations to resume, delivery of both reminders to SDK user history, correct answers, and unchanged source history.
 
