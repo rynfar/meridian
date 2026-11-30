@@ -53,6 +53,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
+  Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
+  tool results. With a validated history prefix and one echo of the exact
+  pending tool IDs, the SDK receives the results followed by the reminder as
+  ordinary user text. Changed history or an incomplete batch still requires
+  fresh replay.
+
 - **Streaming failure events describe unrecovered turns.** After SDK error
   classification, a usable captured/uncaptured tool handoff or capped-turn
   truncation logs `upstream.completed` with the normal streaming fields plus

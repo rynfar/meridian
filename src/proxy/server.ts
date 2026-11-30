@@ -3838,16 +3838,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const advancedAcrossProcesses = arrivalRevision !== undefined
           ? arrivalRevision !== currentDurableRevision && !waitedOutOwnInterruption(arrivalRevision, interruptedClaim)
           : durableMappingAtTurn.status === "found"
-        // NOTE: agent-specific (claude-code, pi, opencode) — trailing system reminder: claude-cli's
+        // NOTE: agent-specific (claude-code, pi, opencode, passthrough) — trailing system reminder: claude-cli's
         // mid-conversation-system feature, Oh My Pi upgrading developer-origin notes to a
         // mid-conversation `system` turn after tool results, and OpenCode 2 sending an instruction
         // update (a changed AGENTS.md, a date rollover, an MCP or skill catalog change) as a native
-        // `system` update after tool results. Fresh replay already delivers the reminder as user
-        // text, so resuming only avoids rewriting the whole history cache. The opencode adapter is
+        // `system` update after tool results. LiteLLM tool loops can send the same tail.
+        // Fresh replay already delivers the reminder as user text, so resuming only avoids
+        // rewriting the whole history cache. The opencode adapter is
         // also the default for unrecognised clients: safety comes from the single echo of the
         // exact pending tool IDs plus the validated stored history prefix, not from knowing
         // the client. See allowTrailingSystemReminder.
-        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi" || adapterBase === "opencode"
+        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi"
+          || adapterBase === "opencode" || adapterBase === "passthrough"
           ? { allowTrailingSystemReminder: true }
           : undefined
         // Passthrough mode — resolved early so the concurrent-conflict guards
