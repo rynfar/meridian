@@ -79,7 +79,15 @@ export function bootstrapResidues(path: string): Residue[] {
       }
     }
     for (const name of pending) {
-      const intent = readRetirementIntent(join(directory, name))
+      let intent
+      try {
+        intent = readRetirementIntent(join(directory, name))
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+          throw new BookkeepingBusyError("bootstrap retirement changed during inspection; retry", { cause: error })
+        }
+        throw error
+      }
       if (intent.source !== temporary) throw new Error("foreign bootstrap retirement source")
       if (existsSync(intent.private)) {
         const stat = lstatSync(intent.private)
@@ -93,10 +101,15 @@ export function bootstrapResidues(path: string): Residue[] {
     residues.push({ path: prefix + stem, kind: "bootstrap-alias", verdict: verdict === "dead" ? "dead-incarnation" : verdict === "alive" ? "live" : "unknown" })
   }
   if (publicStat?.nlink === 2 && !linked) {
-    // A concurrent bootstrap links its alias and then removes it; a scan that
-    // straddles the removal sees the second link without the alias.
-    if (lstatSync(path, { throwIfNoEntry: false })?.nlink !== 2)
+    // Compare a fresh directory listing too: a publisher may have linked
+    // the public inode after the first listing, or moved the alias since.
+    const current = lstatSync(path, { throwIfNoEntry: false })
+    const currentNames = readdirSync(directory)
+    const listed = new Set(names)
+    if (current?.nlink !== 2 || !sameInode(current, publicStat)
+      || currentNames.length !== names.length || currentNames.some(name => !listed.has(name))) {
       throw new BookkeepingBusyError("bootstrap publication changed during inspection; retry")
+    }
     throw new Error("bootstrap hardlink has no matching owner provenance")
   }
   if (publicStat && (!publicStat.isFile() || ![1, 2].includes(publicStat.nlink)
