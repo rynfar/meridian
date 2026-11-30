@@ -129,7 +129,7 @@ export class AntigravityRun {
     const native = agNativeTools(this.runtime.options)
     const maxTokens = Math.min(limits.stepTokens, limits.contextTokens - (request.max_tokens ?? 8192) - 32)
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
-    const full = renderAgPrompt(request, native) + this.promptSuffix
+    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
     if (this.restored) {
       this.checkContext(full, request.max_tokens)
       return [assertAgStep(full, promptBytes, maxTokens)]
@@ -151,7 +151,7 @@ export class AntigravityRun {
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
-    return this.contextFits(estimateAgTokens(delta).input_tokens, request.max_tokens)
+    return this.contextFits(estimateAgTokens(delta, true).input_tokens, request.max_tokens)
   }
   private writeInput(prompt: string): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32
@@ -412,7 +412,7 @@ export class AntigravityRun {
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0
-      const prompt = assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options)) + this.promptSuffix, this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
+      const prompt = assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation: true }) + this.promptSuffix, this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
       this.checkContext(prompt, request.max_tokens)
       this.writeInput(prompt)
       this.runtime.reused++
