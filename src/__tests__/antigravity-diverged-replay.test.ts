@@ -25,7 +25,8 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "completed receipt" }] },
     ] }
     const failed = await send({ ...followup, stream: true })
-    expect(await failed.text()).toContain("event: error")
+    expect(failed.status).not.toBe(200) // failed before any content: a real status, not a committed stream
+    expect(await failed.text()).toContain("error")
     const retry = await send(followup)
     expect(retry.status).toBe(200)
     expect(await retry.text()).toContain("completed receipt")
@@ -81,8 +82,10 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       const response = await send(body)
       const text = await response.text()
       if (stream) {
-        expect(text).toContain('"type":"rate_limit_error"')
-        expect(text).toContain('"retry_after":1')
+        // Refused before any output: a real 429, so gateways can fail over.
+        expect(response.status).toBe(429)
+        expect(response.headers.get("retry-after")).toBe("1")
+        expect(text).toContain("Quota exhausted")
       } else {
         expect(response.status).toBe(429)
         expect(response.headers.get("retry-after")).toBe("1")
