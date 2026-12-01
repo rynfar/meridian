@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 // Deterministic official-CLI protocol fixture. Never contacts a model service.
 const { spawnSync } = require('node:child_process')
-const { readFileSync } = require('node:fs')
+const { readFileSync, appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n')
+let contextFrameIndex
+const emit = value => {
+  if (contextFrameIndex !== undefined && value.step_update) {
+    value = { ...value, step_update: { step_index: contextFrameIndex + 1, ...value.step_update } }
+  }
+  process.stdout.write(JSON.stringify(value) + '\n')
+}
 const nativePrompts = []
 async function main(inputPrompt) {
   if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.13')
@@ -11,6 +17,46 @@ async function main(inputPrompt) {
   let prompt = args[args.indexOf('-p') + 1]
   if (inputPrompt !== undefined) prompt = inputPrompt
   nativePrompts.push(prompt)
+  if (inputPrompt !== undefined && process.env.AGY_FIXTURE_CONTEXT_LOG) {
+    contextFrameIndex = (nativePrompts.length - 1) * 2
+    if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'no-marker') {
+      emit({ event: 'step_update', step_update: { step_type: 'user_input', step_index: contextFrameIndex } })
+    }
+    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt }) + '\n')
+    if (prompt.startsWith('History loading step.')) {
+      const result = spawnSync(process.execPath, ['policy.cjs'], {
+        input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
+        encoding: 'utf8',
+      })
+      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('History loading allowed a client tool')
+      const mode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
+      if (mode === 'tool-frame') {
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup' } })
+      }
+      if (mode === 'rpc') {
+        const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
+        const response = await fetch(config.mcpServers.meridian_client.serverUrl, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 770, method: 'tools/call', params: { name: 'lookup', arguments: { key: 'priming' } } }),
+        })
+        const reply = await response.json()
+        if (!reply.error?.message.includes('disabled during Antigravity history loading')) {
+          throw new Error('Priming MCP dispatch was not denied')
+        }
+      }
+      if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
+      emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1 } } })
+      return emit({ event: 'result', result: { status: 'SUCCESS' } })
+    }
+    if (prompt.startsWith('The earlier input steps')) {
+      emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })
+      const policy = spawnSync(process.execPath, ['policy.cjs'], {
+        input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
+        encoding: 'utf8',
+      })
+      if (JSON.parse(policy.stdout).decision !== 'allow') throw new Error('Final input did not restore client tool policy')
+    }
+  }
   if (prompt === '/config' && process.env.AGY_FIXTURE_CONFIG_EXIT) return process.exit(2)
   if (prompt === '/config') return emit({ conversation_id: '', status: 'SUCCESS', duration_seconds: 0, num_turns: 0, response: 'customModelsConfig\t' + (process.env.AGY_FIXTURE_CUSTOM ? '{"fixture":{}}' : '') + '\nmodelProvider\t' + (process.env.AGY_FIXTURE_API ? 'gemini' : '') + '\nuseG1Credits\tfalse' })
   if (prompt === '/usage') return emit({command:{data:{groups:[{name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:0.75,reset_time:'2099-01-01T00:00:00Z'}]}]}}})
@@ -29,9 +75,17 @@ async function main(inputPrompt) {
   if (prompt.includes('IMAGE_PROBE')) {
     const paths = JSON.parse(readFileSync('attachment-paths.json', 'utf8'))
     if (paths.length !== 1 || !prompt.includes(paths[0]) || prompt.includes('iVBORw0KGgo')) throw new Error('Image reference missing or bytes leaked')
+    // agy 1.5 exposes the viewer as read_file({Path}); older builds used view_file({AbsolutePath}).
     for (const [path, decision] of [[paths[0], 'allow'], ['/etc/passwd', 'deny'], [paths[0] + '/../policy.cjs', 'deny']]) {
-      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall: { name: 'view_file', args: { AbsolutePath: path } } }), encoding: 'utf8' })
-      if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch')
+      for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+        const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+        if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch: ' + toolCall.name)
+      }
+    }
+    // The parameter names stay tool-specific: an attachment path under the other tool's key is not accepted.
+    for (const toolCall of [{ name: 'read_file', args: { AbsolutePath: paths[0] } }, { name: 'view_file', args: { Path: paths[0] } }]) {
+      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('Image policy accepted a mismatched argument: ' + toolCall.name)
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
@@ -50,6 +104,7 @@ async function main(inputPrompt) {
     return value.result
   }
   const { tools } = await rpc('tools/list')
+  if (prompt.includes('MODEL_DELAY')) await new Promise(resolve => setTimeout(resolve, 3100))
   if (prompt.includes('CLIENT_LEDGER_BOUNDARY')) {
     for (let at = 0; at < 2; at++) {
       try {
@@ -153,11 +208,19 @@ async function main(inputPrompt) {
     const calls = Array.from({ length: prompt.includes('PARALLEL2') ? 2 : 1 }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
+    if (prompt.includes('FAIL_CONTINUATION_504')) { setInterval(() => {}, 1000); return }
+    if (prompt.includes('FAIL_CONTINUATION')) {
+      const error = prompt.includes('_503') ? 'Service unavailable' : prompt.includes('_429') ? 'Quota exhausted; retry in 1 seconds' : prompt.includes('_401') ? 'Authentication required' : 'Fixture process lost after receiving tool results'
+      return emit({ event: 'result', result: { status: 'ERROR', error } })
+    }
+    if (prompt.includes('LARGE_NEXT_TOOL')) await Promise.all([0, 1].map(() => rpc('tools/call', { name: tools[0].name, arguments: { key: 'x'.repeat(700000) } })))
+
+    if (prompt.includes('MODEL_DELAY')) await new Promise(resolve => setTimeout(resolve, 3100))
     if (prompt.includes('NEXT_TOOL')) await rpc('tools/call', { name: tools[0].name, arguments: { key: 'next' } })
     if (prompt.includes('STEERING')) {
       const followup = JSON.parse(results[0].content[0].text).meridian_client_followup
       answer = JSON.stringify(followup)
-    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + ((value) => typeof value === 'string' ? value : value.map(b => b.text).join(''))(JSON.parse(result.content[0].text).meridian_client_result)).join('|')
+    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + mcpValue(result)).join('|')
   }
   if (prompt.includes('NATIVE_SECOND')) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
@@ -170,6 +233,25 @@ async function main(inputPrompt) {
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })
   if (prompt.includes('BAD_EXIT')) process.exitCode = 1
   if (prompt.includes('LINGER')) setInterval(() => {}, 1000)
+}
+// agy 1.5.17 spills MCP text above ~10 KB to a harness file the model cannot read.
+function mcpValue(result) {
+  const text = result.content[0].text
+  const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)
+  if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
+  const envelope = JSON.parse(text)
+  if (envelope.meridian_client_result_file) {
+    const path = envelope.meridian_client_result_file
+    for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+      const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
+    }
+    const raw = readFileSync(path, 'utf8')
+    if (envelope.meridian_client_result_file_encoding !== 'json') return raw
+    return JSON.stringify(JSON.parse(raw))
+  }
+  const value = envelope.meridian_client_result
+  return typeof value === 'string' ? value : value.map(b => b.text).join('')
 }
 async function run() {
   if (!args.includes('--input-format')) return main()

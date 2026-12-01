@@ -1392,19 +1392,21 @@ describe("Integration: passthrough early stop", () => {
   // system[text]); the generic helpers reject role=system and forced a fresh
   // replay. Oh My Pi (adapter pi) produces the same tail when it upgrades a
   // developer-origin note to a mid-conversation system turn, and OpenCode 2
-  // for an instruction update. The opt-in must resume and
-  // deliver the reminder as user text; Crush stands for every other adapter.
+  // for an instruction update. A keyed LiteLLM tool loop can send the same
+  // tail. Supported adapters resume and deliver the reminder as user text.
   const reminderCases = [false, true].flatMap(stream =>
-    ["claude-code", "pi", "opencode", "crush"].flatMap(adapter =>
+    ["claude-code", "pi", "opencode", "passthrough", "crush"].flatMap(adapter =>
       ["unchanged", "revised", "inserted"].flatMap(historyChange =>
         [false, true].map(image => ({ stream, adapter, historyChange, image })))))
   for (const { stream, adapter, historyChange, image } of reminderCases) {
-    it(`scopes trailing reminder checkpoint resume to Claude Code, pi and OpenCode (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
+    it(`scopes trailing reminder checkpoint resume to supported adapters (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
       const sessionId = `cc-delta-${adapter}-${stream}-${historyChange}-${image}-${TEST_RUN_ID}`
       const resultContent = image
         ? [{ type: "text", text: "hi" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "test-image" } }]
         : "hi"
-      const headers = { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
+      const headers: Record<string, string> = adapter === "passthrough"
+        ? { "user-agent": "litellm/1.108.0", "x-litellm-session-id": sessionId }
+        : { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
       const initialSystemText = "You are Claude Code, Anthropic's official CLI for Claude."
       const trailingSystemText = "<system-reminder>Total tokens: 4151</system-reminder>"
       const toolTurn = assistantMessage([
@@ -1519,6 +1521,7 @@ describe("Integration: passthrough early stop", () => {
         if (!row) await new Promise((resolve) => setTimeout(resolve, 10))
       }
       expect(row).toBeDefined()
+      expect(row!.adapter).toBe(adapter)
       expect(row!.isResume).toBe(true)
     })
   }

@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { AntigravityOptions } from '../types'
-import { contractKey, historyKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
+import { contractKey, exactHistoryKey, historyKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
 import type { AgState } from './antigravityState'
 const snapshot = z.object({ conversationId: z.string().uuid(), workspace: z.string(), count: z.number().int().positive() })
 export type AgNativeSnapshot = z.infer<typeof snapshot>
@@ -50,12 +50,20 @@ export class AgNativeSessions {
   eligible(request: AgRequest) {
     return this.options.reuseConversations !== false && !this.options.allowNativeBrowser && !this.options.allowNativeSubagents && !request.output_config?.format && !request.stop_sequences?.length && !hasAgImages(request.messages)
   }
-  private key(request: AgRequest, messages: AgMessage[]) { return createHash('sha256').update(contractKey(request) + historyKey(messages)).digest('hex') }
+  private key(request: AgRequest, messages: AgMessage[], history = historyKey) {
+    return createHash('sha256').update(contractKey(request) + history(messages)).digest('hex')
+  }
   claim(request: AgRequest): AgNativeSnapshot | undefined {
     if (!this.eligible(request)) return
     const count = request.messages.findLastIndex(message => message.role === 'assistant') + 1
     if (!count || count === request.messages.length || !request.messages.slice(count).every(message => message.role === 'user')) return
-    const json = this.state.take('native-sessions', this.key(request, request.messages.slice(0, count)), '')
+    const prefix = request.messages.slice(0, count)
+    const key = this.key(request, prefix)
+    let json = this.state.take('native-sessions', key, '')
+    if (!json) {
+      const previous = this.key(request, prefix, exactHistoryKey)
+      if (previous !== key) json = this.state.take('native-sessions', previous, '')
+    }
     if (!json) return
     const value = snapshot.parse(JSON.parse(json))
     if (value.count !== count) throw new Error("Invalid native resume history length")

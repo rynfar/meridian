@@ -403,7 +403,7 @@ describe("/profiles draws one block per kind", () => {
 
 describe("/ shows one row per kind and never redeems", () => {
   const rows = (raw: unknown, quota: unknown = LIVE): string => {
-    const context = createContext({ freeResetView, Date })
+    const context = createContext({ freeResetView, Date: { now: () => NOW } })
     runInContext(pageFunctions(landingHtml, ["esc", "freeResetRows"]), context)
     return runInContext("freeResetRows(freeResetView(raw, Date.now(), quota))", Object.assign(context, { raw, quota })) as string
   }

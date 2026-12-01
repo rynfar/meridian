@@ -132,15 +132,19 @@ responsibility.
 
 ## State and recovery
 
-Pending tool calls retain a live `agy` process. Each continuation must preserve
-the delivered conversation prefix, model, session identity and execution controls.
-Results must match the entire delivered tool batch. A client plugin may update
+Pending tool calls retain a live `agy` process. Exact continuations preserve the
+delivered prefix and batch; leading and trailing whitespace in earlier assistant
+text does not count as a change. A complete changed history or batch can instead retire
+and join its single idle owner before replay (`history-replay`), with native grants
+disabled. Some completed IDs may have no live owner; two different live owners
+remain a conflict. Model, session identity and execution controls must still match. A client plugin may update
 system instructions or tool definitions: Meridian claims the completed results,
 stops and joins the old CLI, then replays the completed history through a fresh
 official CLI with the new context. Telemetry labels this `client-context-replay`.
-The old pending action is never resumed under the changed tool policy. Other
-changed live continuations and recently consumed duplicate results without a saved
-completed answer receive HTTP 409.
+The old pending action is never resumed under the changed tool policy. Active
+responses, mixed live owners, incompatible execution controls and native-capability
+history changes remain HTTP 409 conflicts. Recently consumed duplicate results
+require a saved answer or an eligible exact failed-continuation retry.
 Unpaired or malformed historical results receive HTTP 400. New user text
 may accompany the exact result or follow it in another user message. This steering
 continues the same pending process and is delivered separately from tool output. Independent upstream calls are coalesced into one response, preserving every
@@ -211,18 +215,35 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_WHISPER_MODEL` | unset | Local whisper.cpp model for audio transcription |
 | `MERIDIAN_AGY_MAX_CONCURRENT` | `4` | Maximum live processes; idle pending tools can yield capacity |
 | `MERIDIAN_AGY_MAX_TOOL_CALLS` | `256` | Client-call and MCP replay-ledger allowance per live process, integer 1–65536; independent of deadlines and the 128-call warm-reuse cutoff |
-| `MERIDIAN_AGY_TURN_TIMEOUT_MS` | `300000` | Per-turn deadline, including preprocessing and tool waits |
+| `MERIDIAN_AGY_TURN_TIMEOUT_MS` | `300000` | Full model/preprocessing deadline for each phase, refreshed after each accepted tool-result batch; paused while waiting for client tools |
+| `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last; a current request that alone does not fit returns 400 `prompt is too long`. `0` disables it. |
+| `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
+| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input. |
+| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each experimental replay input; 1–190000. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total experimental replay inputs including the final request; 1–64. |
+
+The context safety budget is selected before cold replay and continuation.
+`gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
+131,072-token window observed through agy 1.5.13 ACP. Other model IDs keep
+the 480,000-token safety budget, including the measured Claude 5.5 and
+Gemini routes. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all
+models on that instance.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
 is created. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
 Prompts use stdin to avoid OS argument-size limits. Shutdown terminates owned
-process groups and closes the MCP listener.
+process groups and closes the MCP listener. Because child processes are spawned
+detached and receive `--print-timeout` equal to `turnMaxDurationMs` (two hours
+by default), an unclean Meridian crash can leave an active `agy` child running
+up to that limit instead of the previous 300 s CLI backstop; real `agy`
+`--print-timeout` semantics across reused stdin turns are unverified.
 
 Embedders can set `backend: "antigravity"` and `antigravity: { executable,
-allowToolBridge, maxConcurrent, turnTimeoutMs, pendingToolTimeoutMs }` on
+allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTimeoutMs }` on
 `startProxyServer`. Call `ProxyInstance.close()` to release resources. Direct
 `createProxyServer().app.fetch` embedders must call the optional
 `closeBackend()` when finished.
@@ -238,12 +259,17 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, pendingToolTimeoutMs }` on
 - Exact numeric thinking budgets, sampling controls, signed reasoning, Claude-specific
   profiles/SDK hooks and signed Claude lineage remain unavailable. Explicit
   Antigravity provider plugins and bounded persistent activity are supported. Unsupported modeled request features fail before execution.
-- `output_config.effort` accepts `low`, `medium`, or `high` only when it matches
-  the selected model slug suffix; it is passed to the native CLI flag. Adaptive
-  thinking is accepted, but no private reasoning transcript is synthesized.
-  Google-hosted Claude does not support this effort override: select its account
-  model as advertised, with client thinking controls off. Gemini effort variants
-  can always be selected as separate model slugs.
+- `output_config.effort` accepts `minimal`, `low`, `medium`, `high`, `xhigh`, and
+  `max`. `minimal` maps to `low`; `xhigh` and `max` select `-xhigh` when the
+  account offers it and fall back to `-high` otherwise. The effective effort is
+  passed to the native CLI flag. Without enabled numeric thinking, an explicit
+  `-low`/`-medium`/`-high`/`-xhigh` suffix on a Gemini model slug remains
+  authoritative over `output_config.effort`, while unsuffixed Gemini models
+  select the closest discovered effort variant. Adaptive thinking is accepted,
+  but no private reasoning transcript is synthesized. Google-hosted Claude does
+  not support this effort override: select its account model as advertised, with
+  client thinking controls off. Gemini effort variants can always be selected as
+  separate model slugs.
 - `max_tokens` is included as a prompt instruction; the CLI does not expose a
   native hard output-token cap. Health reports this as `advisory`.
 - CLI-reported terminal permission denial is an error even when terminal status
@@ -359,6 +385,15 @@ CLI behavior references: [headless mode](https://antigravity.google/docs/cli/hea
 [hooks](https://antigravity.google/docs/hooks), and
 [terminal sandbox](https://antigravity.google/docs/sandbox?tab=cli).
 
+## Request compatibility
+
+Hosted Anthropic tools without client schemas are reported in
+`x-meridian-dropped-tools` (up to 16 names) and
+`x-meridian-dropped-tools-count` (the number of distinct dropped names). The warning log uses the same
+bounded name sample; Meridian does not execute these hosted tools. Normalized
+late system steering remains in conversation order and does not replace the
+latest actual user instruction during prompt compaction. A valid choice targeting a dropped hosted tool becomes `auto` while preserving `disable_parallel_tool_use`. Literal user `[system]` text remains a user instruction. Unknown-block descriptions are bounded; unrepresentably deep data and malformed known blocks return 400.
+
 ## Pi and OpenCode
 
 Both clients use their own tools, permissions and saved sessions. Meridian does
@@ -374,8 +409,9 @@ protection is configured, replace `local-placeholder` with that local key.
 ### Configure installed clients
 
 Client acceptance is verified with Pi 0.72.1 and OpenCode V1 1.18.31.
-OpenCode 1.2.15 is known to send unsupported `top_p` defaults; upgrade that
-older client rather than expecting sampling controls to be honored.
+OpenCode 1.2.15 sends numeric `top_p` defaults, which Meridian accepts and ignores
+(not forwarded to `agy`); upgrade if you need current OpenCode V1 behavior rather
+than expecting sampling controls to be honored.
 
 In the web dashboard or macOS app, open **Providers → Antigravity → Connect Pi
 or OpenCode**. Choose an account model and copy the generated setup command. The
@@ -490,9 +526,16 @@ to low/medium variants or Google-hosted Claude models.
 ### Client thinking controls through effort adaptation
 
 Set `MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1` on the Meridian service (or
-`antigravity.adaptThinkingBudgets: true` for embedders) to use numeric Anthropic
-client thinking controls with Gemini effort variants. Strict rejection remains
-the default. Generation still goes through the official subscription CLI.
+`antigravity.adaptThinkingBudgets: true` for embedders) to opt in to numeric
+`thinking.budget_tokens` adaptation for Gemini models. Explicit
+`output_config.effort` levels (`minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`) map (`minimal` to `low`, `xhigh`/`max` to discovered `-xhigh` or `-high`)
+and map unsuffixed Gemini models to the closest discovered Gemini effort variant
+(`low`/`medium`/`high`/`xhigh`, preferring `-high` over `-low` when `-medium` is
+absent) even when numeric budget adaptation is off. Without enabled numeric
+thinking, an explicit `-low`, `-medium`, `-high`, or `-xhigh` suffix on the requested Gemini model remains
+authoritative over `output_config.effort` and sets the effective effort to that
+suffix. Generation still goes through the official subscription CLI.
 
 | Client `thinking.budget_tokens` | Effective CLI effort |
 | --- | --- |
@@ -502,11 +545,13 @@ the default. Generation still goes through the official subscription CLI.
 
 These thresholds are Meridian's compatibility policy, not Google's token
 allocations. The selected Gemini family stays fixed; for example an 8192 budget
-on `gemini-3.8-flash-low` selects `gemini-3.8-flash-medium` and passes
-`--effort medium`. The target must appear in the signed-in account's `agy models`
-list. A missing variant is rejected without a model call; Meridian never switches
-to a different family or provider. Google-hosted Claude models are not mapped.
-Conflicting explicit effort and numeric budget settings are rejected.
+on `gemini-3.8-flash-low` (or `gemini-3.8-flash`) selects
+`gemini-3.8-flash-medium` (or the closest discovered variant in that family if
+`-medium` is absent) and passes `--effort medium`. The family must appear in the
+signed-in account's `agy models` list. A missing family is rejected without a
+model call; Meridian never switches to a different family or provider.
+Google-hosted Claude models are not mapped. Conflicting explicit effort and
+numeric budget settings are rejected.
 
 For Pi, change the model entry above to `"reasoning": true` and
 `"maxTokens": 32768`, then use `--thinking low`, `medium`, or `high`. Pi clamps
@@ -517,10 +562,12 @@ and configure a model's `options` or a named variant with
 `{"thinking":{"type":"enabled","budgetTokens":8192}}`. Keep `temperature: false`.
 Pi/OpenCode still own tool execution, approvals, skills and client subagents.
 
-JSON and SSE responses expose `x-meridian-thinking-budgets: approximate-effort`,
-`x-meridian-effective-model` and, when selected, `x-meridian-effective-effort`.
-The response model and request telemetry use the effective CLI model. Health
-reports `capabilities.thinkingBudgets: "approximate-gemini-effort"` when enabled.
+When adaptation occurs, JSON and SSE responses expose
+`x-meridian-thinking-budgets: approximate-effort` (for numeric budgets),
+`x-meridian-effective-model`, and (when effort is set)
+`x-meridian-effective-effort`. The response model and request telemetry use the
+effective CLI model. Health reports `capabilities.thinkingBudgets:
+"approximate-gemini-effort"` when enabled.
 Changing effort between completed turns can replay history rather than reuse a
 process; changing it while a tool result is pending is rejected by the existing
 continuation contract. Client thinking `off` leaves the chosen model unchanged;
@@ -554,9 +601,10 @@ account credentials, and allow at most three redirects and 6 MiB per image.
 The existing 8 MiB request limit includes base64 bytes. Meridian validates the
 encoding and media signature, writes the supplied bytes into its private turn
 workspace, and replaces them with attachment references in the CLI prompt.
-Only exact generated attachment paths are allowed through `view_file`; no
-caller filesystem path is read by Meridian. Files disappear when the turn
-process exits. The CLI can retain its own conversation records as usual.
+Only exact generated attachment paths are allowed through the native viewer.
+agy 1.5 uses `read_file` with `Path`. Older viewer requests use `view_file`
+with `AbsolutePath`. Files disappear when the turn process exits. The CLI can
+retain its own conversation records as usual.
 Actual Pi/OpenCode attachment and read-tool flows have been verified with PNGs;
 other accepted formats still depend on the selected model's vision support.
 
@@ -606,6 +654,30 @@ schema output, forced tool selection/continuation, text stops through JSON/SSE
 and a multi-megabyte image request through production Node and live CLI vision.
 
 
+## Warm context and cold replay
+
+Matching live conversations already submit only the new input. The per-step
+and context budgets bound how far that reuse can grow. On context exhaustion,
+the next ordinary continuation starts a fresh trimmed conversation, which can
+then reuse its process again. A cold replay can shorten or omit older completed
+turns. The latest user instruction and complete retained tool pairs are kept.
+If the latest content still cannot fit, the request fails explicitly.
+The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
+overestimating many dense CJK inputs. With the default settings, a CJK-only input
+around 54 KB may now need splitting even though it fit the older byte guard.
+The 52,000 and 480,000 defaults are safety margins below the observed 64,000
+single-step limit and the reported 512,000 model window, respectively.
+
+Optional chunking sends old history in separate priming inputs with tools
+disabled. Each completed input must be identified before the next is sent.
+Priming output is not part of the client answer; its usage is counted in
+telemetry. Structured output or native browser/subagent grants use one bounded
+cold input. Dense histories with tools have encountered native subscriber lag
+even when each planned step fits, so chunking remains opt-in.
+The final input explicitly includes the most recent user goal when the last
+unit is only a tool result. Plans exceeding the step count or an indivisible
+unit's input budget fail before starting the model.
+
 ## What the remaining limits mean
 
 The [support and recovery checklist](antigravity-support.md) separates supported
@@ -617,7 +689,7 @@ It includes recovery instructions and practical execution budgets.
 | --- | --- | --- |
 | Hard `max_tokens` | Enforce an exact upper bound on generated tokens | The requested limit is advisory. A long answer or tool loop can use more quota and time than that number suggests. Response byte limits and process deadlines remain enforced. |
 | Numeric thinking budget | Allocate a specific number of tokens to internal reasoning | Opt-in adaptation maps client budgets to Gemini low/medium/high effort. This enables client controls without promising an exact reasoning-token allowance. |
-| `temperature`, `top_p`, `top_k` | Tune how the model samples its next tokens | No direct randomness/diversity tuning. Prompts can request a style, but do not implement sampling parameters or guarantee repeatability. |
+| `temperature`, `top_p`, `top_k` | Tune how the model samples its next tokens | Numeric values are accepted and ignored (not forwarded). Prompts can request a style, but do not implement sampling parameters or guarantee repeatability. |
 
 These controls do not determine whether file editing, shell commands, search,
 images or client delegation are available. Truncating returned text locally would
@@ -698,7 +770,8 @@ Only input/output items carry forward through a response ID: resend the desired
 `instructions`, tools and controls on each call. Ordinary forks are independent;
 changing instructions or model causes full-history replay. Pending tool results
 may refresh instructions and tool definitions through completed-history replay;
-delivered history, model, session and execution controls must still match. JSON and
+a changed complete history/batch may retire a single idle owner with native grants
+disabled; model, session and execution controls must still match. JSON and
 streaming responses are stored only on successful completion; failed/cancelled
 foreground streams are not published. Deleting an ancestor does not delete
 already-created descendants. `background: true` requires storage and returns a
@@ -718,10 +791,15 @@ returns the same explicitly labeled estimate.
 
 `/v1/messages/count_tokens` returns `input_tokens`, `estimated: true`, the
 `x-meridian-token-count: estimate` header and an `estimation` object. It uses
-UTF-8 bytes divided by four plus an image allowance. Hidden CLI context and
+an estimate of ASCII bytes divided by four plus a conservative allowance for
+each non-ASCII UTF-8 byte and images. Hidden CLI context and
 unprocessed PDF/audio/video contents are excluded and explicitly counted in
 `excluded_unprocessed_media`. It performs no fetching, rendering, transcription
 or model call. It is neither an exact tokenizer nor an upper-bound quota estimate.
+Because it performs no `agy models` discovery, unsuffixed Gemini models with
+`output_config.effort` or opted-in numeric `thinking.budget_tokens` are mapped
+syntactically without verifying discovered family variants (unlike
+`/v1/messages`, which rejects undiscovered families).
 
 ## Locally adapted documents, audio and video
 
@@ -827,8 +905,12 @@ not arbitrary third-party plugin code or TUI-only extension rendering.
 
 ### Disconnect after a completed client action
 
-If a tool-result continuation is cancelled before Meridian emits another client
-call, an exact retry can replay its completed history after the old CLI exits.
+If a tool-result continuation fails or is cancelled before Meridian emits another
+client call, an exact retry can replay its completed history after the old CLI exits.
+Eligible statuses are 401, 408, 429, 499 and 5xx; normal backoff or account
+correction is still required before retrying. Other deterministic failures keep
+the consumed-result 409. A recovery-state write failure is logged while the
+original failure and Retry-After are preserved.
 Retries arriving during cleanup wait for that exit. The result IDs stay consumed;
 a bounded exception binds the entire history, tool result, instructions, tools,
 model, session, execution controls and tool choice. Concurrent retries cannot
