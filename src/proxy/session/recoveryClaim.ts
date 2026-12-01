@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { hostname } from "node:os"
+import { abandonedBySelf, lockRegistryId } from "./liveLockTokens"
 import {
   captureProcessIncarnation,
   parseProcessIncarnation,
@@ -13,6 +14,7 @@ export interface RecoveryClaimOwner {
   version: typeof RECOVERY_CLAIM_VERSION
   generation: string
   token: string
+  lockRegistryId?: string
   pid: number
   hostname: string
   createdAt: number
@@ -27,6 +29,7 @@ export function createRecoveryClaimOwner(generation: string): RecoveryClaimOwner
     version: RECOVERY_CLAIM_VERSION,
     generation,
     token: randomUUID(),
+    lockRegistryId,
     pid: process.pid,
     hostname: hostname(),
     createdAt: Date.now(),
@@ -57,6 +60,7 @@ export function parseRecoveryClaimOwner(value: unknown): RecoveryClaimOwner | un
     version: RECOVERY_CLAIM_VERSION,
     generation: owner.generation,
     token: owner.token,
+    lockRegistryId: typeof owner.lockRegistryId === "string" ? owner.lockRegistryId : undefined,
     pid: owner.pid,
     hostname: owner.hostname,
     createdAt: owner.createdAt,
@@ -78,6 +82,18 @@ export function recoveryClaimOwnerIsDead(
   probe: (incarnation: ProcessIncarnation) => boolean = processIncarnationIsDead,
 ): boolean {
   return probe(owner.incarnation)
+}
+
+/**
+ * Whether recovery may retire this claim: its owner is proven dead, or it is a
+ * claim this registry left behind (its cleanup failed) that no recovery
+ * here still holds.
+ */
+export function recoveryClaimIsAbandoned(
+  owner: RecoveryClaimOwner,
+  probe: (incarnation: ProcessIncarnation) => boolean = processIncarnationIsDead,
+): boolean {
+  return abandonedBySelf(owner) || recoveryClaimOwnerIsDead(owner, probe)
 }
 
 export function getRecoveryClaimPath(lockPath: string, generation: string): string {

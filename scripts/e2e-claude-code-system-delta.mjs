@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 // Real SDK/HTTP gate for trailing-system checkpoint delivery: Claude Code by
-// default, Oh My Pi's mid-conversation system turn with `--agent pi`, and
-// OpenCode 2's instruction update with `--agent opencode`.
+// default, Oh My Pi with --agent pi, OpenCode 2 with --agent opencode,
+// and a LiteLLM gateway with --agent passthrough and E2E_LITELLM_BIN.
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import {resolveOpenCodeV2Client, loadOpenCodeV2Client} from "./lib-opencode-v2-client-preflight.mjs"
 import {resolveOpenCodeScrub, configureOpenCodeScrub, verifyOpenCodeScrub} from "./lib-opencode-scrub-preflight.mjs"
-import { randomUUID } from "node:crypto"
-import { mkdtempSync, realpathSync } from "node:fs"
+import { randomBytes, randomUUID } from "node:crypto"
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { deflateSync } from "node:zlib"
@@ -33,20 +35,23 @@ const querySpy = spyOn(sdk, "query").mockImplementation(input => {
 
 const stream = process.argv.includes("--stream")
 const agent = process.argv.includes("--agent") ? process.argv[process.argv.indexOf("--agent") + 1] : "claude-code"
-assert(["claude-code", "pi", "opencode"].includes(agent), `unsupported --agent ${agent}`)
+assert(["claude-code", "pi", "opencode", "passthrough"].includes(agent), `unsupported --agent ${agent}`)
+const liteLLMBin = process.env.E2E_LITELLM_BIN
+assert(agent !== "passthrough" || liteLLMBin, "E2E_LITELLM_BIN is required for --agent passthrough")
 const clientInstallation = agent === "opencode" ? resolveOpenCodeV2Client(process.env.E2E_CLIENT_PLUGIN_PATH) : undefined
 const scrubInstallation = agent === "opencode" ? resolveOpenCodeScrub(process.env.E2E_PLUGIN_PATH) : undefined
 const image = process.argv.includes("--image")
 const reviseHistory = process.argv.includes("--revise-history")
 const insertHistory = process.argv.includes("--insert-history")
 const blankReminder = process.argv.includes("--blank-reminder")
-const expectResume = !reviseHistory && !insertHistory && !blankReminder
+const expectResume = !reviseHistory && !insertHistory && !blankReminder && !process.argv.includes("--expect-replay")
 const root = realpathSync(mkdtempSync(join(tmpdir(), "meridian-cc-system-delta-")))
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("MERIDIAN_") || key.startsWith("CLAUDE_PROXY_")) delete process.env[key]
 }
 Object.assign(process.env, { MERIDIAN_CONFIG_DIR: join(root, "config"), MERIDIAN_SESSION_DIR: join(root, "sessions"),
   MERIDIAN_WORKDIR: root, MERIDIAN_TELEMETRY_PERSIST: "0", MERIDIAN_PASSTHROUGH: "1" })
+if (agent === "passthrough") process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
 const { startProxyServer } = await import("../src/proxy/server.ts")
 const { lookupSharedSession } = await import("../src/proxy/sessionStore.ts")
 const { telemetryStore } = await import("../src/telemetry/index.ts")
@@ -74,14 +79,44 @@ const address = instance.server.address()
 assert(address && typeof address === "object")
 const key = `cc-system-${randomUUID()}`
 let clientPlugin
+let gateway
+const gatewayKey = liteLLMBin && "sk-" + randomBytes(32).toString("hex")
+let messagesUrl = `http://127.0.0.1:${address.port}/v1/messages`
+async function startLiteLLMGateway(target) {
+  const config = join(root, "litellm.json")
+  writeFileSync(config, JSON.stringify({ general_settings: { pass_through_endpoints: [{
+    path: "/v1/messages", target, forward_headers: true, methods: ["POST"],
+  }] }, litellm_settings: { telemetry: false } }))
+  gateway = spawn(liteLLMBin, ["--config", config, "--host", "127.0.0.1", "--port", "0"], {
+    cwd: root, env: { HOME: root, PATH: process.env.PATH, LITELLM_TELEMETRY: "False", LITELLM_MASTER_KEY: gatewayKey },
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  const ready = new Promise((resolve, reject) => {
+    let log = ""
+    gateway.stderr.setEncoding("utf8").on("data", chunk => {
+      log = (log + chunk).slice(-4000)
+      const running = /Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/.exec(log)
+      if (running) resolve(running[1] + "/v1/messages")
+    })
+    gateway.once("error", reject)
+    gateway.once("exit", code => reject(new Error("LiteLLM exited with " + code + "\n" + log)))
+  })
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("LiteLLM did not start within 45 seconds")), 45_000)
+  })
+  try { return await Promise.race([ready, timeout]) } finally { clearTimeout(timer) }
+}
 const tools = [{ name: "get_fixture", description: "Return a JavaScript fixture value.",
   input_schema: { type: "object", properties: {}, additionalProperties: false } }]
 async function request(messages) {
-  const baseHeaders = { "content-type": "application/json", "user-agent": agent === "opencode" ? "opencode/2.0.21" : "claude-cli/2.1.259",
+  const baseHeaders = agent === "passthrough"
+    ? { "content-type": "application/json", "x-litellm-session-id": key, authorization: "Bearer " + gatewayKey }
+    : { "content-type": "application/json", "user-agent": agent === "opencode" ? "opencode/2.0.21" : "claude-cli/2.1.259",
       ...(agent === "claude-code" ? {} : { "x-meridian-agent": agent }),
       }
   const headers = clientPlugin ? await clientPlugin.headers(baseHeaders) : baseHeaders
-  const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
+  const response = await fetch(messagesUrl, {
     method: "POST", headers,
     body: JSON.stringify({ model: process.env.E2E_MODEL ?? "claude-haiku-4-5-20251001", max_tokens: 200, stream, tools, messages, metadata: { user_id: JSON.stringify({ session_id: key }) } }),
     signal: AbortSignal.timeout(90_000),
@@ -102,6 +137,7 @@ async function request(messages) {
     ? { ...block, input: json ? JSON.parse(json) : block.input } : block)
 }
 try {
+  if (agent === "passthrough") messagesUrl = await startLiteLLMGateway(messagesUrl)
   if (clientInstallation) {
     clientPlugin = await loadOpenCodeV2Client(clientInstallation, key)
     verifyOpenCodeScrub(await (await fetch(`http://127.0.0.1:${address.port}/plugins/list`)).json(), scrubInstallation)
@@ -137,7 +173,7 @@ try {
   if (reviseHistory) assert(!answer.includes(originalContext), "Removed opening context leaked into the answer")
   if (insertHistory) assert(answer.includes(insertedIdentifier), "Inserted user context must reach the answer")
   assert.equal(metric?.adapter, agent, "Request must run through the selected adapter")
-  assert.equal(metric?.isResume, expectResume, "Only unchanged history may resume its checkpoint")
+  assert.equal(metric?.isResume, expectResume, "Tool checkpoint did not take the expected resume or replay path")
   assert.equal(queryOptions[1]?.resumeSessionAt, expectResume ? source.passthroughToolCallAssistantUuid : undefined)
   assert(!JSON.stringify(queryOptions[1]?.systemPrompt).includes(marker), "Reminder was escalated into the SDK system prompt")
   const current = lookupSharedSession(key)
@@ -156,5 +192,10 @@ try {
   console.log(JSON.stringify({ result: "PASS", stream, reminderDelivered: !blankReminder, sourceUnchanged: true, clientPlugin: clientPlugin?.report, scrub }))
 } finally {
   querySpy.mockRestore()
+  if (gateway?.pid && gateway.exitCode === null && gateway.signalCode === null) {
+    const exited = once(gateway, "exit")
+    gateway.kill()
+    await exited
+  }
   try { await instance.close() } finally { await clientPlugin?.cleanup() }
 }
