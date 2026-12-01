@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
-import { hostname } from "node:os"
+import { hostname, uptime } from "node:os"
 import { basename, dirname, join } from "node:path"
 import {
   chmod,
@@ -24,9 +24,16 @@ import {
   getRecoveryClaimPath,
   getRecoveryClaimTombstonePath,
   parseRecoveryClaimOwnerJson,
-  recoveryClaimOwnerIsDead,
+  recoveryClaimIsAbandoned,
   type RecoveryClaimOwner,
 } from "./recoveryClaim"
+import {
+  DEFAULT_RELEASE_RETRY_DELAYS_MS,
+  abandonedBySelf,
+  dropLockToken,
+  holdLockToken,
+  lockRegistryId,
+} from "./liveLockTokens"
 import {
   captureProcessIncarnation,
   parseProcessIncarnation,
@@ -38,19 +45,10 @@ const OWNER_FILE = "owner.json"
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000
 const DEFAULT_STALE_AFTER_MS = 30_000
 const DEFAULT_RETRY_DELAY_MS = 25
-/** The last delay repeats until the abandoned lock is gone. */
-const DEFAULT_RELEASE_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000, 60_000]
-
-/**
- * Tokens of the leases this process currently holds, across every coordinator
- * instance. A lock stamped with this process's incarnation whose token is not
- * here was released by its lease, so it is abandoned, not live. Kept on
- * `globalThis` so a second copy of this module in the same process shares it
- * instead of reading the other copy's live leases as abandoned.
- */
-const LIVE_LEASE_TOKENS: unique symbol = Symbol.for("meridian.crossProcessTurn.liveLeaseTokens")
-const leaseTokenRegistry = globalThis as typeof globalThis & { [LIVE_LEASE_TOKENS]?: Set<string> }
-const liveLeaseTokens = leaseTokenRegistry[LIVE_LEASE_TOKENS] ??= new Set<string>()
+// os.uptime() is whole seconds on some platforms, so the boot instant derived
+// from it can land up to a second late. Only activity clearly before it counts
+// as belonging to an earlier boot.
+const BOOT_CLOCK_TOLERANCE_MS = 5_000
 
 export interface CrossProcessTurnCoordinatorOptions {
   /** Maximum time an acquire may wait. Acquires always have a finite bound. */
@@ -66,6 +64,8 @@ export interface CrossProcessTurnCoordinatorOptions {
    * last delay repeats until the lock is gone; an empty list disables retries.
    */
   releaseRetryDelaysMs?: readonly number[]
+  /** Wall-clock instant the host booted. Injected by tests. */
+  bootTimeMs?: () => number
 }
 
 export interface CrossProcessTurnLease {
@@ -76,6 +76,7 @@ export interface CrossProcessTurnLease {
 
 interface OwnerRecord {
   token: string
+  lockRegistryId?: string
   pid: number
   hostname: string
   createdAt: number
@@ -87,6 +88,10 @@ interface LockSnapshot {
   ino: bigint
   mtimeMs: number
   owner?: OwnerRecord
+  /**
+   * Freshest heartbeat. Without a readable owner the token is unknown, so this
+   * is the newest of owner.json and every heartbeat file in the directory.
+   */
   heartbeatMtimeMs?: number
 }
 
@@ -145,8 +150,9 @@ async function readOwner(lockPath: string): Promise<OwnerRecord | undefined> {
     value = JSON.parse(raw)
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
-    // A process may die during its owner write. Keep the incomplete directory
-    // busy until its mtime becomes stale.
+    // A host crash can leave owner.json with its size but not its data (all
+    // NUL bytes). canRecover decides when such an ownerless directory is
+    // abandoned.
     return undefined
   }
   if (
@@ -192,6 +198,8 @@ async function snapshotLock(lockPath: string): Promise<LockSnapshot | undefined>
     } catch (error) {
       if (!isErrno(error, "ENOENT")) throw error
     }
+  } else {
+    heartbeatMtimeMs = await newestOwnerlessActivity(lockPath)
   }
 
   return {
@@ -203,6 +211,31 @@ async function snapshotLock(lockPath: string): Promise<LockSnapshot | undefined>
   }
 }
 
+async function newestOwnerlessActivity(lockPath: string): Promise<number | undefined> {
+  let names: string[]
+  try {
+    names = await readdir(lockPath)
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return undefined
+    throw error
+  }
+  let newest: number | undefined
+  for (const name of names) {
+    if (name !== OWNER_FILE && !name.startsWith("heartbeat-")) continue
+    try {
+      const { mtimeMs } = await stat(join(lockPath, name))
+      newest = newest === undefined ? mtimeMs : Math.max(newest, mtimeMs)
+    } catch (error) {
+      if (!isErrno(error, "ENOENT")) throw error
+    }
+  }
+  return newest
+}
+
+function currentBootTimeMs(): number {
+  return Date.now() - uptime() * 1000
+}
+
 function sameIdentity(left: LockSnapshot, right: LockSnapshot): boolean {
   return left.dev === right.dev && left.ino === right.ino
 }
@@ -211,22 +244,28 @@ function ownerIsDead(owner: OwnerRecord | undefined): boolean {
   return owner ? processIncarnationIsDead(owner.incarnation) : false
 }
 
-function sameIncarnation(left: ProcessIncarnation, right: ProcessIncarnation): boolean {
-  return left.pid === right.pid
-    && left.hostId === right.hostId
-    && left.bootId === right.bootId
-    && left.startId === right.startId
-    && left.startIdKind === right.startIdKind
+interface RecoveryPolicy {
+  staleAfterMs: number
+  bootTimeMs: () => number
 }
 
-/** A lock this exact process published and no longer holds a lease for. */
-function abandonedBySelf(owner: OwnerRecord): boolean {
-  if (liveLeaseTokens.has(owner.token)) return false
-  const current = captureProcessIncarnation()
-  return current !== undefined && sameIncarnation(owner.incarnation, current)
+/**
+ * Whether an ownerless lock's last activity is from before the current boot.
+ *
+ * Nothing from an earlier boot is still running, so such a lock cannot belong
+ * to a live process, whatever wrote it. Activity during this boot proves
+ * nothing either way: an older writer may be paused between creating the
+ * directory and its owner write, or a live holder's owner record may be
+ * unreadable for another reason. Those stay fail-closed however old they are
+ * (#1223: elapsed time alone admitted a second holder while the first was
+ * alive). Every heartbeat file counts as activity, since the token is unknown.
+ */
+function ownerlessFromEarlierBoot(snapshot: LockSnapshot, policy: RecoveryPolicy): boolean {
+  const lastActivity = Math.max(snapshot.mtimeMs, snapshot.heartbeatMtimeMs ?? 0)
+  return lastActivity < policy.bootTimeMs() - BOOT_CLOCK_TOLERANCE_MS
 }
 
-function canRecover(snapshot: LockSnapshot, staleAfterMs: number, now = Date.now()): boolean {
+function canRecover(snapshot: LockSnapshot, policy: RecoveryPolicy, now = Date.now()): boolean {
   // This process released the lease, but the release failed (for example
   // ENOSPC while renaming the lock away). Its heartbeat has stopped and its
   // turn is over, but the owner process is alive, so the dead-owner rule
@@ -234,16 +273,16 @@ function canRecover(snapshot: LockSnapshot, staleAfterMs: number, now = Date.now
   if (snapshot.owner && abandonedBySelf(snapshot.owner)) return true
   // Never steal from a process that may still be executing: without a fencing
   // token in sessions.json, a stale-but-live owner could later overwrite its
-  // successor. Same-host PID death is authoritative. Ownerless half-created
-  // directories are recoverable only after their quarantine age. Cross-host
-  // locks fail closed and require operator cleanup after the host is confirmed
-  // dead.
-  const lastHeartbeat = snapshot.heartbeatMtimeMs ?? snapshot.mtimeMs
-  if (now - lastHeartbeat <= staleAfterMs) return false
+  // successor. Same-host PID death is authoritative. An ownerless directory is
+  // recoverable only when its last activity predates the current boot.
+  // Cross-host locks fail closed and require operator cleanup after the host
+  // is confirmed dead.
+  const lastHeartbeat = snapshot.owner
+    ? snapshot.heartbeatMtimeMs ?? snapshot.mtimeMs
+    : Math.max(snapshot.mtimeMs, snapshot.heartbeatMtimeMs ?? 0)
+  if (now - lastHeartbeat <= policy.staleAfterMs) return false
   if (snapshot.owner) return ownerIsDead(snapshot.owner)
-  // A canonical directory without owner.json may be an initializer suspended
-  // after mkdir. Its ownership is uncertain, so recovery must fail closed.
-  return false
+  return ownerlessFromEarlierBoot(snapshot, policy)
 }
 
 interface RecoveryClaimSnapshot {
@@ -277,6 +316,9 @@ async function tryPublishRecoveryClaim(
   generation: string,
 ): Promise<RecoveryClaimOwner | undefined> {
   const owner = createRecoveryClaimOwner(generation)
+  // Held until the recoverer releases the claim (see liveLockTokens).
+  holdLockToken(owner.token)
+  let claimed = false
   const candidate = `${claimPath}.candidate-${process.pid}-${owner.token}`
   let handle: Awaited<ReturnType<typeof open>> | undefined
   let published = false
@@ -301,25 +343,28 @@ async function tryPublishRecoveryClaim(
       await rename(candidate, claimPath)
       published = true
       await syncDirectoryDurably(dirname(claimPath))
+      claimed = true
       return owner
     } catch (error) {
       if (await directoryRenameWasBlocked(error, claimPath)) return undefined
       throw error
     }
   } finally {
+    // Unless the caller now owns the claim, nothing here holds it.
+    if (!claimed) dropLockToken(owner.token)
     await handle?.close().catch(() => undefined)
     if (!published) await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
-/** Retire only the observed dead claim generation. Its tombstone fences ABA. */
+/** Retire only the observed abandoned claim generation. Its tombstone fences ABA. */
 async function retireDeadRecoveryClaim(claimPath: string, generation: string): Promise<boolean> {
   const observed = await snapshotRecoveryClaim(claimPath)
   if (!observed) return true
   if (
     !observed.owner
     || observed.owner.generation !== generation
-    || !recoveryClaimOwnerIsDead(observed.owner)
+    || !recoveryClaimIsAbandoned(observed.owner)
   ) return false
 
   const tombstone = getRecoveryClaimTombstonePath(claimPath, observed.owner.token)
@@ -339,7 +384,7 @@ async function retireDeadRecoveryClaim(claimPath: string, generation: string): P
     || !currentOwner
     || currentOwner.token !== observed.owner.token
     || currentOwner.generation !== generation
-    || !recoveryClaimOwnerIsDead(currentOwner)
+    || !recoveryClaimIsAbandoned(currentOwner)
   ) return false
 
   try {
@@ -408,6 +453,7 @@ export class CrossProcessTurnCoordinator {
   private readonly heartbeatIntervalMs: number
   private readonly retryDelayMs: number
   private readonly releaseRetryDelaysMs: readonly number[]
+  private readonly recoveryPolicy: RecoveryPolicy
 
   constructor(root: string, options: CrossProcessTurnCoordinatorOptions = {}) {
     if (!root) throw new TypeError("root must not be empty")
@@ -433,6 +479,10 @@ export class CrossProcessTurnCoordinator {
     }
     this.releaseRetryDelaysMs = (options.releaseRetryDelaysMs ?? DEFAULT_RELEASE_RETRY_DELAYS_MS)
       .map((delay) => positiveFinite(delay, "releaseRetryDelaysMs"))
+    this.recoveryPolicy = {
+      staleAfterMs: this.staleAfterMs,
+      bootTimeMs: options.bootTimeMs ?? currentBootTimeMs,
+    }
   }
 
   /** Whether any process holds the turn lock for key, or left it behind stale. */
@@ -485,7 +535,7 @@ export class CrossProcessTurnCoordinator {
       }
 
       const snapshot = await snapshotLock(lockPath)
-      if (snapshot && canRecover(snapshot, this.staleAfterMs)) {
+      if (snapshot && canRecover(snapshot, this.recoveryPolicy)) {
         await this.recover(lockPath, snapshot)
         continue
       }
@@ -502,13 +552,17 @@ export class CrossProcessTurnCoordinator {
     if (!incarnation) throw new Error("cannot capture turn-lock owner process incarnation")
     const owner: OwnerRecord = {
       token: randomUUID(),
+      lockRegistryId,
       pid: process.pid,
       hostname: hostname(),
       createdAt: Date.now(),
       incarnation,
     }
+    // Held from before publication until the lease's release attempt is over.
+    holdLockToken(owner.token)
     const candidate = `${lockPath}.candidate-${process.pid}-${owner.token}`
     let published = false
+    let acquired = false
     try {
       await mkdir(candidate, { mode: 0o700 })
       await writeFile(join(candidate, OWNER_FILE), JSON.stringify(owner), {
@@ -531,8 +585,11 @@ export class CrossProcessTurnCoordinator {
         throw error
       }
 
-      return this.createLease(lockPath, owner, Date.now() - arrivedAt)
+      const lease = this.createLease(lockPath, owner, Date.now() - arrivedAt)
+      acquired = true
+      return lease
     } finally {
+      if (!acquired) dropLockToken(owner.token)
       if (!published) await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
     }
   }
@@ -548,7 +605,6 @@ export class CrossProcessTurnCoordinator {
     let released = false
     let releasePromise: Promise<void> | undefined
 
-    liveLeaseTokens.add(owner.token)
     const timer = setInterval(() => {
       if (refreshing || released) return
       refreshing = true
@@ -584,7 +640,7 @@ export class CrossProcessTurnCoordinator {
           .finally(() => {
             // The turn is over whether or not the directory moved. Dropping the
             // token lets this process reclaim a lock the release left behind.
-            liveLeaseTokens.delete(owner.token)
+            dropLockToken(owner.token)
           })
         return releasePromise
       },
@@ -627,8 +683,10 @@ export class CrossProcessTurnCoordinator {
   }
 
   private async recover(lockPath: string, snapshot: LockSnapshot): Promise<void> {
+    // An ownerless lock has no token, so its directory identity names the
+    // generation. Recovery re-checks that identity before moving anything.
     const generation = snapshot.owner?.token
-    if (!generation) return
+      ?? `ownerless:${snapshot.dev}:${snapshot.ino}:${snapshot.mtimeMs}`
     const claimPath = getRecoveryClaimPath(lockPath, generation)
     let claimOwner = await tryPublishRecoveryClaim(claimPath, generation)
     if (!claimOwner) {
@@ -646,7 +704,7 @@ export class CrossProcessTurnCoordinator {
         generationResolved = true
         return
       }
-      if (!canRecover(current, this.staleAfterMs)) return
+      if (!canRecover(current, this.recoveryPolicy)) return
 
       const movedPath = `${lockPath}.stale-${randomUUID()}`
       await rename(lockPath, movedPath)
@@ -656,11 +714,16 @@ export class CrossProcessTurnCoordinator {
         throw new CrossProcessTurnOwnershipError("Lock changed during claimed stale recovery")
       }
       await rm(movedPath, { recursive: true })
+      if (!current.owner) {
+        console.error(`[crossProcessTurnCoordinator] reclaimed turn lock ${basename(lockPath)} with no readable owner from before the current boot`)
+      }
     } catch (error) {
       if (isErrno(error, "ENOENT")) generationResolved = true
       else throw error
     } finally {
       await releaseRecoveryClaim(claimPath, claimOwner)
+      // A claim whose cleanup failed now reads as abandoned, not live.
+      dropLockToken(claimOwner.token)
       if (generationResolved) {
         await cleanupRecoveryTombstones(claimPath).catch((error) => {
           console.error("[crossProcessTurnCoordinator] recovery tombstone cleanup failed:", (error as Error).message)
