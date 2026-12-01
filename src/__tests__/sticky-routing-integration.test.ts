@@ -93,21 +93,17 @@ async function postClaudeCode(app: any, session: string, agentId?: string) {
 
 describe("Integration: sticky profile routing (#383)", () => {
   let app: any
-  let sweepSessionGc: (() => Promise<void>) | undefined
+  let proxy: ReturnType<typeof createProxyServer> | undefined
   let savedRouting: string | undefined
   let savedPassthrough: string | undefined
 
   beforeAll(() => {
-    const proxy = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES })
+    proxy = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES })
     app = proxy.app
-    sweepSessionGc = proxy.sweepSessionGc
   })
 
-  // A published session fires a session GC sweep without awaiting it. Drain it
-  // before the file ends: a sweep still running when the next file switches the
-  // session store directory takes its session-gc.json lock there instead.
   afterAll(async () => {
-    await sweepSessionGc?.()
+    await proxy?.closeBackend?.()
   })
 
   beforeEach(() => {
