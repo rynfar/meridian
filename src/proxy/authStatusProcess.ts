@@ -40,6 +40,7 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
   let callbackDone = false
   let callbackError: Error | null = null
   let stdout = ''
+  let stderr = ''
   let exitSeen = false
   let exitCode: number | null = null
   let exitSignal: NodeJS.Signals | null = null
@@ -69,11 +70,11 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
     clearTimeout(processTimer); clearTimeout(killTimer); clearTimeout(joinTimer)
     resolveJoined()
     if (failure) rejectResult(failure)
-    // execFile's callback error omits stdout; promisify used to attach it.
-    // Keep the captured answer for numeric diagnostics without printing it.
-    else if (callbackError) rejectResult(Object.assign(callbackError, { stdout }))
+    // execFile's callback error omits the captured streams. Auth needs both to
+    // distinguish a complete negative answer from a connection failure.
+    else if (callbackError) rejectResult(Object.assign(callbackError, { stdout, stderr }))
     else if (!exitSeen || exitCode !== 0 || exitSignal !== null) {
-      rejectResult(Object.assign(new Error('Claude auth-status process did not exit successfully'), { code: exitCode, signal: exitSignal, stdout }))
+      rejectResult(Object.assign(new Error('Claude auth-status process did not exit successfully'), { code: exitCode, signal: exitSignal, stdout, stderr }))
     } else resolveResult(stdout)
   }
 
@@ -114,8 +115,8 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
       ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
       ...(options.env ? { env: options.env } : {}),
     }
-    const callback = (error: Error | null, output: string) => {
-      callbackDone = true; callbackError = error; stdout = output
+    const callback = (error: Error | null, out: string, err: string) => {
+      callbackDone = true; callbackError = error; stdout = out; stderr = err
       complete()
     }
     child = 'shell' in command

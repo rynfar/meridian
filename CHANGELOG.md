@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.96.0](https://github.com/rynfar/meridian/compare/meridian-v1.95.1...meridian-v1.96.0) (2026-11-30)
+
+
+### Features
+
+* **antigravity:** size the context safety budget by model family ([#1600](https://github.com/rynfar/meridian/issues/1600)) ([7e52145](https://github.com/rynfar/meridian/commit/7e521454f5027c3c1669f35fe4c00cfdff82e45c))
+
+
+### Bug Fixes
+
+* **antigravity:** deliver tool results above agy's 10 KB inline MCP limit through an allow-listed file ([#1625](https://github.com/rynfar/meridian/issues/1625)) ([62dcea3](https://github.com/rynfar/meridian/commit/62dcea348b6bacde1250d59d67c7f500e92a4519))
+* **antigravity:** ignore boundary whitespace in assistant text when matching history ([#1615](https://github.com/rynfar/meridian/issues/1615)) ([868b837](https://github.com/rynfar/meridian/commit/868b837215e035b8a169370aba6cb53ec6fe92d4))
+* **antigravity:** preserve context on resumed conversations ([#1628](https://github.com/rynfar/meridian/issues/1628)) ([38e7051](https://github.com/rynfar/meridian/commit/38e70510fc5b002460171f177024a9a0aa53f203))
+* **passthrough:** resume LiteLLM tool rounds with trailing reminders ([#1627](https://github.com/rynfar/meridian/issues/1627)) ([8cf4078](https://github.com/rynfar/meridian/commit/8cf407825c0b091c649a336735c0e8a3dd089b5f))
+
 ## [1.95.1](https://github.com/rynfar/meridian/compare/meridian-v1.95.0...meridian-v1.95.1) (2026-11-30)
 
 

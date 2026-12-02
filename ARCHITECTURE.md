@@ -68,9 +68,16 @@ renders unknown content blocks as text (preserving strict malformed known-block 
 valid hosted server tools without `input_schema` (converting matching `tool_choice` to serial-constraint-preserving `auto`, exposed by
 `antigravity.ts` via `x-meridian-dropped-tools` and one warning log per request), and ignores
 numeric `temperature`/`top_p`/`top_k`.
-Its opt-in numeric thinking-budget normalization maps to Gemini
-effort variants before continuation identity is calculated; runtime model discovery
-checks availability, and responses expose the effective model.
+Under explicit opt-in (`MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1`),
+numeric thinking-budget normalization retains baseline threshold remapping to the
+closest discovered Gemini effort variant for both suffixed and unsuffixed Gemini
+slugs; without enabled numeric thinking, effort mapping (`minimal` -> `low`,
+`xhigh`/`max` -> discovered `-xhigh` or `-high`) maps unsuffixed Gemini models
+to the closest discovered variant while keeping explicit
+`-low`/`-medium`/`-high`/`-xhigh` suffixes authoritative
+over `output_config.effort`, all before continuation identity is calculated.
+Runtime model discovery checks availability, and responses expose the effective
+model when adapted.
 `antigravityRuntime.ts` owns the official CLI subprocesses and loopback MCP transport.
 Its bounded interrupted-continuation fingerprints permit only exact completed-result
 replay after cancellation, a retryable failed response (401/408/429/499/5xx) or a deadline joins the old process, before any subsequent client
@@ -296,6 +303,7 @@ src/
 │   ├── sseFailureSniff.ts     ← SSE framing/classification and bounded priority stream transport (leaf)
 │   ├── models.ts              ← Model mapping, Claude executable resolution
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
+│   ├── claudeAuthProbe.ts      ← Classifies completed Claude auth subprocess replies
 │   ├── claudeResolverOwnership.ts ← Independent leases for shared async resolver custody
 │   ├── authStatusOwnership.ts ← Per-instance ownership of shared auth-status refreshes
 │   ├── claudeExecutablePreference.ts ← System/bundled/custom executable choice, read from settings.json (leaf)

@@ -1,4 +1,8 @@
 import { describe, expect, it, spyOn } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { profileList } from "../proxy/profileCli"
 import type { ProfileConfig } from "../proxy/profiles"
 
@@ -17,7 +21,7 @@ describe("profile list executable resolution", () => {
           resolveExecutable: () => { resolves++; return resolved },
           authStatus: (directory, executable) => {
             checked.push({ directory, path: executable === null ? null : executable?.path })
-            return { loggedIn: false }
+            return { kind: "unverified", reason: "fixture does not probe auth" }
           },
         })
       } finally { log.mockRestore() }
@@ -36,10 +40,40 @@ describe("profile list executable resolution", () => {
       profileList({
         loadProfiles: () => [{ id: "token", type: "oauth-token", oauthToken: "owned-fixture" }],
         resolveExecutable: () => { resolves++; return null },
-        authStatus: () => { checks++; return { loggedIn: false } },
+        authStatus: () => { checks++; return { kind: "unverified", reason: "fixture does not probe auth" } },
       })
     } finally { log.mockRestore() }
     expect(resolves).toBe(0)
     expect(checks).toBe(0)
   })
+})
+
+describe("profile list auth status", () => {
+  // The fixture is an executable POSIX script, not the installed Claude CLI.
+  const testWithCli = it.skipIf(process.platform === "win32")
+  testWithCli.each([
+    ["a clean exit-1 logout", `printf '%s\\n' '{"loggedIn":false}'; exit 1`, "not logged in"],
+    ["a connection failure alongside logout JSON", `printf '%s\\n' '{"loggedIn":false}'; printf '%s\\n' 'API Error: Connection refused (ECONNREFUSED)' >&2; exit 1`, "cannot reach provider"],
+    ["a non-boolean answer", `printf '%s\\n' '{"loggedIn":"false"}'`, "could not verify auth status"],
+    ["a failed spawn", null, "could not verify auth status"],
+  ] as const)("distinguishes %s", (_case, script, status) => {
+    const dir = mkdtempSync(join(tmpdir(), "meridian-profile-auth-"))
+    try {
+      const executable = join(dir, "claude")
+      writeFileSync(executable, script === null ? `#!${join(dir, "missing-interpreter")}\n` : `#!/bin/sh\n${script}\n`, { mode: 0o700 })
+      writeFileSync(join(dir, "profiles.json"), JSON.stringify([{ id: "probe-fixture", type: "claude-max", claudeConfigDir: dir }]))
+      const cli = fileURLToPath(new URL("../proxy/profileCli.ts", import.meta.url))
+
+      const result = Bun.spawnSync([process.execPath, "-e", `import { profileList } from ${JSON.stringify(cli)}; profileList()`], {
+        env: { HOME: dir, PATH: process.env.PATH, MERIDIAN_CONFIG_DIR: dir, MERIDIAN_CLAUDE_PATH: executable },
+        timeout: 10_000,
+      })
+
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(result.stdout.toString().split("\n").find(line => line.includes("probe-fixture"))).toContain(status)
+      if (status === "not logged in") expect(result.stderr.toString()).not.toContain("Auth check failed")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15_000)
 })
