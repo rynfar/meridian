@@ -26,6 +26,7 @@ const queries: Array<{ resume?: string; fork: boolean; resumeAt?: string; prompt
 let hold: { index: number; started: () => void; release: Promise<void> } | undefined
 /** Resumes of this session id are refused as a transcript that no longer exists. */
 let goneSession: string | undefined
+let extraUsageOnResume = false
 
 installSdkMock(() => ({
   query: (params: { prompt?: unknown; options?: Record<string, unknown> }) => {
@@ -47,6 +48,9 @@ installSdkMock(() => ({
       if (held) await held.release
       if (goneSession !== undefined && options.resume === goneSession) {
         throw new Error(`No conversation found with session ID: ${goneSession}`)
+      }
+      if (extraUsageOnResume && typeof options.resume === "string") {
+        throw new Error("Out of extra usage")
       }
       for (const msg of script) {
         yield { ...msg, session_id: sessionId }
@@ -103,7 +107,11 @@ async function post(app: { fetch: (request: Request) => Response | Promise<Respo
     body: JSON.stringify(body),
   }))
   expect(res.status).toBe(200)
-  await res.json()
+  if (res.headers.get("content-type")?.includes("text/event-stream")) {
+    expect(await res.text()).toContain("event: message_stop")
+  } else {
+    await res.json()
+  }
 }
 
 describe("Oh My Pi side calls", () => {
@@ -220,6 +228,27 @@ describe("Oh My Pi side calls", () => {
       if (delay === undefined) delete process.env.MERIDIAN_BUSY_RETRY_DELAY_MS
       else process.env.MERIDIAN_BUSY_RETRY_DELAY_MS = delay
     }
+  })
+
+  it.each([["JSON", false], ["SSE", true]] as const)("restore the 5-minute pin after a cold fork receives an Extra Usage refusal (%s)", async (_transport, stream) => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    setSystemTime(new Date(Date.now() + 61 * 60_000))
+    extraUsageOnResume = true
+    try {
+      await post(app, { ...turn(FIRST, ANSWER, RECAP), stream }, sideHeaders)
+    } finally {
+      extraUsageOnResume = false
+      setSystemTime()
+    }
+
+    const [, fork, replay] = queries
+    expect(queries).toHaveLength(3)
+    expect(fork?.fork).toBe(true)
+    expect(fork?.resume).toBeDefined()
+    expect(fork?.env?.FORCE_PROMPT_CACHING_5M).toBeUndefined()
+    expect(replay?.resume).toBeUndefined()
+    expect(replay?.env?.FORCE_PROMPT_CACHING_5M).toBe("1")
   })
 
   it("fork under a session key an extension suffixed", async () => {
