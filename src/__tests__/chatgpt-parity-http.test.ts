@@ -234,13 +234,22 @@ describe("Thinking Passthrough", () => {
   })
 })
 
-describe("a Responses stream chatgpt.com labels text/plain", () => {
+describe("a Responses stream with a missing or text/plain media type", () => {
   const plainLabelled = (text: string) => new Response(text, { headers: { "content-type": "text/plain; charset=UTF-8" } })
 
   it("reaches the client as text/event-stream, byte for byte", async () => {
     const { app } = makeServer()
     const upstreamText = completedStream("gpt-5.6-sol")
     upstream = () => plainLabelled(upstreamText)
+    const res = await post(app, codexBody("gpt-5.6-sol"))
+    expect(res.headers.get("content-type")).toBe("text/event-stream")
+    expect(await res.text()).toBe(upstreamText)
+  })
+
+  it("labels a Responses stream that has no content type", async () => {
+    const { app } = makeServer()
+    const upstreamText = completedStream("gpt-5.6-sol")
+    upstream = () => new Response(new TextEncoder().encode(upstreamText))
     const res = await post(app, codexBody("gpt-5.6-sol"))
     expect(res.headers.get("content-type")).toBe("text/event-stream")
     expect(await res.text()).toBe(upstreamText)

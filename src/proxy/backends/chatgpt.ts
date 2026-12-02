@@ -227,7 +227,7 @@ function forwardHeaders(upstream: Response): Headers {
 
 function asEventStream(upstream: Response): Response {
   const mediaType = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
-  if (!upstream.ok || !upstream.body || mediaType !== "text/plain") return upstream
+  if (!upstream.ok || !upstream.body || (mediaType && mediaType !== "text/plain")) return upstream
   const headers = new Headers(upstream.headers)
   headers.set("content-type", "text/event-stream")
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers })
