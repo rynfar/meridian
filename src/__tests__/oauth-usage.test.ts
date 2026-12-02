@@ -483,7 +483,7 @@ describe("oauthUsage", () => {
     expect(getCalls()).toBe(2)
   })
 
-  test("honours Retry-After independently of a shorter stale window", async () => {
+  test("caps Retry-After at a shorter configured stale window", async () => {
     const { fetchImpl, getCalls } = countingFetch((calls) =>
       calls === 1
         ? new Response("rate limited", { status: 429, headers: { "Retry-After": "3600" } })
@@ -500,14 +500,11 @@ describe("oauthUsage", () => {
     let now = Date.now()
     const clock = spyOn(Date, "now").mockImplementation(() => now)
     try {
-      // Given a one-hour hint and a stale window of only 20ms.
       expect(await fetchOAuthUsage(opts)).toBeNull()
-      // When that display window has expired, the upstream wait still applies.
-      now += 30
+      now += 19
       expect(await fetchOAuthUsage(opts)).toBeNull()
       expect(getCalls()).toBe(1)
-      // Then only expiry of Retry-After permits another upstream call.
-      now += 3_600_000 - 30
+      now += 1
       expect(await fetchOAuthUsage(opts)).not.toBeNull()
       expect(getCalls()).toBe(2)
     } finally {

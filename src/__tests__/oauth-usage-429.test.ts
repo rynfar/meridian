@@ -43,45 +43,23 @@ describe("OAuth usage 429 cooldown", () => {
     resetOAuthUsageCache()
   })
 
-  test("honours one-hour Retry-After instead of the 15-minute stale lifetime", async () => {
-    // Given no last-good snapshot and a one-hour upstream wait.
+  test.each(["3600", "31536000"])("caps Retry-After of %s seconds at 15 minutes without jitter", async (hint) => {
     respond = () => calls === 1
-      ? new Response("rate limited", { status: 429, headers: { "Retry-After": "3600" } })
+      ? new Response("rate limited", { status: 429, headers: { "Retry-After": hint } })
       : Response.json(usage)
     await fetchOAuthUsageResult(opts)
-    // When the stale lifetime expires, even forced callers stay suppressed.
-    now += 15 * 60_000
+    now += 15 * 60_000 - 1
     expect((await fetchOAuthUsageResult(opts)).error).toBe("rate_limited")
     expect(calls).toBe(1)
-    now += 45 * 60_000 - 1
-    await fetchOAuthUsageResult(opts)
-    expect(calls).toBe(1)
-    // Then the full hour, not the display lifetime, releases the retry.
     now += 1
     expect((await fetchOAuthUsageResult(opts)).snapshot?.windows[0]?.utilization).toBe(0.12)
     expect(calls).toBe(2)
     expect(random).not.toHaveBeenCalled()
   })
 
-  test("caps an absurd Retry-After at one hour", async () => {
-    // Given a valid but excessive one-year wait.
-    respond = () => calls === 1
-      ? new Response("rate limited", { status: 429, headers: { "Retry-After": "31536000" } })
-      : Response.json(usage)
-    await fetchOAuthUsageResult(opts)
-    // When still inside the safety cap, there is no upstream call.
-    now += 3_600_000 - 1
-    await fetchOAuthUsageResult(opts)
-    expect(calls).toBe(1)
-    // Then the cap permits re-probing rather than waiting for a year.
-    now += 1
-    expect((await fetchOAuthUsageResult(opts)).snapshot).not.toBeNull()
-    expect(calls).toBe(2)
-  })
-
   test("honours an HTTP-date Retry-After", async () => {
     // Given the alternate valid header form.
-    const retryAt = now + 30 * 60_000
+    const retryAt = now + 10 * 60_000
     respond = () => calls === 1
       ? new Response("rate limited", { status: 429, headers: { "Retry-After": new Date(retryAt).toUTCString() } })
       : Response.json(usage)

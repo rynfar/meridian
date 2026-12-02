@@ -255,9 +255,6 @@ const RATE_LIMIT_REFRESH_AFTER = 3
 // an unbounded retry would spend refresh grants for nothing.
 const RATE_LIMIT_REFRESH_WINDOW_MS = 60 * 60_000
 const RATE_LIMIT_BACKOFF_MAX_MS = 15 * 60_000
-// Usage is advisory: respect long upstream waits, but re-probe after at most
-// an hour so a malformed hint cannot suspend polling for days.
-const RATE_LIMIT_RETRY_AFTER_MAX_MS = 60 * 60_000
 
 /** Per-profile cache. Key = profileId (or DEFAULT_KEY for the unscoped default). */
 const cacheByProfile = new Map<string, OAuthUsageSnapshot>()
@@ -924,9 +921,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
         if (result.__status === 429) {
           let retryAfterMs: number
           if (result.retryAfterMs !== null && Number.isFinite(result.retryAfterMs) && result.retryAfterMs > 0) {
-            // Snapshot expiry governs display freshness, not permission to retry.
             retryAfterMs = Math.min(
-              RATE_LIMIT_RETRY_AFTER_MAX_MS,
+              RATE_LIMIT_BACKOFF_MAX_MS,
+              Math.max(staleMaxMs, rateLimitBackoffMs),
               Math.max(rateLimitBackoffMs, result.retryAfterMs),
             )
           } else {
