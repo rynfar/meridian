@@ -281,7 +281,7 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
   modelFamily: ClaudeModelFamily
 }
 
-type Mark = { until: number; reason: string }
+type Mark = { until: number; reason: string; weeklyUsageAt?: number }
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -299,10 +299,18 @@ export class ProfileExhaustion {
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
   constructor(private readonly now: () => number = Date.now) {}
 
-  mark(id: string, until: number, reason: string): void {
+  mark(id: string, until: number, reason: string, weeklyUsageAt?: number): void {
     const existing = this.marks.get(id)
-    if (existing && existing.until >= until) return
-    this.marks.set(id, { until, reason })
+    const mark = existing && existing.until >= until ? existing : { until, reason }
+    this.marks.set(id, {
+      until: mark.until,
+      reason: mark.reason,
+      weeklyUsageAt: mark.until === until && mark.reason === reason ? weeklyUsageAt : undefined,
+    })
+  }
+
+  get(id: string): Readonly<Mark> | undefined {
+    return this.live(this.marks, id) ? this.marks.get(id) : undefined
   }
 
   markModel(id: string, family: ClaudeModelFamily, until: number, reason: string): void {

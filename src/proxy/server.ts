@@ -64,7 +64,7 @@ import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./a
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -1950,6 +1950,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const resolved = target ? resolveProfile([target], target.id, target.id) : undefined
     if (resolved && resolved.type !== "claude-max") return
     if (!resolved && profiles.length > 0) return
+    const markAtStart = priorityExhaustion.get(profileId)
+    const twinMarks = sharedWith.map(id => ({ id, mark: priorityExhaustion.get(id) }))
     void fetchOAuthUsage({ profileId, claudeConfigDir: resolved?.env.CLAUDE_CONFIG_DIR, force: true })
       .then(usage => {
         if (!usage || usage.stale) return
@@ -1973,9 +1975,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // conservative default stands — the same early-return the five-hour-only
         // version did with its `utilization < 1` guard.
         const until = resolveCooldownUntil(windows, now, 0)
-        if (until <= now) return
-        priorityExhaustion.mark(profileId, until, "rate_limit_error")
-        for (const twin of sharedWith) priorityExhaustion.mark(twin, until, "rate_limit_error")
+        if (until <= now || priorityExhaustion.get(profileId) !== markAtStart) return
+        const weeklyUntil = findCooldownReset(windows.filter(w => w.type === WEEKLY_RESERVE_WINDOW), now)
+        priorityExhaustion.mark(profileId, until, "rate_limit_error", weeklyUntil === until ? usage.fetchedAt : undefined)
+        for (const { id, mark } of twinMarks) {
+          if (priorityExhaustion.get(id) === mark) priorityExhaustion.mark(id, until, "rate_limit_error")
+        }
         claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
       })
       .catch(err => {
@@ -11756,6 +11761,32 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  function reconcileWeeklyQuota(profileId: string, usage: OAuthUsageSnapshot | null): void {
+    if (!usage || usage.stale || isFollowEnabled()) return
+    const mark = priorityExhaustion.get(profileId)
+    if (mark?.weeklyUsageAt === undefined || usage.fetchedAt <= mark.weeklyUsageAt) return
+    const weekly = usage.windows.find(window => window.type === WEEKLY_RESERVE_WINDOW)
+    if (weekly?.utilization == null || weekly.utilization >= 1) return
+
+    const now = Date.now()
+    if (usage.windows.some(window => window.type === "five_hour" &&
+      (window.utilization ?? 0) >= 1 && (window.resetsAt === null || window.resetsAt > now))) return
+
+    const entries = rateLimitStore.getAll(profileId)
+    if (entries.some(entry => {
+      const rejected = (entry.status === "rejected" || (entry.utilization ?? 0) >= 1)
+        && (entry.resetsAt === undefined || entry.resetsAt > now)
+      return (rejected && (entry.rateLimitType !== WEEKLY_RESERVE_WINDOW || entry.observedAt >= usage.fetchedAt))
+        || (entry.overageStatus === "rejected" && (entry.overageResetsAt === undefined || entry.overageResetsAt > now))
+    })) return
+
+    priorityExhaustion.forget(profileId)
+    rateLimitStore.clearBuckets(profileId, [WEEKLY_RESERVE_WINDOW])
+    const spent = spentProfiles.get(profileId)
+    if (spent?.diagnosis.bucket === WEEKLY_RESERVE_WINDOW && spent.at < usage.fetchedAt) spentProfiles.forget(profileId)
+    claudeLog("priority.weekly_quota_reopened", { profile: profileId, observedAt: usage.fetchedAt })
+  }
+
   // A finished sign-in changes who the profile is (email, organization,
   // account), its plan and its usage, and each is its own read. Re-read them
   // now and say so on /profiles/list meanwhile, so the card shows it is
@@ -12500,9 +12531,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Entries are read for the resolved target profile only — a multi-account
     // setup must never render one account's SDK buckets under another's
     // identity.
-    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
-      .filter(entry => entry.rateLimitType !== undefined)
-
     const oauth = (resolvedTarget?.type === "claude-max"
       || (profilesList.length === 0 && (!targetProfileId || targetProfileId === "default")))
       ? await fetchOAuthUsage({
@@ -12510,6 +12538,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeConfigDir: resolvedTarget?.env.CLAUDE_CONFIG_DIR,
       })
       : null
+    reconcileWeeklyQuota(targetProfileId ?? "default", oauth)
+    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
+      .filter(entry => entry.rateLimitType !== undefined)
 
     type Bucket = {
       type: string
@@ -12625,6 +12656,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // left out - whatever its error says, since a usage cooldown turns the
       // missing token into `rate_limited`.
       const [defaultUsage, chatgpt] = await Promise.all([fetchOAuthUsageResult({}), chatGptEntries()])
+      reconcileWeeklyQuota("default", defaultUsage.snapshot)
       const claude = chatGptProfiles && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
         id: "default",
         isActive: true,
@@ -12658,14 +12690,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           spent: spentProfiles.get(p.id) ?? null,
         }
       }
+      const usage = await fetchOAuthUsageResult({
+        profileId: p.id,
+        claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
+      })
+      reconcileWeeklyQuota(p.id, usage.snapshot)
       return {
         id: p.id,
         isActive: p.id === activeId,
         type,
-        ...toUsageEntry(await fetchOAuthUsageResult({
-          profileId: p.id,
-          claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
-        })),
+        ...toUsageEntry(usage),
         // Separate from `windows` on purpose: those are what we last READ, this
         // is what the API is doing right now. An account can be refusing while
         // its last read still says 67%, so one must never overwrite the other.

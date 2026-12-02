@@ -288,14 +288,21 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   a second grant. Failures before dispatch (no token, unreadable organization)
   are not remembered, since nothing was sent. A restart forgets the ledger.
 - **A confirmed reset is an explicit exception to "refinement may only extend
-  a cooldown" and "a profile switch clears nothing".** Only a fresh (not
-  replayed) `result: "reset"` may clear local state, and only the SDK buckets
-  the provider lists in `cleared`, plus spent/exhaustion marks for that same
-  profile whose reported bucket was cleared and that are quota refusals within
+  a cooldown" and "a profile switch clears nothing".** The redemption route
+  clears state only on a fresh (not replayed) `result: "reset"` and only for
+  the SDK buckets the provider lists in `cleared` and spent/exhaustion marks
+  for that same profile whose reported bucket was cleared and that are quota refusals within
   the expected window. Uncleared weekly/model buckets, independent overage
   state, unknown-bucket and non-quota refusals, and other profiles are
   untouched; `already_used`, other results and uncertain outcomes clear
   nothing.
+- **A weekly quota reading can lift a bench after an external reset.** A bench
+  confirmed by an exhausted weekly OAuth window can be lifted when a newer
+  local quota read shows that same window below 100%, even if its reset time
+  stays the same. A stale or followed reading cannot lift it. Active session
+  or overage refusals, a newer SDK rejection, and benches on other profiles
+  retain their effect. Both quota routes use their existing reads, without
+  adding a poll or redeeming a grant.
 - **Usage reads resolve the profile type first.** `/v1/usage/quota`,
   `/v1/usage/quota/all`, cooldown refinement and redemption run
   `resolveProfile` before touching credentials, so a profile whose type is

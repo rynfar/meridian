@@ -2815,6 +2815,70 @@ describe("priority cooldown resolution", () => {
     expect(until.every(u => u >= before + 10 * 60_000 && u <= after + 10 * 60_000)).toBe(true)
   }, 20_000)
 
+  it("unbenches a weekly-spent profile after a new OAuth reading shows an external reset with the same deadline", async () => {
+    const resetsAt = Date.now() + 3 * 24 * 60 * 60_000
+    let utilization = 1
+    let stale = false
+    let readingAt = Date.now()
+    __setFetchOAuthUsageOverride(async (opts) => opts?.profileId === "work"
+      ? {
+        windows: [{ type: "seven_day", utilization, resetsAt }],
+        extraUsage: null, bankedResets: null, fetchedAt: readingAt, stale,
+      }
+      : null)
+    failureMessage = "You've hit your weekly limit"
+    failingDirs.add("prof-work")
+    const proxy = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    const { app } = proxy
+    try {
+      expect((await post(app, {}, "weekly allowance before reset")).status).toBe(200)
+      expect(await exhaustedMarks(app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      const exhaustedReadingAt = readingAt
+      const freshAt = Date.now() + 1
+      utilization = 0
+      stale = true
+      readingAt = freshAt
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(app)).toHaveLength(1)
+
+      stale = false
+      readingAt = exhaustedReadingAt
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(app)).toHaveLength(1)
+
+      readingAt = freshAt
+      rateLimitStore.record("work", {
+        status: "rejected", rateLimitType: "five_hour", utilization: 1, resetsAt: Date.now() + 60 * 60_000,
+      })
+      await app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect(await exhaustedMarks(app)).toHaveLength(1)
+      rateLimitStore.clearBuckets("work", ["five_hour"])
+
+      rateLimitStore.record("work", {
+        status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt,
+      }, freshAt + 1)
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(app)).toHaveLength(1)
+
+      readingAt = freshAt + 2
+      const response = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await response.json()).toMatchObject({
+        buckets: [expect.objectContaining({ type: "seven_day", utilization: 0, status: "allowed", resetsAt })],
+      })
+      expect(await exhaustedMarks(app)).toEqual([])
+      const profileList = await app.fetch(new Request("http://localhost/profiles/list"))
+      expect((await profileList.json() as { spent?: unknown[] }).spent ?? []).toEqual([])
+      failingDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await post(app, {}, "weekly allowance after reset")).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      await proxy.closeBackend?.()
+    }
+  }, 20_000)
+
   it("clamps the synchronous mark to the 6-hour cap even when the profile's own reset is far beyond it", async () => {
     const farReset = Date.now() + 12 * 60 * 60_000 // 12h out — beyond the 6h cap
     rateLimitStore.record("work", {
