@@ -1,7 +1,7 @@
 import { BOOKKEEPING_FILENAME } from "../proxy/session/bookkeeping/database"
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { setupStoreBackend, teardownStoreBackend, legacyStoreOnly, sqliteStoreTest } from "./fixtures/bookkeeping-store-backend"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -52,6 +52,12 @@ function asRecord(value: unknown, label: string): Record<string, unknown> {
     throw new Error(`${label} must be an object`)
   }
   return value as Record<string, unknown>
+}
+
+function publishLegacyFixture(path: string, contents: string): void {
+  const pending = `${path}.pending`
+  writeFileSync(pending, contents)
+  renameSync(pending, path)
 }
 
 function priorityAttempt(routeKey: string) {
@@ -1303,7 +1309,7 @@ describe("durable priority route publication", () => {
       const document = structuredClone(baseline)
       corrupt(document)
       const raw = JSON.stringify(document)
-      writeFileSync(path, raw)
+      publishLegacyFixture(path, raw)
       expect(lookupPriorityAssignmentResult("strict-rollback").status).toBe("error")
       expect(readFileSync(path, "utf8")).toBe(raw)
     }
@@ -1337,7 +1343,7 @@ describe("durable priority route publication", () => {
       const attempts = asRecord(meta.priorityAttempts, "attempts")
       corrupt(asRecord(attempts["strict-attempt"], "attempt"))
       const raw = JSON.stringify(document)
-      writeFileSync(path, raw)
+      publishLegacyFixture(path, raw)
       expect(lookupPriorityAssignmentResult("strict-attempt").status).toBe("error")
       expect(readFileSync(path, "utf8")).toBe(raw)
     }
@@ -1404,7 +1410,7 @@ describe("durable priority route publication", () => {
       const route = asRecord(assignments["strict-route"], "strict route")
       malformedCase.mutate(meta, route)
       const malformed = JSON.stringify(document)
-      writeFileSync(path, malformed)
+      publishLegacyFixture(path, malformed)
 
       const lookup = lookupPriorityAssignmentResult("strict-route")
       expect({ name: malformedCase.name, status: lookup.status }).toEqual({
