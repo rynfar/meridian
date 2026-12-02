@@ -225,6 +225,14 @@ function forwardHeaders(upstream: Response): Headers {
   return headers
 }
 
+function asEventStream(upstream: Response): Response {
+  const mediaType = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+  if (!upstream.ok || !upstream.body || (mediaType && mediaType !== "text/plain")) return upstream
+  const headers = new Headers(upstream.headers)
+  headers.set("content-type", "text/event-stream")
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers })
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
@@ -515,6 +523,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           try {
             upstream = await dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal })
+            if (!imageOperation) upstream = asEventStream(upstream)
           } catch {
             // Unreachable for one seat is unreachable for all; report the shape only.
             settle(null)
