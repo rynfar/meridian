@@ -42,7 +42,7 @@ describe("Antigravity request contract", () => {
 
   it("rejects images and unsupported controls before creating a process", () => {
     expect(() => parseAgRequest({ ...initial(), messages: [{ role: "user", content: [{ type: "image", source: {} }] }] })).toThrow("text")
-    expect(() => parseAgRequest({ ...initial(), temperature: 0 })).toThrow("temperature")
+    expect(() => parseAgRequest({ ...initial(), betas: ["interleaved-thinking-2025-05-14"] })).toThrow("betas")
     expect(() => parseAgRequest({ ...initial(), thinking: { type: "enabled", budget_tokens: 100 } })).toThrow()
     expect(() => parseAgRequest({ ...initial(), tool_choice: { type: "tool", name: "unknown" } })).toThrow()
   })
@@ -51,12 +51,15 @@ describe("Antigravity request contract", () => {
     expect(() => parseAgRequest({ ...initial(), model: "claude-sonnet-4-6", output_config: { effort: "high" } })).toThrow("model slug")
     expect(base.output_config?.effort).toBe("high")
     expect(contractKey(base)).not.toBe(contractKey({ ...base, output_config: { effort: "low" } }))
-    expect(() => parseAgRequest({ ...initial(), output_config: { effort: "max" } })).toThrow()
+    expect(parseAgRequest({ ...initial(), model: "fixture-model-high", output_config: { effort: "max" } }).output_config?.effort).toBe("high")
+    expect(() => parseAgRequest({ ...initial(), model: "fixture-model-high", output_config: { effort: "low" } })).toThrow("model slug")
     expect(parseAgRequest({ ...initial(), output_config: { format: { type: "json_schema", schema: {} } } }).output_config?.format?.type).toBe("json_schema")
   })
-  it("adapts numeric budgets only by explicit opt-in, without mutating client input", () => {
+  it("adapts numeric budgets only when opted in, without mutating client input", () => {
     const original = { ...initial(), model: "gemini-fixture-low", thinking: { type: "enabled", budget_tokens: 8192 } }
-    expect(() => parseAgRequest(original)).toThrow("ADAPT_THINKING_BUDGETS")
+    expect(() => parseAgRequest(original)).toThrow("MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1")
+    expect(() => parseAgRequest(original, false)).toThrow("MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1")
+    expect(parseAgRequest(original, true).model).toBe("gemini-fixture-medium")
     for (const [budget, effort] of [[1, "low"], [2048, "low"], [2049, "medium"], [8192, "medium"], [8193, "high"], [32768, "high"]] as const) {
       const adapted = parseAgRequest({ ...original, thinking: { type: "enabled", budget_tokens: budget } }, true)
       expect(adapted.model).toBe(`gemini-fixture-${effort}`)
@@ -87,6 +90,27 @@ describe("Antigravity request contract", () => {
   })
   it("normalizes string/text messages and JSON key order for continuation", () => {
     expect(historyKey([{ role: "user", content: "hello" }])).toBe(historyKey([{ role: "user", content: [{ type: "text", text: "hello" }] }]))
+  })
+  it("ignores boundary whitespace in assistant text for continuation, and nothing else", () => {
+    const call = { type: "tool_use" as const, id: "toolu_fixture", name: "lookup", input: { key: "fixture" } }
+    const narrated = (text: string) => [{ role: "assistant" as const, content: [{ type: "text" as const, text }, call] }]
+    expect(historyKey(narrated("Reading the receipt.\n"))).toBe(historyKey(narrated("Reading the receipt.")))
+    expect(historyKey(narrated("\nReading the receipt.\n\n"))).toBe(historyKey(narrated("Reading the receipt.")))
+    expect(historyKey([{ role: "assistant", content: "Done.\n" }])).toBe(historyKey([{ role: "assistant", content: "Done." }]))
+    // Edits, inner whitespace, user text, tool results and tool calls stay exact.
+    expect(historyKey(narrated("Reading the receipt."))).not.toBe(historyKey(narrated("Deleting the receipt.")))
+    expect(historyKey(narrated("Reading  the receipt."))).not.toBe(historyKey(narrated("Reading the receipt.")))
+    expect(historyKey([{ role: "user", content: "hello\n" }])).not.toBe(historyKey([{ role: "user", content: "hello" }]))
+    const result = (content: string) => [{ role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: call.id, content }] }]
+    expect(historyKey(result("receipt\n"))).not.toBe(historyKey(result("receipt")))
+    for (const changed of [{ ...call, id: "toolu_other" }, { ...call, name: "other" }, { ...call, input: { key: "other" } }]) {
+      expect(historyKey([{ role: "assistant", content: [{ type: "text", text: "Reading the receipt." }, changed] }])).not.toBe(historyKey(narrated("Reading the receipt.")))
+    }
+    // The comparison never rewrites the history it is given.
+    const original = narrated("\nReading the receipt.\n")
+    const snapshot = structuredClone(original)
+    historyKey(original)
+    expect(original).toEqual(snapshot)
   })
 })
 
@@ -124,6 +148,19 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(edited.status).toBe(200)
     expect(runtime.reused).toBe(1)
     expect(runtime.runs.size).toBe(2)
+  })
+  it("reuses the native conversation when the client trims earlier assistant text", async () => {
+    const { send, runtime } = fixture({ reuseConversations: true })
+    const prior = (text: string) => [{ role: "user", content: "Hello" }, { role: "assistant", content: text }]
+    const request = { ...initial(), tools: [], messages: [...prior("Earlier answer.\n"), { role: "user", content: "NATIVE_FIRST" }] }
+    const first = await decode(await send(request))
+    const next = { ...request, messages: [...prior("Earlier answer."), { role: "user", content: "NATIVE_FIRST" },
+      { role: "assistant", content: first.content }, { role: "user", content: "NATIVE_SECOND" }] }
+    const second = await send(next)
+    expect(second.status).toBe(200)
+    expect((await decode(second)).content[0]!.text).toBe("NATIVE_REUSED")
+    expect(runtime.reused).toBe(1)
+    expect(runtime.runs.size).toBe(1)
   })
   for (const path of ["/v1/chat/completions", "/v1/responses"]) {
     it(`translates JSON and incremental SSE on ${path}`, async () => {
@@ -230,6 +267,25 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]?.id, content: "corrected" }] }] })
     expect((await decode(response)).content[0]?.text).toBe("corrected")
   })
+  it("delivers tool results above agy's inline MCP limit through an allow-listed file", async () => {
+    {
+      const { send, runtime } = fixture()
+      runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "10000"
+      for (const content of ["small result", "large result line\n".repeat(4000) + "END-\u00e9-\u4e2d"]) {
+        const request = initial()
+        const first = await decode(await send(request))
+        const call = first.content.find((b: { type: string }) => b.type === "tool_use")!
+        const answer = await decode(await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] }] }))
+        expect(answer.content[0]!.text).toBe(content)
+      }
+      const blocksRequest = initial()
+      const first = await decode(await send(blocksRequest))
+      const call = first.content.find((b: { type: string }) => b.type === "tool_use")!
+      const parts = [{ type: "text", text: "a\n".repeat(4500) }, { type: "text", text: "b\u4e2d".repeat(4500) }]
+      const answer = await decode(await send({ ...blocksRequest, messages: [...blocksRequest.messages, { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: parts, is_error: true }] }] }))
+      expect(answer.content[0]!.text).toBe("FAILED:" + JSON.stringify(parts))
+    }
+  })
   it("holds MCP until the matching HTTP tool result and preserves is_error", async () => {
     const { send, runtime } = fixture()
     const request = initial()
@@ -264,8 +320,8 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const text = { type: "text", text: "Do not write a file; explain the receipt instead." }
     const suffix = separateMessage ? [{ role: "user", content: [result] }, { role: "user", content: [text] }] : [{ role: "user", content: [result, text] }]
     const followup = { ...request, messages: [...request.messages, { role: "assistant", content: first.content }, ...suffix] }
-    const changed = { ...followup, messages: [{ role: "user", content: "changed" }, ...followup.messages.slice(1)] }
-    expect((await send(changed)).status).toBe(409)
+    const retargeted = { ...followup, model: "fixture-model-high" }
+    expect((await send(retargeted)).status).toBe(409)
     expect(runtime.runs.size).toBe(1)
     const answer = await decode(await send(followup))
     expect(answer.stop_reason).toBe("end_turn")
@@ -610,7 +666,7 @@ describe("Antigravity thinking-budget client compatibility", () => {
   })
   it("does not spawn a model for disabled adaptation or missing account variants", async () => {
     const request = { ...initial(), model: "gemini-missing-low", thinking: { type: "enabled", budget_tokens: 8192 } }
-    const strict = fixture()
+    const strict = fixture({ adaptThinkingBudgets: false })
     expect((await strict.send(request)).status).toBe(400)
     expect(strict.runtime.runs.size).toBe(0)
     const enabled = fixture({ adaptThinkingBudgets: true })
@@ -668,7 +724,7 @@ describe("Antigravity client plugin context changes", () => {
     expect((await decode(await send(updated))).content[0]?.text).toBe("ONCE")
     expect((await send(updated)).headers.get("x-meridian-response-replayed")).toBe("true")
   })
-  it("does not relax pending model or history identity when a plugin changes context", async () => {
+  it("rejects retargeted execution controls but replays complete edited history with refreshed plugin context", async () => {
     const { send, runtime } = fixture()
     const request = initial()
     const first = await decode(await send(request))
@@ -676,9 +732,13 @@ describe("Antigravity client plugin context changes", () => {
     expect((await send({ ...updated, model: "fixture-model-high" })).status).toBe(409)
     expect((await send({ ...updated, max_tokens: 200 })).status).toBe(409)
     expect((await send({ ...updated, meridian_session_key: "other-session" })).status).toBe(409)
-    expect((await send({ ...updated, messages: [{ role: "user", content: "Edited history" }, ...updated.messages.slice(1)] })).status).toBe(409)
     expect(runtime.runs.size).toBe(1)
-    expect((await send(updated)).status).toBe(200)
+    const old = [...runtime.runs.values()][0]!
+    const edited = { ...updated, messages: [{ role: "user", content: "Edited history" }, ...updated.messages.slice(1)] }
+    expect((await send(edited)).status).toBe(200)
+    await old.settled
+    expect(runtime.runs.has(old.id)).toBe(false)
+    expect(runtime.requests[0]?.continuation).toBe("history-replay")
   })
 })
 

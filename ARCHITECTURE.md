@@ -58,13 +58,29 @@ plugins or background maintenance start. Claude remains the default. The
 existing `AgentAdapter` describes incoming clients and is not reused as a
 backend selector.
 
-`backends/antigravityProtocol.ts` owns pure validation, history identity and
-prompt rendering. Its opt-in numeric thinking-budget normalization maps to Gemini
-effort variants before continuation identity is calculated; runtime model discovery
-checks availability, and responses expose the effective model.
+`backends/antigravityProtocol.ts` owns pure request normalization, validation, history identity and
+prompt rendering. Before strict schema validation, it renders non-empty `role: "system"`
+messages in-place as `[system]`-tagged `role: "user"` content (coalescing into an immediately
+following `user` message when needed to preserve `tool_use`/`tool_result` pairing, without
+changing `system` or `contractKey`), drops historical `thinking`/`redacted_thinking` blocks (along
+with `assistant` and historical `user` messages left empty afterward, while rejecting final `user` messages empty after coalescing),
+renders unknown content blocks as text (preserving strict malformed known-block rejection), drops
+valid hosted server tools without `input_schema` (converting matching `tool_choice` to serial-constraint-preserving `auto`, exposed by
+`antigravity.ts` via `x-meridian-dropped-tools` and one warning log per request), and ignores
+numeric `temperature`/`top_p`/`top_k`.
+Under explicit opt-in (`MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1`),
+numeric thinking-budget normalization retains baseline threshold remapping to the
+closest discovered Gemini effort variant for both suffixed and unsuffixed Gemini
+slugs; without enabled numeric thinking, effort mapping (`minimal` -> `low`,
+`xhigh`/`max` -> discovered `-xhigh` or `-high`) maps unsuffixed Gemini models
+to the closest discovered variant while keeping explicit
+`-low`/`-medium`/`-high`/`-xhigh` suffixes authoritative
+over `output_config.effort`, all before continuation identity is calculated.
+Runtime model discovery checks availability, and responses expose the effective
+model when adapted.
 `antigravityRuntime.ts` owns the official CLI subprocesses and loopback MCP transport.
 Its bounded interrupted-continuation fingerprints permit only exact completed-result
-replay after cancellation joins the old process, before any subsequent client
+replay after cancellation, a retryable failed response (401/408/429/499/5xx) or a deadline joins the old process, before any subsequent client
 call was emitted and with native actions disabled. Exact concurrent retries wait
 for joining and use the existing result-ID claim; successful replay removes the
 exception without clearing consumed IDs. Optional SQLite preserves only the
@@ -173,7 +189,10 @@ tool validates a whole batch before delivery; reverse-order results remain corre
 may change between responses without changing the remaining pending contract.
 Client plugin changes to system instructions or tool definitions use completed-
 history replay after claiming all results and joining the old pending process.
-Model, session, execution controls and delivered history must still match. The
+Model, session and execution controls must still match. With native grants
+disabled, a complete changed delivered history or batch can also retire and join
+its single idle owner before cold replay; mixed owners and active responses
+remain conflicts. The
 new process installs its own tool catalog and deny hook; telemetry records
 `client-context-replay`. Failed preflight releases the replay claim for retry.
 Native schema mode permits `finish`, withholds prose and emits only the final
@@ -284,6 +303,7 @@ src/
 │   ├── sseFailureSniff.ts     ← SSE framing/classification and bounded priority stream transport (leaf)
 │   ├── models.ts              ← Model mapping, Claude executable resolution
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
+│   ├── claudeAuthProbe.ts      ← Classifies completed Claude auth subprocess replies
 │   ├── claudeResolverOwnership.ts ← Independent leases for shared async resolver custody
 │   ├── authStatusOwnership.ts ← Per-instance ownership of shared auth-status refreshes
 │   ├── claudeExecutablePreference.ts ← System/bundled/custom executable choice, read from settings.json (leaf)
@@ -314,11 +334,15 @@ src/
 │   │   ├── turnCoordinator.ts ← Process-wide serialization for reliable session IDs
 │   │   ├── crossProcessTurnCoordinator.ts ← Durable coordination across proxy processes
 │   │   ├── processIncarnation.ts ← Process/host identity for lock ownership
+│   │   ├── liveLockTokens.ts  ← Lock tokens this process holds; tells its leaked locks from live ones
 │   │   └── durableFileSystem.ts ← Durable file operations
 │   ├── sessionStore.ts        ← Shared file store (cross-proxy session resume)
+│   ├── sessionGcLimits.ts     ← Session GC deletion, shutdown and backlog limits and their resolution (PURE)
 │   ├── profiles.ts            ← Multi-profile support: resolve, list, switch auth contexts (leaf)
 │   ├── profileCli.ts          ← CLI commands for profile management (leaf, I/O)
 │   ├── profileConfigStore.ts  ← cross-process profile writer lock and atomic snapshots (leaf, I/O)
+│   ├── lockedFile.ts          ← Cross-process writer lock and atomic snapshot publication for Meridian's own files (leaf, I/O)
+│   ├── authLifecycle.ts       ← Per-credential login history: logins, renewals, logouts (leaf, I/O)
 │   ├── profileLogin.ts        ← Browser re-authentication state, redirect/paste completion and status
 │   ├── profileAdd.ts          ← Browser profile creation and isolated credential persistence
 │   ├── profileOAuthBody.ts    ← Runtime schemas for browser OAuth request bodies (pure)
@@ -401,7 +425,7 @@ server.ts (HTTP layer)
 
 2. **`session/cache.ts` owns all mutable session state.** No other module should create or manage LRU caches for sessions.
 
-3. **`errors.ts`, `retryAfter.ts`, `toolInputJson.ts`, `models.ts`, `tools.ts`, `messages.ts`, `profiles.ts`, `profileCli.ts`, `buildInfo.ts`, `updateCheck.ts`, `pluginUpdateCheck.ts`, `sseFailureSniff.ts` are leaf modules.** They must not import from `server.ts`, `session/`, or `adapter.ts`. `buildInfo.ts`, `retryAfter.ts` and `toolInputJson.ts` are additionally pure — every export is a function of its arguments (plus `process.env` for `buildInfo.ts`), so the registry I/O lives in `updateCheck.ts` and `pluginUpdateCheck.ts` instead. `sseFailureSniff.ts` keeps pure framing separate from reader/queue lifecycle helpers; account selection, publication and durable settlement remain in `server.ts`.
+3. **`errors.ts`, `retryAfter.ts`, `toolInputJson.ts`, `models.ts`, `tools.ts`, `messages.ts`, `profiles.ts`, `profileCli.ts`, `buildInfo.ts`, `updateCheck.ts`, `pluginUpdateCheck.ts`, `sseFailureSniff.ts`, `sessionGcLimits.ts` are leaf modules.** They must not import from `server.ts`, `session/`, or `adapter.ts`. `buildInfo.ts`, `retryAfter.ts`, `toolInputJson.ts` and `sessionGcLimits.ts` are additionally pure — every export is a function of its arguments (plus `process.env` for `buildInfo.ts`), so the registry I/O lives in `updateCheck.ts` and `pluginUpdateCheck.ts` instead. `sseFailureSniff.ts` keeps pure framing separate from reader/queue lifecycle helpers; account selection, publication and durable settlement remain in `server.ts`.
 
 4. **`server.ts` owns Hono route registration and orchestration.** Hono
    middleware stays at the proxy boundary. Standard `Request`/`Response`
@@ -479,6 +503,7 @@ site carries a `NOTE: agent-specific` marker.
 | Passthrough mode | `passthroughTools.ts` | Agent-agnostic but OpenCode-motivated. Keep as-is. |
 | SDK search under the client prefix | `passthroughTools.ts` (`sdkOwnsPrefixedToolSearch`) and `passthroughEarlyStop.ts` (`isSdkToolSearchCall`), used by `server.ts` | A model can call `mcp__oc__ToolSearch` from the deferred-tools note. With deferred tools and no client tool behind that name it is the SDK's: filtered from responses and never tracked as a client call. |
 | Client-owned tool search (#1478) | `passthroughTools.ts` (`clientOwnsToolSearch`), used by `server.ts` and `passthroughEarlyStop.ts` | Claude Code's convention: a loaded tool named `ToolSearch` beside `defer_loading` tools. Detected from the request's shape rather than the adapter, so Claude Code traffic routed to another adapter (`x-meridian-agent`, an adapter instance) is handled the same way. |
+| Trailing tool reminders | `server.ts` and `passthroughEarlyStop.ts` | Claude Code, Oh My Pi, OpenCode, and LiteLLM resume from a validated tool checkpoint when a final text reminder follows the same pending tool results. The SDK receives the reminder as user text. |
 
 ## Session Management
 
@@ -868,6 +893,8 @@ Existing v1 digests cannot establish a v2 prefix. Their next request on an upgra
 A trailing user tool-result slot may gain new content while every stored block remains an exact prefix. Lineage verification allows that continuation and sends only the appended canonical blocks; duplicate result IDs, edits and meaningful removals still replay. This supports text, images and other appended content without treating an ordinary user-message edit as an append-only tool continuation.
 
 The OpenCode adapter separately recognizes complete `user-prompt-submit-hook` JSON envelopes for UserPromptSubmit additional context and common SDK hook-control fields, including `continue`. These per-turn blocks remain in the original SDK request but are excluded from durable lineage comparisons when a durable block remains. Unknown/malformed envelopes, surrounding prose, hook-only messages and assistant-authored lookalikes remain significant. Other adapters do not inherit this rule. A subset of arbitrary user blocks is never sufficient proof of a continuation.
+
+The Claude Code adapter has a rule of its own, for mid-conversation `system` turns only. claude-cli ends a tool-result request with one, and on some models appends a reminder that it sends with that request and never again (`claude-fable-5-1` on 2.1.284 through 2.1.301). Only the exact known batching reminder at the end of a `system` turn is excluded from lineage; every other block remains significant, including durable instructions after a cache breakpoint. The turn keeps its position, and user and assistant turns are never trimmed. A `system` turn holding the reminder alone (seen on 2.1.294) is left out of the lineage only when it ends the request, so no other message moves; the reply's SDK message UUID is then recorded at the lineage's length, where the client puts the reply next time. A reminder-only turn anywhere else is kept whole. This trailing drop is the only owner-approved exception (2026-11-22, #1396) to #879's rule that lineage canonicalization preserves message count; no other adapter may drop a message. The original request still reaches the SDK with the reminder in it. The E2E.md section "Claude Code system turns across tool rounds" has the captured shapes.
 
 Structured resume deltas are delivered in one SDK user input, matching text-delta delivery. SDK streamed inputs are independently answered live turns; splitting a growing request's appended context from its final question can yield concatenated answers. The shared pure coalescer preserves result wrappers and media order, and also backs fresh replay framing.
 

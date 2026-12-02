@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import {
   closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, writeFileSync,
-  existsSync,
+  existsSync, type Stats,
 } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import {
@@ -60,43 +60,63 @@ export function bootstrapResidues(path: string): Residue[] {
   }).filter((value): value is string => value !== undefined))
   const residues: Residue[] = []
   let linked = false
-  const publicStat = existsSync(path) ? lstatSync(path) : undefined
+  const publicStat = lstatSync(path, { throwIfNoEntry: false })
+  const recordBootstrapLink = (alias: Stats) => {
+    if (publicStat && sameInode(alias, publicStat)) {
+      linked = true
+      return
+    }
+    const current = lstatSync(path, { throwIfNoEntry: false })
+    if (current && sameInode(alias, current)) {
+      throw new BookkeepingBusyError("bootstrap publication changed during inspection; retry")
+    }
+    throw new Error("foreign bootstrap hardlink")
+  }
   for (const stem of stems) {
     const temporary = join(directory, prefix + stem), owner = readOwner(temporary + ".owner.json")
     const legacy = `${basename(temporary)}.deletion-intent.releasing-`
     const short = basename(shortPrivatePrefix(temporary + ".deletion-intent", "i"))
     const pending = names.filter(name => name.startsWith(legacy) || name.startsWith(short))
-    if (!existsSync(temporary) && !pending.length
+    const stat = lstatSync(temporary, { throwIfNoEntry: false })
+    if (!stat && !pending.length
       && !["-journal", "-wal", "-shm"].some(suffix => existsSync(temporary + suffix))) continue
     const pid = Number(stem.slice(0, stem.indexOf("-")))
     const verdict = owner && owner.pid === pid ? probeProcessIncarnation(owner) : "indeterminate"
-    if (existsSync(temporary)) {
-      const stat = lstatSync(temporary)
+    if (stat) {
       if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) throw new Error("foreign bootstrap inode")
-      if (stat.nlink !== 1) {
-        if (stat.nlink !== 2 || !publicStat || !sameInode(stat, publicStat)) throw new Error("foreign bootstrap hardlink")
-        linked = true
-      }
+      if (stat.nlink === 2) recordBootstrapLink(stat)
+      else if (stat.nlink !== 1) throw new Error("foreign bootstrap hardlink")
     }
     for (const name of pending) {
-      const intent = readRetirementIntent(join(directory, name))
+      let intent
+      try {
+        intent = readRetirementIntent(join(directory, name))
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+          throw new BookkeepingBusyError("bootstrap retirement changed during inspection; retry", { cause: error })
+        }
+        throw error
+      }
       if (intent.source !== temporary) throw new Error("foreign bootstrap retirement source")
-      if (existsSync(intent.private)) {
-        const stat = lstatSync(intent.private)
-        if (!stat.isFile() || !sameInode(stat, intent)) throw new Error("foreign bootstrap capture")
-        if (stat.nlink === 2) {
-          if (!publicStat || !sameInode(stat, publicStat)) throw new Error("foreign bootstrap hardlink")
-          linked = true
-        } else if (stat.nlink !== 1) throw new Error("foreign bootstrap capture link count")
+      const capture = lstatSync(intent.private, { throwIfNoEntry: false })
+      if (capture) {
+        if (!capture.isFile() || !sameInode(capture, intent)) throw new Error("foreign bootstrap capture")
+        if (capture.nlink === 2) recordBootstrapLink(capture)
+        else if (capture.nlink !== 1) throw new Error("foreign bootstrap capture link count")
       }
     }
     residues.push({ path: prefix + stem, kind: "bootstrap-alias", verdict: verdict === "dead" ? "dead-incarnation" : verdict === "alive" ? "live" : "unknown" })
   }
   if (publicStat?.nlink === 2 && !linked) {
-    // A concurrent bootstrap links its alias and then removes it; a scan that
-    // straddles the removal sees the second link without the alias.
-    if (lstatSync(path, { throwIfNoEntry: false })?.nlink !== 2)
+    // Compare a fresh directory listing too: a publisher may have linked
+    // the public inode after the first listing, or moved the alias since.
+    const currentNames = readdirSync(directory)
+    const current = lstatSync(path, { throwIfNoEntry: false })
+    const listed = new Set(names)
+    if (current?.nlink !== 2 || !sameInode(current, publicStat)
+      || currentNames.length !== names.length || currentNames.some(name => !listed.has(name))) {
       throw new BookkeepingBusyError("bootstrap publication changed during inspection; retry")
+    }
     throw new Error("bootstrap hardlink has no matching owner provenance")
   }
   if (publicStat && (!publicStat.isFile() || ![1, 2].includes(publicStat.nlink)

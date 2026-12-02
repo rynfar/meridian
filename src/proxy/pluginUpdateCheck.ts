@@ -89,8 +89,8 @@ export interface PluginUpdateCheckOptions {
   enabled?: () => boolean
   /** Registry base URL for the default lookup; a pass passes the configured one. */
   registry?: string
-  /** Deadline for the whole pass; a lookup still pending then is recorded as failed. */
-  deadlineMs?: number
+  /** Creates the pass deadline signal; expiry records failures, not cancellations. */
+  readonly createDeadlineSignal?: () => AbortSignal
   /** Cancels the pass: nothing more is asked, and a cancelled lookup records nothing. */
   signal?: AbortSignal
 }
@@ -271,7 +271,7 @@ export async function checkPluginPackages(
   let fetched = false
 
   if (due.length > 0) {
-    const deadline = AbortSignal.timeout(options.deadlineMs ?? PASS_DEADLINE_MS)
+    const deadline = options.createDeadlineSignal?.() ?? AbortSignal.timeout(PASS_DEADLINE_MS)
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
     let next = 0
     const worker = async () => {

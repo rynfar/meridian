@@ -786,7 +786,7 @@ export async function fetchOAuthUsage(opts?: FetchOAuthUsageOpts): Promise<OAuth
  *  the fetch itself didn't report a reason. */
 function missingReason(cacheKey: string): OAuthUsageError {
   const until = rateLimitedUntilByProfile.get(cacheKey)
-  return until !== undefined && Date.now() < until ? "rate_limited" : "no_token"
+  return until !== undefined && Date.now() < until ? "rate_limited" : "upstream_error"
 }
 
 /**
@@ -804,10 +804,6 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
       failureByProfile.delete(cacheKey)
       return withProvenance(cacheKey, { snapshot, error: null })
     }
-    // The override returns a bare snapshot-or-null, so the reason has to come
-    // from the one piece of real state that outlives it: the 429 cooldown.
-    // Defaulting to "no_token" here would make the override contradict the
-    // cooldown the same process just recorded.
     const error = missingReason(cacheKey)
     recordFailure(cacheKey, error)
     return withProvenance(cacheKey, { snapshot: null, error })
