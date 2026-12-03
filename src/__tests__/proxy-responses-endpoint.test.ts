@@ -143,6 +143,18 @@ describe("/v1/responses (#475)", () => {
     },
   )
 
+  it.each([
+    { label: "null body", body: null, message: "Request body must be a JSON object" },
+    { label: "array body", body: [], message: "Request body must be a JSON object" },
+    { label: "object input", body: { model: "claude-sonnet-5", input: {} }, message: "input: Expected a string or an array" },
+    { label: "object tools", body: { model: "claude-sonnet-5", input: "Hello", tools: {} }, message: "tools: Expected an array" },
+  ])("rejects $label before calling the SDK", async ({ body, message }) => {
+    const res = await postResponses(createTestApp(), body)
+    expect(capturedOptions).toHaveLength(0)
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message, code: null } })
+  })
+
   it("400s when input is missing", async () => {
     const app = createTestApp()
     const res = await postResponses(app, { model: "claude-sonnet-5" })

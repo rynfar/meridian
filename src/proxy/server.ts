@@ -12260,9 +12260,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // the codex adapter is selected (forces passthrough; preset OFF).
   // See src/proxy/openaiResponses.ts for the translation logic.
   const handleResponsesClaude = (c: Context) => withTranslatedAdmission(c, "openai", async (owner, token) => {
-    let rawBody: ResponsesRequest
+    let parsed: unknown
     try {
-      rawBody = await c.req.json<ResponsesRequest>()
+      parsed = await c.req.json<unknown>()
     } catch (error) {
       if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
         return cancelledResponse("openai")
@@ -12272,6 +12272,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const refused = admissionRefusal(owner, "openai")
     if (refused) return refused
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be a JSON object"), 400)
+    }
+    const rawBody = parsed as ResponsesRequest
+    if (rawBody.input != null && typeof rawBody.input !== "string" && !Array.isArray(rawBody.input)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "input: Expected a string or an array"), 400)
+    }
+    if (rawBody.tools != null && !Array.isArray(rawBody.tools)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "tools: Expected an array"), 400)
+    }
     const anthropicBody = translateResponsesToAnthropic(rawBody)
 
     if (!anthropicBody) {
