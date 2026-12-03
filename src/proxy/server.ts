@@ -1187,6 +1187,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // exempted by a per-instance token rather than a fixed header name, so the
   // exemption can never be claimed from the wire.
   const internalHopToken = randomUUID()
+  const packedChatHeader = "x-meridian-packed-chat"
   /** Which error envelope a public route speaks. */
   type ErrorShape = "anthropic" | "openai"
   const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
@@ -3754,8 +3755,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // adapter selection untouched.
         const ownsToolLoopWithResume = adapterBase === "claude-code" || isClaudeCodeClient(c)
         const isClientDrivenLoop = !ownsToolLoopWithResume && !agentSessionId && lastIsToolResult
+        const packedChat = c.req.header("x-meridian-internal-hop") === internalHopToken
+          && c.req.header(packedChatHeader) === "1"
         const durableMappingKey = profileSessionId
-          || getConversationFingerprint(lineageMessages, profileScopedCwd)
+          || (packedChat ? undefined : getConversationFingerprint(lineageMessages, profileScopedCwd))
         // NOTE: A headerless Pi tool round must stay independent of the fingerprint's
         // SDK checkpoint: concurrent loops can share its first user message.
         // The refused tool-use ID keys only a one-shot tool-schema grant, so
@@ -3791,6 +3794,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           forkSource: Boolean(requestSource?.startsWith("fork-")),
           isSubagent: isSubagentRequest,
           clientDrivenLoop: isClientDrivenLoop,
+          packedChat,
           hasDurableKey: Boolean(durableMappingKey),
           isAuxiliary: requestMeta.auxiliaryRequest === true,
         })
@@ -12178,6 +12182,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
     if (authz) internalHeaders["authorization"] = authz
+    // Only generic Chat Completions without a session key packs its history.
+    if (adapterName === "openai" && openAiSessionId === undefined) {
+      internalHeaders[packedChatHeader] = "1"
+    }
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
     const internalReq = new Request("http://internal/v1/messages", {
