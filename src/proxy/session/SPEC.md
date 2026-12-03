@@ -321,6 +321,16 @@ of its generation even after a reboot; `session-gc.json` and the store files;
 and turn locks, whose ownerless recovery fails closed (#1223), so an owner
 record a power loss tore would wedge its conversation for good.
 
+## Split replacement user turns
+
+When a shortened or same-length history preserves a positional prefix, an
+undo can fork at the SDK UUID covering that prefix and submit an all-user
+replacement suffix as one turn. This retains separate Oh My Pi context
+messages alongside the new user prompt. An assistant edit in the suffix or
+an absent adjacent UUID requires a fresh replay. After a partial regroup,
+keep the existing single-message rollback rule. A split replacement in the
+Oh My Pi background-turn incident still replays.
+
 ## Regrouped user messages
 
 A client may regroup its user messages between requests without changing
