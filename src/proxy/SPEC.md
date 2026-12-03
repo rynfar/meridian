@@ -53,6 +53,12 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Zed's thinking switch is authoritative for its request.** Zed's Chat
+  Completions client sends `reasoning_effort: "none"` with thinking off. The
+  adapter disables SDK thinking for that turn and omits effort. A supported
+  effort stays explicit and an omitted effort uses the adapter default.
+  Chat Completions selects Zed by its User-Agent or the explicit adapter tag.
+
 - **Streaming failure events describe unrecovered turns.** After SDK error
   classification, a usable captured/uncaptured tool handoff or capped-turn
   truncation logs `upstream.completed` with the normal streaming fields plus

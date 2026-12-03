@@ -567,6 +567,18 @@ describe("POST /v1/chat/completions — Zed session continuity", () => {
     expect(String(capturedOptionHistory[1]?.systemPrompt)).not.toContain("<conversation_history>")
   })
 
+  it("resumes Zed turns selected by the explicit adapter header", async () => {
+    const app = createTestApp()
+    const headers = { "x-meridian-agent": "zed", "User-Agent": "compatible-client/1.0" }
+
+    expect((await postChatCompletion(app, firstTurn, headers)).status).toBe(200)
+    expect((await postChatCompletion(app, secondTurn, headers)).status).toBe(200)
+
+    expect(capturedOptionHistory).toHaveLength(2)
+    expect(capturedOptionHistory[0]?.cwd).toBe(neutralWorkingDirectory())
+    expect(capturedOptionHistory[1]?.resume).toBe(capturedOptionHistory[0]?.sessionId)
+  })
+
   it("runs the SDK in Meridian's neutral directory and loads nothing from the host", async () => {
     const app = createTestApp()
 
@@ -620,12 +632,13 @@ describe("POST /v1/chat/completions — Zed session continuity", () => {
     expect(capturedOptions?.effort).toBe("high")
   })
 
-  it("applies the high default effort over the \"none\" Zed sends", async () => {
+  it("disables SDK thinking when Zed sends the thinking-off effort", async () => {
     const app = createTestApp()
 
-    await postChatCompletion(app, { ...firstTurn, reasoning_effort: "none" }, ZED_HEADERS)
+    expect((await postChatCompletion(app, { ...firstTurn, reasoning_effort: "none" }, ZED_HEADERS)).status).toBe(200)
 
-    expect(capturedOptions?.effort).toBe("high")
+    expect(capturedOptions?.thinking).toEqual({ type: "disabled" })
+    expect(capturedOptions?.effort).toBeUndefined()
   })
 
   it("keeps an effort the request does carry", async () => {

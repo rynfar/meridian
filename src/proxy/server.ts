@@ -3494,13 +3494,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
 
 
-        // Per-adapter default effort, only when the request carries none
-        // Claude accepts. Zed's openai_compatible provider sends
-        // `reasoning_effort: "none"`, which normalizeEffort drops, so without
-        // this its turns run at the model's own depth. Applied before the
-        // thinking guards below, so an explicit
-        // "disabled" or a stripped thinking beta still drops it.
-        if (!effort && sdkFeatures.defaultEffort) {
+        // NOTE: Zed-specific. Its OpenAI provider emits "none" when the
+        // person switches thinking off in the agent panel.
+        if (adapterBase === "zed" && body.reasoning_effort === "none") {
+          thinking = { type: "disabled" }
+          effort = undefined
+        }
+        if (!effort && thinking?.type !== "disabled" && sdkFeatures.defaultEffort) {
           effort = normalizeEffort(sdkFeatures.defaultEffort)
           if (effort) plog(`[PROXY] ${requestMeta.requestId} effort=${effort} applied from per-adapter default`)
         }
@@ -11905,7 +11905,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // summary one-shots alike. The id is the session key; the one-shots are
     // told apart by the adapter (no agent system prompt) and never resume or
     // store. A Zed request keeps its real history even without the id.
-    const isZed = isZedUserAgent(userAgent)
+    const isZed = c.req.header("x-meridian-agent")?.toLowerCase() === "zed" || isZedUserAgent(userAgent)
     const zedSessionId = isZed ? extractZedSessionId(rawBody) : undefined
     const jcodeSessionId = !isZed && userAgent.startsWith("jcode/")
       ? normalizeJcodeSessionId(c.req.header("x-jcode-session"))

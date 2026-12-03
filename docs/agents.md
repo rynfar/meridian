@@ -402,13 +402,13 @@ Zed's agent panel reaches Meridian over `POST /v1/chat/completions` as an `opena
 }
 ```
 
-Zed is detected by its `Zed/<version>` User-Agent; explicit selection uses `x-meridian-agent: zed` or `MERIDIAN_DEFAULT_AGENT=zed`. What the `zed` adapter does:
+Meridian detects Zed by its `Zed/<version>` User-Agent. A Chat Completions client can also select the adapter with `x-meridian-agent: zed`.
 
 - **Passthrough.** Zed executes its own tools: Meridian forwards each tool call and feeds the `tool` message Zed sends back into the resumed session. Zed's catalog is not deferred behind ToolSearch.
 - **Session key.** Zed sends its thread id as `prompt_cache_key` when the model's `prompt_cache_key` capability is on (keep it on). That id keys the session, so the full turn list stays as real messages, turns resume the SDK session and prompt caching carries across them. Without the capability the conversation falls back to the fingerprint (first message plus project root).
 - **Title and summary one-shots.** Zed generates the thread title and a summary with extra requests that carry the same thread id and the thread's messages but no agent system prompt. They are auxiliary: a fresh session each, never stored or resumed, so they cannot share a session with the thread.
 - **Nothing from the proxy host.** Zed ships your personal `AGENTS.md` and the open project's rules inside its own system prompt, so the Claude Code preset and host `CLAUDE.md` stay off, and the SDK subprocess runs in an empty directory under Meridian's config dir (`workdir`), on any host, including a container. The model is told the project root Zed reports through the working-directory note.
-- **Thinking.** On by default and forwarded as `reasoning_content`, which the panel renders. Effort defaults to `high`, because Zed's `openai_compatible` provider sends `reasoning_effort: "none"`, which is outside Claude's vocabulary and is dropped; a request that carries a valid effort keeps it. Change the default under **Default Effort** at `/settings` (`defaultEffort` in `sdk-features.json`).
+- **Thinking.** On by default and forwarded as `reasoning_content`, which the panel renders. Effort defaults to `high` when Zed omits a supported effort. Turning thinking off in Zed sends `reasoning_effort: "none"` and disables SDK thinking. Change the default under **Default Effort** at `/settings` (`defaultEffort` in `sdk-features.json`).
 - **No `Files changed:` summary.** Zed's panel already shows every `create_file` and `edit_file` call as a tool card, so Meridian does not append its synthetic list of edited files to the answer, as for OpenCode and Claude Code.
 - **Failed turns show their error.** A turn that fails after it started streaming (a stalled upstream, an API error) is closed for other OpenAI clients with `finish_reason: "length"` followed by an in-band error. Zed stops at the `length` finish and shows "Output Limit Reached", so for Zed the finish is left out and the panel shows "Request Failed" with the actual error. A turn that really ran out of output still ends with `length`.
 

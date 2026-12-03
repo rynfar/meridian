@@ -52,10 +52,8 @@ export interface AdapterFeatures {
   additionalDirectories: string
   /**
    * Reasoning effort applied when the request carries none Claude accepts.
-   * Empty = no default, the model's own depth. Zed's `openai_compatible`
-   * provider sends `reasoning_effort: "none"`, outside Claude's vocabulary,
-   * which normalizeEffort drops, so this is the only way its turns get a
-   * chosen effort. One of "" | low | medium | high | xhigh | max.
+   * Empty leaves effort to the model. Explicitly disabled thinking skips
+   * the default. One of "" | low | medium | high | xhigh | max.
    */
   defaultEffort: string
 }
@@ -152,9 +150,7 @@ const ADAPTER_DEFAULTS: Record<string, Partial<AdapterFeatures>> = {
   // Claude Code preset stays OFF and no host CLAUDE.md is loaded (the SDK
   // subprocess runs in a neutral directory anyway — see adapters/zed.ts).
   // Thinking is on by default and forwarded as reasoning_content, which the
-  // panel renders. Zed's openai_compatible provider sends
-  // `reasoning_effort: "none"`, which Claude's vocabulary drops, so the effort
-  // defaults to high here; a request that carries a valid one keeps it.
+  // panel renders. Effort defaults to high when the client omits its own.
   zed: {
     codeSystemPrompt: false,
     claudeMd: "off" as const,
