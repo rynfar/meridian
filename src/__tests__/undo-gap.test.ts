@@ -34,6 +34,14 @@ describe("undo delivery proof (#817)", () => {
       .toMatchObject({ type: "undo", prefixOverlap: 4, rollbackUuid: "uuid-3" })
   })
 
+  it("rolls back before a complete replacement run of user messages", () => {
+    const incoming = [...original.slice(0, 4),
+      { role: "user", content: "<system-reminder>The rebuilt context note came first.</system-reminder>" },
+      { role: "user", content: "What is the replacement question?" },
+    ]
+    expect(verifyLineage(cached, incoming)).toMatchObject({ type: "undo", prefixOverlap: 4, rollbackUuid: "uuid-3" })
+  })
+
   it("does not roll back farther when the adjacent checkpoint UUID is missing", () => {
     const missingAdjacent = { ...cached, sdkMessageUuids: [null, "uuid-1", null, null] }
     expect(verifyLineage(missingAdjacent, [...original.slice(0, 4), { role: "user", content: "replacement question" }]))

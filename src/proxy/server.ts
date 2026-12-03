@@ -4399,10 +4399,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // search past intervening user turns to find a matching tool echo.
         messagesToConvert = durableCheckpointContinuation
       } else if ((isResume || isUndo) && cachedSession) {
-        if (isUndo && undoRollbackUuid) {
-          // Undo with SDK rollback: the SDK will fork to the correct point,
-          // so we only need to send the new user message.
-          messagesToConvert = getLastUserMessage(allMessages)
+        if (isUndo && undoRollbackUuid && lineageResult.type === "undo") {
+          // The rollback covers the verified prefix. Send the entire new user
+          // turn, including client context supplied as a separate message.
+          messagesToConvert = getLastUserMessage(allMessages.slice(lineageResult.prefixOverlap))
         } else if (isResume) {
           if (
             resumeFrom !== undefined &&

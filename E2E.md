@@ -2206,8 +2206,16 @@ The gate proves ordinary undo uses a real fork, shortened history with edited
 intermediate turns reaches the SDK and the answer in full, and the source stays
 unchanged. A third case removes the adjacent UUID from the stored mapping and
 checks that fresh replay preserves facts after an older known checkpoint.
-It inspects history only through `getSessionMessages()` and isolates
-Meridian configuration/session storage in a temporary directory.
+A Pi arm replaces the turn with a separate reminder and question. It verifies
+both reach the SDK, the revoked suffix stays out, and the answer contains the
+new value. Use `--expect-split-replay` when running this gate on the baseline.
+Set `E2E_OMP_BIN` to the installed Oh My Pi executable and `E2E_OMP_PACKAGE`
+to its package directory for the actual client arm. Run with the Bun version
+required by that client and set `E2E_MODEL=claude-sonnet-5`. The arm branches a
+scratch Oh My Pi session, submits the replacement through its Anthropic
+provider, and checks that its separate reminder and question arrive unchanged.
+Both arms inspect SDK history through `getSessionMessages()` and isolate
+Meridian configuration and session storage in a temporary directory.
 
 **Prerequisite:** Run E4 first (builds a 3+ message session with `e2e-cont-001`).
 
