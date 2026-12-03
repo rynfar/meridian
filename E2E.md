@@ -6063,6 +6063,34 @@ leaving 2 requests open 20 s later before the fix and closing 28 ms after it.
 - Live accounts: the gate shows the SDK child's API request closed, not an
   account's usage.
 
+### Native safeguard refusal delivery and explicit model pin
+
+`scripts/e2e-native-refusal.mjs` uses the actual Agent SDK and Claude Code with
+a credential-free loopback Anthropic fixture. On Linux x64 with Claude Code
+2.1.333 and Agent SDK 0.2.141, the fixture's refusal produces the SDK assistant
+row before the result. The three streaming cases verify `refusal` and
+`stop_details` for Messages, `content_filter` for Chat Completions, and an
+incomplete Responses result with `content_filter`. A normal answer still
+finishes with `end_turn`.
+
+The non-streaming `versioned` case verifies that an explicit Opus 5.5 request
+stays on 5.5 through the native retry and surfaces the refusal. The `alias`
+control records the installed CLI's inherited fallback against the local
+fixture. The fixture's alternate-model answer is synthetic; this gate submits
+no requests to Anthropic or to a live coding client.
+
+```sh
+for case in messages chat responses answer versioned alias; do
+  E2E_NATIVE_BIN=/absolute/path/to/claude bun scripts/e2e-native-refusal.mjs --case="$case"
+done
+```
+
+Set `E2E_MERIDIAN_ROOT` to a baseline checkout with its dependencies installed.
+Pass `--expect-legacy` with `--case=messages` before #1513 to require the old
+`max_tokens` ending, or with `--case=versioned` before #1505 to require the
+native model switch. The real-client qualification for #1511 and the original
+macOS case in #1461 remain separate evidence.
+
 ## E45: Codex auto-defer
 
 **What it proves:** a Codex request past the auto-defer threshold keeps its
