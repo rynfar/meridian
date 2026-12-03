@@ -206,10 +206,12 @@ export function piStartupWarning(pluginRoot: string, agentDirectory: string = pi
 }
 
 let pluginlessPiWarned = false
+let missingPiScrubWarned = false
 
-/** Reset the warned flag. Used by tests. */
-export function clearPluginlessPiWarning(): void {
+/** Reset the request diagnostics for an isolated test. */
+export function clearPiRequestWarnings(): void {
   pluginlessPiWarned = false
+  missingPiScrubWarned = false
 }
 
 /**
@@ -239,8 +241,6 @@ export function notePluginlessPiRequest(input: {
     "Fix: meridian setup --client pi, then select a model under the meridian provider."
   )
 }
-
-let missingPiScrubWarned = false
 
 /** Warn once per process when a Pi request arrives without an active server plugin. */
 export function noteMissingPiScrubRequest(hasActivePiScrub: boolean): string | undefined {

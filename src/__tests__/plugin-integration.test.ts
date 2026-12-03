@@ -62,6 +62,7 @@ delete process.env.MERIDIAN_API_KEY
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { clearSharedSessions } = await import("../proxy/sessionStore")
 const { diagnosticLog } = await import("../telemetry")
+const { clearPiRequestWarnings } = await import("../proxy/piSetup")
 
 afterAll(() => {
   rmSync(sessionTmpDir, { recursive: true, force: true })
@@ -95,12 +96,15 @@ describe("Plugin integration — end-to-end via HTTP", () => {
   }
 
   it("warns once when a Pi request reaches a proxy without an active pi-scrub plugin", async () => {
+    clearPiRequestWarnings()
     const pluginPath = join(externalPluginDir, "pi-scrub.js")
     writeFileSync(pluginPath, 'export default { name: "pi-scrub", adapters: ["pi"], onRequest(ctx) { return ctx } }')
     const configure = (enabled: boolean) =>
       writeFileSync(pluginConfigPath, JSON.stringify({ plugins: [{ path: pluginPath, enabled }] }))
+    const requestIdPrefix = "pi-scrub-warning-"
     const warnings = () => diagnosticLog.getRecent({ category: "session", limit: 50 })
-      .filter(item => item.message.includes("No active pi-scrub server plugin"))
+      .filter(item => item.requestId?.startsWith(requestIdPrefix) &&
+        item.message.includes("No active pi-scrub server plugin"))
     const request = { model: "claude-sonnet-5", max_tokens: 32, messages: [{ role: "user", content: "Hi" }] }
     const piHeaders = { "x-meridian-agent": "pi", "x-session-affinity": "pi-scrub-warning" }
 
@@ -108,7 +112,7 @@ describe("Plugin integration — end-to-end via HTTP", () => {
     const proxy = createProxyServer({ port: 0, host: "127.0.0.1", pluginDir, pluginConfigPath })
     try {
       await proxy.initPlugins?.()
-      const first = await post(proxy.app, request, piHeaders)
+      const first = await post(proxy.app, request, { ...piHeaders, "x-request-id": requestIdPrefix + "active" })
       expect(first.status).toBe(200)
       await first.text()
       expect(warnings()).toHaveLength(0)
@@ -117,19 +121,21 @@ describe("Plugin integration — end-to-end via HTTP", () => {
       const reload = await proxy.app.fetch(new Request("http://localhost/plugins/reload", { method: "POST" }))
       expect(reload.status).toBe(200)
       await reload.text()
-      const other = await post(proxy.app, request, { "x-meridian-agent": "openai" })
+      const other = await post(proxy.app, request, { "x-meridian-agent": "openai", "x-request-id": requestIdPrefix + "other" })
       expect(other.status).toBe(200)
       await other.text()
       expect(warnings()).toHaveLength(0)
 
-      for (const sessionId of ["pi-scrub-missing-first", "pi-scrub-missing-second"]) {
-        const next = await post(proxy.app, request, { ...piHeaders, "x-session-affinity": sessionId })
+      for (const suffix of ["missing-first", "missing-second"]) {
+        const id = requestIdPrefix + suffix
+        const next = await post(proxy.app, request, { ...piHeaders, "x-session-affinity": id, "x-request-id": id })
         expect(next.status).toBe(200)
         await next.text()
         expect(warnings()).toHaveLength(1)
       }
     } finally {
       await proxy.closeBackend?.()
+      clearPiRequestWarnings()
       rmSync(pluginDir, { recursive: true, force: true })
       rmSync(externalPluginDir, { recursive: true, force: true })
     }
