@@ -12045,8 +12045,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ? undefined
       : deriveToolLoopSessionId(rawBody)
     const openAiSessionId = openAiHeaderSessionId ?? toolLoopSessionId
-    const preserveConversationHistory = isJcode || isLetta || openAiSessionId !== undefined
-    const anthropicBody = translateOpenAiToAnthropic(rawBody, { preserveConversationHistory })
+    const anthropicBody = translateOpenAiToAnthropic(rawBody, {
+      preserveConversationHistory: isJcode || isLetta || openAiSessionId !== undefined,
+    })
 
     if (!anthropicBody) {
       return c.json(
@@ -12103,7 +12104,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       "Content-Type": "application/json",
       "x-meridian-agent": adapterName,
     }
-    if (!preserveConversationHistory) internalHeaders[packedChatHeader] = "1"
     if (jcodeSessionId) {
       internalHeaders["x-jcode-session"] = jcodeSessionId
     } else if (lettaConversationId) {
@@ -12147,6 +12147,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
     if (authz) internalHeaders["authorization"] = authz
+    // Only generic Chat Completions without a session key packs its history.
+    if (adapterName === "openai" && openAiSessionId === undefined) {
+      internalHeaders[packedChatHeader] = "1"
+    }
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
     const internalReq = new Request("http://internal/v1/messages", {
