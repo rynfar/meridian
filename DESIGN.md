@@ -242,9 +242,11 @@ update badge after that. Consequences:
 - Status lives in the header pill; pages don’t render status banners.
 
 **Profile switching** happens where the accounts are visible: click an
-account card on the home page (or the Profiles page). The header chip only
-*shows* the active profile. After any state mutation, call
-`window.meridianHeaderRefresh()` so the chip updates immediately.
+account card on the home page (or the Profiles page). In Claude priority and
+sticky modes, the header shows the routing mode and links to its settings.
+Active+priority shows the mode beside the preferred Claude profile. The active
+ChatGPT seat keeps its own profile display. After a profile or routing change,
+call `window.meridianHeaderRefresh()` so the header updates immediately.
 
 ## 5. Typography & numbers
 

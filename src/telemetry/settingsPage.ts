@@ -807,7 +807,8 @@ async function loadRouting() {
     + '</ol></div>';
   el.innerHTML = h;
   document.getElementById('routing-mode').addEventListener('change', async (e) => {
-    await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ routing: e.target.value }) });
+    const updated = await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ routing: e.target.value }) });
+    if (updated.ok && window.meridianHeaderRefresh) window.meridianHeaderRefresh();
     await loadRouting();
   });
   el.querySelectorAll('button[data-move]').forEach(btn => btn.addEventListener('click', async () => {
