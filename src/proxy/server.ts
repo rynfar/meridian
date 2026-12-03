@@ -11995,7 +11995,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // No network roundtrip — Hono resolves the route in-process.
   // See src/proxy/openai.ts for the translation logic and design rationale.
   app.post("/v1/chat/completions", (c) => withTranslatedAdmission(c, "anthropic", async (owner, token) => {
-    const rawBody = await c.req.json() as Record<string, unknown>
+    let parsedBody: unknown
+    try {
+      parsedBody = await c.req.json<unknown>()
+    } catch (error) {
+      if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return cancelledResponse()
+      }
+      if (!(error instanceof SyntaxError)) throw error
+      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be valid JSON"), 400)
+    }
+    if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
+      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be a JSON object"), 400)
+    }
+    const rawBody = parsedBody as Record<string, unknown>
     if (chatGptBackend && providerForModel(typeof rawBody.model === "string" ? rawBody.model : undefined) === "chatgpt") {
       return c.json({
         error: {

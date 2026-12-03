@@ -139,6 +139,23 @@ describe("POST /v1/chat/completions — non-streaming", () => {
     expect(typeof usage.total_tokens).toBe("number")
   })
 
+  it.each([
+    { label: "truncated JSON", body: '{"model":"claude-haiku-4-5-20251001","messages":', message: "Request body must be valid JSON" },
+    { label: "empty body", body: "", message: "Request body must be valid JSON" },
+    { label: "null body", body: "null", message: "Request body must be a JSON object" },
+    { label: "array body", body: "[]", message: "Request body must be a JSON object" },
+  ])("rejects $label before calling the SDK", async ({ body, message }) => {
+    const queryCount = capturedOptionHistory.length
+    const res = await createTestApp().fetch(new Request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    }))
+    expect(capturedOptionHistory).toHaveLength(queryCount)
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ type: "error", error: { type: "invalid_request_error", message } })
+  })
+
   it("returns 400 for missing messages field", async () => {
     const app = createTestApp()
     const res = await postChatCompletion(app, {

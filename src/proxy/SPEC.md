@@ -107,6 +107,9 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   history block (full history every turn would otherwise read as undo or
   divergence); clients with a recognized session key keep real history so
   lineage can resume.
+  - Malformed JSON and non-object bodies receive HTTP 400 before translation
+    or SDK dispatch. The route uses its existing Anthropic-shaped
+    `invalid_request_error` envelope for these input errors.
   - Content parts map to Claude blocks: `text` and assistant `refusal` to
     text, data-URL `image_url` to image, a base64 PDF data URL in `file` to
     document, through the same `parseDataUrlImage` / `parseDataUrlPdf` the
