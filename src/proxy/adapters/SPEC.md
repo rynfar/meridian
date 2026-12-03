@@ -61,6 +61,10 @@ Management*; per-client setup is in `docs/agents.md`.
   rule**: it sends the generic `Anthropic/JS` agent shared by other clients.
   The preset is off (measured), and the session key is
   `x-session-affinity ?? metadata.user_id`.
+- **Pi's client extension and server plugin have independent warnings.** A
+  Claude request using the Pi adapter warns once per process when the current
+  plugin list has no active `pi-scrub`. Disabled and failed loads qualify.
+  Other adapters stay silent.
 - **`<thinking>` stripping is opt-in** (`MERIDIAN_STRIP_THINKING=1`, global, not
   per adapter): silently deleting user-authored prompt text is worse than
   echoing a stray tag. `thinking` is no longer an orchestration tag; scoping
