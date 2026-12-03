@@ -305,6 +305,14 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     *Interrupted turns*) stays untracked until a later turn writes the
     one-hour tier.
 
+## Zed Chat Completions
+
+- **Zed's thinking switch is authoritative for its request.** Zed's Chat
+  Completions client sends `reasoning_effort: "none"` with thinking off. The
+  adapter disables SDK thinking for that turn and omits effort. A supported
+  effort stays explicit and an omitted effort uses the adapter default.
+  Chat Completions selects Zed by its User-Agent or the explicit adapter tag.
+
 ## Codex Responses wire contract
 
 Captured from real Codex 0.143 traffic; a stand-in server emitting exactly these
