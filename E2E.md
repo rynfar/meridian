@@ -2242,6 +2242,15 @@ curl -s http://127.0.0.1:3456/v1/messages \
 - `Undo detected` message in proxy stderr
 - Response is valid (not an error)
 
+For an undo immediately after a retained tool result (#1508), run
+`bun scripts/e2e-undo-tool-result.mjs` with Sonnet 5 credentials, then repeat
+with `--stream`. Run the affected-client arm with `E2E_OMP_BIN` and
+`E2E_OMP_PACKAGE` as in the split-turn test and the Bun version required by
+Oh My Pi. The gate uses an actual SDK tool batch and an isolated Oh My Pi
+rewind. It requires exactly one native result for the retained call, the new
+question and answer, and an unchanged source transcript. Add `--expect-replay`
+on the baseline to assert the fresh replay without a native result.
+
 ---
 
 ## E6: Compaction
