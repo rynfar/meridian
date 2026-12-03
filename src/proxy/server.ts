@@ -107,7 +107,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndo, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -4247,8 +4247,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const resumeContentFrom = lineageResult.type === "continuation"
           ? lineageResult.resumeContentFrom
           : undefined
-        // For undo: fork the session at the rollback point
-        let undoRollbackUuid = isUndo && lineageResult.type === "undo" ? lineageResult.rollbackUuid : undefined
+        // For undo: fork the session at the rollback point.
+        const toolUndo = passthrough && lineageResult.type === "undo" && !lineageResult.rollbackUuid && !lineageResult.regrouped
+          ? toolResultUndo(body.messages, lineageResult.prefixOverlap, cachedSession?.sdkMessageUuids)
+          : undefined
+        let undoRollbackUuid = lineageResult.type === "undo"
+          ? lineageResult.rollbackUuid ?? toolUndo?.rollbackUuid
+          : undefined
         let sdkUndo = isUndo && Boolean(undoRollbackUuid)
         if (isUndo && !undoRollbackUuid) {
           // Forks remap copied-history UUIDs. Without a valid boundary in the
@@ -4391,7 +4396,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const allMessages = body.messages || []
       let messagesToConvert: typeof allMessages
 
-      if (passthroughToolCallAssistantUuid && durableCheckpointContinuation) {
+      const activeToolUndo = isUndo && undoRollbackUuid ? toolUndo : undefined
+      if (activeToolUndo) {
+        messagesToConvert = activeToolUndo.delta
+      } else if (passthroughToolCallAssistantUuid && durableCheckpointContinuation) {
         // Use the complete delta following the verified stored prefix. Never
         // search past intervening user turns to find a matching tool echo.
         messagesToConvert = durableCheckpointContinuation
@@ -4536,7 +4544,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // In particular, a continuation resumed at an assistant tool_use expects
       // the client's real tool_result blocks, not a flattened transcript string.
       const hasMultimodal = messagesToConvert?.some((m: any) => hasMultimodalContent(m.content))
-      const hasPassthroughToolResults = Boolean(passthroughToolCallAssistantUuid) &&
+      const preservesCheckpointToolResults = Boolean(passthroughToolCallAssistantUuid || activeToolUndo)
+      const hasPassthroughToolResults = preservesCheckpointToolResults &&
         messagesToConvert?.some((m: any) =>
           m.role === "user" && Array.isArray(m.content) &&
           m.content.some((block: any) => block?.type === "tool_result"))
@@ -4746,7 +4755,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: "user" as const,
                   message: { role: "user" as const, content: normalizeStructuredUserContent(
                     stripCacheControlDeep(m.content),
-                    Boolean(passthroughToolCallAssistantUuid),
+                    preservesCheckpointToolResults,
                     undefined,
                     renderReplayToolName,
                     !clientToolSearch,
@@ -4764,7 +4773,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: "user" as const,
                   message: { role: "user" as const, content: normalizeStructuredUserContent(
                     stripCacheControlDeep(m.content),
-                    Boolean(passthroughToolCallAssistantUuid),
+                    preservesCheckpointToolResults,
                     undefined,
                     renderReplayToolName,
                     !clientToolSearch,

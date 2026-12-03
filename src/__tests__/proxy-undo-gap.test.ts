@@ -6,10 +6,14 @@ import { assistantMessage, messageStart, textBlockStart, textDelta, blockStop, m
 
 type QueryInput = { prompt: unknown; options?: { sessionId?: string; resume?: string; resumeSessionAt?: string } }
 let captured: QueryInput[] = []
+let structuredInputs: unknown[] = []
 installSdkMock(() => ({
   query: (input: QueryInput) => {
     captured.push(input)
     return (async function* () {
+      if (input.prompt && typeof input.prompt === "object" && Symbol.asyncIterator in input.prompt) {
+        for await (const message of input.prompt as AsyncIterable<unknown>) structuredInputs.push(message)
+      }
       for (const message of [messageStart(), textBlockStart(0), textDelta(0, "ok"), blockStop(0), messageDelta(), messageStop(), assistantMessage([{ type: "text", text: "ok" }])]) {
         yield withMockSdkSessionId(message, input.options)
       }
@@ -70,5 +74,36 @@ describe("undo gap delivery over HTTP (#817)", () => {
         }
       })
     }
+  }
+})
+
+describe("undo after a retained tool result (#1508)", () => {
+  beforeEach(async () => { captured = []; structuredInputs = []; await clearSessionCache() })
+  for (const stream of [false, true]) {
+    it(`rolls back before the native result and delivers it with the question (stream=${stream})`, async () => {
+      const key = `undo-tool-result-${crypto.randomUUID()}`
+      const call = { type: "tool_use", id: "tool-read", name: "read", input: { path: "fixture" } }
+      const result = { type: "tool_result", tool_use_id: call.id, content: "fixture value" }
+      const prefix = [original[0]!, { role: "assistant", content: [call] }, { role: "user", content: [result] }]
+      const question = "What was the fixture value?"
+      await storeSession(key, [...prefix, ...original.slice(3)], "sdk-source", undefined, [null, "tool-checkpoint", null])
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true })
+      const response = await app.fetch(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "Content-Type": "application/json", "x-meridian-agent": "pi", "x-session-affinity": key },
+        body: JSON.stringify({ model: "haiku", stream, messages: [...prefix, { role: "user", content: question }] }),
+      }))
+      expect(response.status).toBe(200)
+      const wire = await response.text()
+      if (stream) {
+        expect(wire).toContain("event: message_stop")
+        expect(wire).not.toContain("event: error")
+      }
+      expect(captured).toHaveLength(1)
+      expect(captured[0]!.options?.resume).toBe("sdk-source")
+      expect(captured[0]!.options?.resumeSessionAt).toBe("tool-checkpoint")
+      expect(structuredInputs).toEqual([{
+        type: "user", message: { role: "user", content: [result, { type: "text", text: question }] }, parent_tool_use_id: null,
+      }])
+    })
   }
 })

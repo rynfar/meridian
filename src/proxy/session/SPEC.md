@@ -110,6 +110,16 @@ cap. A later request carrying a derived tool-loop key can start a resumable
 lineage. Mapping generation checks for resumable requests and the direct
 Messages fingerprint fallback are unchanged.
 
+## Undo after a retained tool result
+
+In passthrough, undo normally forks at the adjacent SDK UUID. A saved client
+tool-result message has no SDK UUID of its own. When the preceding assistant
+has a UUID and that one retained user message settles its exact tool batch,
+Meridian may fork at the assistant and send the native tool results followed
+by the replacement user input. This keeps the tool outcome without retaining
+the rewound turns. Use fresh replay for missing UUIDs, unsettled batches,
+additional results or a partially regrouped prefix.
+
 ## Interrupted turns
 
 A client that stops a streaming turn after output reached it (Stop, Esc, a
