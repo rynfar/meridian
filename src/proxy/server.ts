@@ -134,7 +134,7 @@ import {
   DESIGN_UPSTREAM_ORIGIN,
 } from "./design"
 import { checkPluginConfigured, isPluginlessOpenCodeRequest, notePluginlessOpenCodeRequest } from "./setup"
-import { checkPiExtensionConfigured, notePluginlessPiRequest } from "./piSetup"
+import { checkPiExtensionConfigured, noteMissingPiScrubRequest, notePluginlessPiRequest } from "./piSetup"
 import { describeBuildDrift } from "./buildInfo"
 import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
@@ -3652,10 +3652,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           sessionId: agentSessionId,
         })
         const pluginlessPiWarning = notePluginlessPiRequest({
-          adapterName: adapter.baseName ?? adapter.name,
+          adapterName: adapterBase,
           sessionId: agentSessionId,
         })
-        for (const warning of [pluginlessWarning, pluginlessPiWarning]) {
+        const missingPiScrubWarning = adapterBase === "pi"
+          ? noteMissingPiScrubRequest(loadedPlugins.some(plugin => plugin.name === "pi-scrub" && plugin.status === "active"))
+          : undefined
+        for (const warning of [pluginlessWarning, pluginlessPiWarning, missingPiScrubWarning]) {
           if (!warning) continue
           plog(`[PROXY] ${requestMeta.requestId} ${warning}`)
           diagnosticLog.log({

@@ -481,7 +481,8 @@ from your extra usage, not your plan limits") with or without the extension.
 On a Max account in October 2026, every Pi 1.4 request was refused without the
 scrub and answered with it. The extension and the scrub do different jobs: the extension
 carries Pi's session identity; the scrub removes Pi's fingerprint from the
-prompt Meridian sends.
+prompt Meridian sends. The proxy logs a warning the first time it handles a
+Pi request without an active server plugin.
 
 Setup copies the extension to `~/.pi/agent/extensions/meridian` (or
 `$PI_CODING_AGENT_DIR/extensions/meridian`) and creates the shared
