@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.97.0](https://github.com/rynfar/meridian/compare/meridian-v1.96.0...meridian-v1.97.0) (2026-12-03)
+
+
+### Features
+
+* **adapters:** add Zed adapter ([#1595](https://github.com/rynfar/meridian/issues/1595)) ([ad9d68a](https://github.com/rynfar/meridian/commit/ad9d68ac3a38d0d0ae8621f7ffd20db0e7695aa2))
+
+
+### Bug Fixes
+
+* **chatgpt:** normalize Responses stream labels ([#1629](https://github.com/rynfar/meridian/issues/1629)) ([abd7a57](https://github.com/rynfar/meridian/commit/abd7a573010d6d90338bc3c28dee1d765d83d724))
+* do not report failed auth checks as logout ([#1631](https://github.com/rynfar/meridian/issues/1631)) ([f223d1f](https://github.com/rynfar/meridian/commit/f223d1f0e8896631e0c4814401225669ab166561))
+* isolate unkeyed packed chat from resumable session mappings ([#1590](https://github.com/rynfar/meridian/issues/1590)) ([52d1d22](https://github.com/rynfar/meridian/commit/52d1d22dbc2d78ca9a7a490b440769056709c15c))
+* map Antigravity effort to discovered models ([#1563](https://github.com/rynfar/meridian/issues/1563)) ([463c584](https://github.com/rynfar/meridian/commit/463c584e22e0014873aa8b325eb9fe83aa098b4c))
+* **openai:** return a client error for malformed chat bodies ([#1640](https://github.com/rynfar/meridian/issues/1640)) ([ae94907](https://github.com/rynfar/meridian/commit/ae94907c4cbbf4898444eb7200e0093d724f7cce))
+* **pi:** warn when the server plugin is inactive ([#1643](https://github.com/rynfar/meridian/issues/1643)) ([eb791b2](https://github.com/rynfar/meridian/commit/eb791b24869a3e25f55e8ef7d7997840bf4e1d2f))
+* **responses:** reject invalid request shapes before dispatch ([#1639](https://github.com/rynfar/meridian/issues/1639)) ([6a97fc5](https://github.com/rynfar/meridian/commit/6a97fc54f09ac546c7eed4e00791a3a5ff13cc57))
+* return a client error for malformed responses json ([#1638](https://github.com/rynfar/meridian/issues/1638)) ([17d2525](https://github.com/rynfar/meridian/commit/17d252578173723a611dcad695e49f4094731cc7))
+* **session:** resume rewinds after a retained tool result ([#1646](https://github.com/rynfar/meridian/issues/1646)) ([faa9df1](https://github.com/rynfar/meridian/commit/faa9df1dacb1ddfef8ef371e4134896521c2dedb))
+* **session:** resume rewinds with split user turns ([#1645](https://github.com/rynfar/meridian/issues/1645)) ([ae6400f](https://github.com/rynfar/meridian/commit/ae6400fd2208fdfc6b842e8ef596fbf127ae5a8f))
+* **ui:** distinguish selected profiles from automatic routing ([#1641](https://github.com/rynfar/meridian/issues/1641)) ([849d17f](https://github.com/rynfar/meridian/commit/849d17fc11c520c79906394dbe16f592020ddf47))
+
 ## [1.96.0](https://github.com/rynfar/meridian/compare/meridian-v1.95.1...meridian-v1.96.0) (2026-11-30)
 
 
