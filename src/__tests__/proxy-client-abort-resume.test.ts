@@ -42,6 +42,7 @@ interface SdkCall {
 
 let behaviors: Behavior[] = []
 let calls: SdkCall[] = []
+let notifyQueryStarted: (() => void) | undefined
 
 function untilAborted(options: { abortController?: AbortController } | undefined): Promise<void> {
   return new Promise<void>((_resolve, reject) => {
@@ -57,6 +58,7 @@ installSdkMock(() => ({
     const behavior = behaviors.shift() ?? "complete"
     const options = params.options
     calls.push({ prompt: params.prompt, resume: options?.resume, sessionId: options?.sessionId })
+    notifyQueryStarted?.()
     return (async function* () {
       if (behavior === "refuse-resume") throw new Error("No message found with message.uuid of: mock-missing")
       if (behavior === "hang") {
@@ -178,6 +180,7 @@ beforeEach(async () => {
   process.env.MERIDIAN_PASSTHROUGH = "1"
   behaviors = []
   calls = []
+  notifyQueryStarted = undefined
   await clearSessionCache()
 })
 
@@ -451,11 +454,22 @@ describe("client stop on /v1/messages", () => {
 
     behaviors = ["hang"]
     const abort = new AbortController()
+    const started = Promise.withResolvers<void>()
+    notifyQueryStarted = started.resolve
     const pending = Promise.resolve(proxy.fetch(next(key, [...FIRST_TURN, NEXT_USER], abort.signal)))
-    for (let i = 0; i < 200 && calls.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 1))
-    expect(calls).toHaveLength(2)
-    abort.abort("user pressed stop")
-    await pending.then((response) => response.text()).catch(() => {})
+    const timeout = setTimeout(() => started.reject(new Error("SDK query did not start")), 5_000)
+    try {
+      await Promise.race([
+        started.promise,
+        pending.then(() => { throw new Error("Request finished before the SDK query started") }),
+      ])
+      expect(calls).toHaveLength(2)
+    } finally {
+      clearTimeout(timeout)
+      notifyQueryStarted = undefined
+      abort.abort("user pressed stop")
+      await pending.then((response) => response.text()).catch(() => undefined)
+    }
     await settle()
 
     const after = await proxy.fetch(next(key, [...FIRST_TURN, NEXT_USER, THIRD_USER]))
