@@ -85,6 +85,7 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 - **OpenAI Responses (`/v1/responses`) for Codex** is pure translation
   forwarded in-process to `/v1/messages`, reusing auth, model mapping, sessions
   and the tool loop.
+  - The Claude translation path rejects malformed JSON before forwarding. It matches the Messages 400 status, `invalid_request_error` type and `Request body must be valid JSON` message, but uses the OpenAI `{"error":{"type":...,"message":...,"code":null}}` envelope.
   - Only developer messages **before** the conversation starts fold into
     `system`; later ones stay in history, because rewriting `system` invalidated
     the whole prompt cache (observed 14/14 collapses).
