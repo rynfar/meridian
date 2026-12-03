@@ -86,6 +86,9 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   forwarded in-process to `/v1/messages`, reusing auth, model mapping, sessions
   and the tool loop.
   - The Claude translation path rejects malformed JSON before forwarding. It matches the Messages 400 status, `invalid_request_error` type and `Request body must be valid JSON` message, but uses the OpenAI `{"error":{"type":...,"message":...,"code":null}}` envelope.
+    Bodies must be JSON objects. A non-null `input` must be a string or array,
+    and a non-null `tools` field must be an array. Shape errors use the same
+    400 envelope and are rejected before SDK dispatch.
   - Only developer messages **before** the conversation starts fold into
     `system`; later ones stay in history, because rewriting `system` invalidated
     the whole prompt cache (observed 14/14 collapses).
@@ -104,6 +107,9 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   history block (full history every turn would otherwise read as undo or
   divergence); clients with a recognized session key keep real history so
   lineage can resume.
+  - Malformed JSON and non-object bodies receive HTTP 400 before translation
+    or SDK dispatch. The route uses its existing Anthropic-shaped
+    `invalid_request_error` envelope for these input errors.
   - Content parts map to Claude blocks: `text` and assistant `refusal` to
     text, data-URL `image_url` to image, a base64 PDF data URL in `file` to
     document, through the same `parseDataUrlImage` / `parseDataUrlPdf` the
@@ -116,6 +122,10 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     `[Image attached]` / `[Document attached]`, so unkeyed, only the latest
     turn's media reaches the model (media nested in a packed tool result is
     still dropped).
+  - Packed requests neither look up nor publish a fingerprint mapping. Their
+    translated first user message can be the latest turn shared by otherwise
+    unrelated conversations. An echoed tool-call ID still derives a key for
+    later rounds that preserve full history.
 - **Explicit Claude versions disable refusal model switching.** The existing
   per-request family pin also sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`
   for recognized versioned Claude IDs. Native refusal fallback can otherwise
@@ -298,6 +308,14 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     session it keeps behind the interrupted-turn check (see `session` →
     *Interrupted turns*) stays untracked until a later turn writes the
     one-hour tier.
+
+## Zed Chat Completions
+
+- **Zed's thinking switch is authoritative for its request.** Zed's Chat
+  Completions client sends `reasoning_effort: "none"` with thinking off. The
+  adapter disables SDK thinking for that turn and omits effort. A supported
+  effort stays explicit and an omitted effort uses the adapter default.
+  Chat Completions selects Zed by its User-Agent or the explicit adapter tag.
 
 ## Codex Responses wire contract
 

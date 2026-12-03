@@ -12,7 +12,7 @@ import {
   UnsupportedPiVersionError,
   assertSupportedPiVersion,
   checkPiExtensionConfigured,
-  clearPluginlessPiWarning,
+  clearPiRequestWarnings,
   detectPiVersion,
   findPluginRoot,
   installPiExtension,
@@ -191,7 +191,7 @@ describe("Pi startup checks", () => {
 })
 
 describe("Pi requests without the extension", () => {
-  beforeEach(() => clearPluginlessPiWarning())
+  beforeEach(() => clearPiRequestWarnings())
 
   test("warn once per process when a Pi request carries no session identity", () => {
     expect(notePluginlessPiRequest({ adapterName: "pi", sessionId: undefined })).toContain("meridian setup --client pi")

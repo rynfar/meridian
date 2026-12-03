@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url"
 import { NativeDatabase as Database } from "../../proxy/session/bookkeeping/nativeDatabase"
 import { initializeSessionBookkeepingAsync, withBookkeepingWriteAsync } from "../../proxy/session/bookkeeping/database"
 import { SessionLifecycleLockError } from "../../proxy/session/lifecycleErrors"
-import { assertAdmissionDeadline, measureAdmissionHeartbeat, type AdmissionHeartbeat } from "./bookkeeping-heartbeat"
+import { assertAdmissionNotEarly, measureAdmissionHeartbeat, type AdmissionHeartbeat } from "./bookkeeping-heartbeat"
 
 if (process.argv[2] === "blocker") {
   const db = new Database(process.argv[3]!)
@@ -48,7 +48,7 @@ if (process.argv[2] === "blocker") {
         }), SessionLifecycleLockError)
       })
       samples.push(sample)
-      assertAdmissionDeadline(sample)
+      assertAdmissionNotEarly(sample)
     }
     child.send("release")
     assert.equal(await exited, 0, stderr)
