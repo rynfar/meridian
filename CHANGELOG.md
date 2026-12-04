@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.98.0](https://github.com/rynfar/meridian/compare/meridian-v1.97.0...meridian-v1.98.0) (2026-12-04)
+
+
+### Features
+
+* add a Homebrew formula for Meridian ([#1651](https://github.com/rynfar/meridian/issues/1651)) ([a30e4ac](https://github.com/rynfar/meridian/commit/a30e4ac588b0e0ad3adfeab14ea113c05ce70828))
+
+
+### Bug Fixes
+
+* **antigravity:** split an oversized newest turn across input steps ([#1649](https://github.com/rynfar/meridian/issues/1649)) ([dae35c3](https://github.com/rynfar/meridian/commit/dae35c3bdf062aec80911aea9ba212521a6f5270))
+
 ## [1.97.0](https://github.com/rynfar/meridian/compare/meridian-v1.96.0...meridian-v1.97.0) (2026-12-03)
 
 
