@@ -1,3 +1,9 @@
+export class SessionTurnFencedError extends Error {
+  constructor() {
+    super("Session turn fenced after mandatory durable cleanup failed")
+  }
+}
+
 export interface SessionTurnLease {
   readonly waitedMs: number
   /**
@@ -10,6 +16,7 @@ export interface SessionTurnLease {
   markCommitted(scopeKey: string): void
   /** Undo this lease's commit after an exact durable rollback restores arrival state. */
   markRolledBack(scopeKey: string): void
+  fence(): void
   release(): void
 }
 
@@ -24,6 +31,7 @@ interface SessionTurnWaiter {
 
 interface SessionTurnState {
   held: boolean
+  fenced?: SessionTurnFencedError
   /** Commit counter per profile-scoped session key sharing this client id. */
   versions: Map<string, number>
   waiters: SessionTurnWaiter[]
@@ -50,10 +58,15 @@ export class SessionTurnCoordinator {
     return this.turns.has(key)
   }
 
+  fencedError(key: string): SessionTurnFencedError | undefined {
+    return this.turns.get(key)?.fenced
+  }
+
   acquire(key: string, signal?: AbortSignal): Promise<SessionTurnLease> {
     if (signal?.aborted) return Promise.reject(cancellationError(signal.reason))
 
     let state = this.turns.get(key)
+    if (state?.fenced) return Promise.reject(state.fenced)
     if (!state) {
       state = { held: false, versions: new Map(), waiters: [] }
       this.turns.set(key, state)
@@ -118,10 +131,19 @@ export class SessionTurnCoordinator {
         if (current <= 1) state.versions.delete(scopeKey)
         else state.versions.set(scopeKey, current - 1)
       },
+      fence: () => {
+        if (released || state.fenced) return
+        state.fenced = new SessionTurnFencedError()
+        for (const waiter of state.waiters.splice(0)) {
+          if (waiter.abortListener) waiter.signal?.removeEventListener("abort", waiter.abortListener)
+          waiter.reject(state.fenced)
+        }
+      },
       release: () => {
         if (released) return
         released = true
         state.held = false
+        state.fenced = undefined
         while (state.waiters.length > 0) {
           const waiter = state.waiters.shift()!
           if (waiter.abortListener && waiter.signal) {

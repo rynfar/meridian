@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { SessionTurnCoordinator } from "../proxy/session/turnCoordinator"
+import { SessionTurnCoordinator, SessionTurnFencedError } from "../proxy/session/turnCoordinator"
 
 describe("session turn coordinator", () => {
   test("serializes the same key but not different keys", async () => {
@@ -65,6 +65,21 @@ describe("session turn coordinator", () => {
     expect(second.advancedWhileWaiting("work:a")).toBe(true)
     expect(second.advancedWhileWaiting("personal:a")).toBe(false)
     second.release()
+  })
+
+  test("rejects queued and new turns while a failed cleanup owns the fence", async () => {
+    const coordinator = new SessionTurnCoordinator()
+    const first = await coordinator.acquire("id:a")
+    const waiter = coordinator.acquire("id:a")
+    first.fence()
+    await expect(waiter).rejects.toBeInstanceOf(SessionTurnFencedError)
+    await expect(coordinator.acquire("id:a")).rejects.toBeInstanceOf(SessionTurnFencedError)
+    const other = await coordinator.acquire("id:b")
+    other.release()
+    first.release()
+    const recovered = await coordinator.acquire("id:a")
+    recovered.release()
+    expect(coordinator.size).toBe(0)
   })
 
   test("cancelled waiter does not block following waiter and state is cleaned", async () => {

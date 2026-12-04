@@ -295,26 +295,83 @@ describe("terminal publication under a stalled lifecycle lock", () => {
       }
     })
 
-    it(`does not deliver ${stream ? "stream" : "non-stream"} success when durable invalidation fails`, async () => {
-      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
-      const key = `publication-invalidation-failed-${stream}`
-      expect((await app.fetch(turn(key, FIRST_TURN, false))).status).toBe(200)
-      const before = lookupSharedSession(`personal:${key}`)!
-      const publication = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => { throw stalled() })
-      const invalidation = spyOn(sessionStore, "evictSharedSession").mockImplementation(() => {
-        throw new Error("controlled durable invalidation failure")
+    for (const replaceMapping of [false, true]) {
+      it(`fences ${stream ? "stream" : "non-stream"} after failed invalidation (mapping replaced=${replaceMapping})`, async () => {
+        const proxy = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+        const { app } = proxy
+        const key = `publication-invalidation-failed-${stream}-${replaceMapping}`
+        const mappingKey = `personal:${key}`
+        const first = await app.fetch(turn(key, FIRST_TURN, false))
+        expect(first.status).toBe(200)
+        await first.text()
+        const before = lookupSharedSession(mappingKey)!
+        const failed = Promise.withResolvers<void>()
+        const publication = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => { throw stalled() })
+        const invalidate = sessionStore.evictSharedSession
+        let cleanupAllowed = false
+        const retryResult = Promise.withResolvers<boolean>()
+        const invalidation = spyOn(sessionStore, "evictSharedSession").mockImplementation(async (...args) => {
+          if (!cleanupAllowed) {
+            failed.resolve()
+            throw new Error("controlled durable invalidation failure")
+          }
+          const evicted = await invalidate(...args)
+          retryResult.resolve(evicted)
+          return evicted
+        })
+        try {
+          const response = await app.fetch(turn(key, SECOND_TURN, stream))
+          const text = await response.text()
+          expectFailedPublication(response.status, text, stream)
+          expect(text).toContain("controlled durable invalidation failure")
+          await failed.promise
+          expect(lookupSharedSession(mappingKey)?.claudeSessionId).toBe(before.claudeSessionId)
+
+          const blocked = await app.fetch(turn(key, SECOND_TURN, stream, { signal: AbortSignal.timeout(450) }))
+          expect(blocked.status).toBe(503)
+          expect(await blocked.text()).toContain("Session turn fenced after mandatory durable cleanup failed")
+          expect(queryCalls).toBe(2)
+          publication.mockRestore()
+
+          const other = await app.fetch(turn(`${key}-other`, FIRST_TURN, false))
+          expect(other.status).toBe(200)
+          await other.text()
+          expect(queryCalls).toBe(3)
+          if (replaceMapping) {
+            expect(await sessionStore.storeSharedSession(mappingKey, before.claudeSessionId)).toBeTruthy()
+          }
+          cleanupAllowed = true
+          const deadline = AbortSignal.timeout(4_000)
+          const expired = new Promise<never>((_resolve, reject) => {
+            deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })
+          })
+          expect(await Promise.race([retryResult.promise, expired])).toBe(!replaceMapping)
+          if (replaceMapping) {
+            expect(lookupSharedSession(mappingKey)?.claudeSessionId).toBe(before.claudeSessionId)
+            const stillBlocked = await app.fetch(turn(key, SECOND_TURN, stream, { signal: AbortSignal.timeout(450) }))
+            expect(stillBlocked.status).toBe(503)
+            await stillBlocked.text()
+            expect(queryCalls).toBe(3)
+          } else {
+            // The store mutation resolves before the fence release observer runs.
+            let recovered: Response
+            do {
+              recovered = await app.fetch(turn(key, SECOND_TURN, stream, { signal: deadline }))
+              if (recovered.status !== 503) break
+              await recovered.text()
+              await Bun.sleep(10)
+            } while (!deadline.aborted)
+            expect(recovered.status).toBe(200)
+            await recovered.text()
+            expectFreshReplay(3, [before.claudeSessionId], "hi\n\n[Assistant: answered]", "again")
+          }
+        } finally {
+          await proxy.closeBackend?.()
+          publication.mockRestore()
+          invalidation.mockRestore()
+        }
       })
-      try {
-        const response = await app.fetch(turn(key, SECOND_TURN, stream))
-        const text = await response.text()
-        expectFailedPublication(response.status, text, stream)
-        expect(text).toContain("controlled durable invalidation failure")
-        expect(lookupSharedSession(`personal:${key}`)?.claudeSessionId).toBe(before.claudeSessionId)
-      } finally {
-        publication.mockRestore()
-        invalidation.mockRestore()
-      }
-    })
+    }
 
     for (const interruption of ["cancel", "shutdown"] as const) {
       it(`does not authorize ${stream ? "stream" : "non-stream"} success after publication ${interruption}`, async () => {
