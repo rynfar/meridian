@@ -86,6 +86,7 @@ export class AntigravityRun {
   private structuredText?: string
   private steps: string[] = []
   private stepIndex = 0
+  private finalStepImageTokens = 0
   private replayInputIndex?: number
   private replaySeenIndex = -1
   private replayFinalText = false
@@ -197,14 +198,15 @@ export class AntigravityRun {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
     return this.contextFits(estimateAgTokens(delta, true).input_tokens, request.max_tokens)
   }
-  private writeInput(prompt: string): void {
-    this.writtenTokens += estimateAgTextTokens(prompt) + 32
+  private writeInput(prompt: string, imageTokens = 0): void {
+    this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
     const prompt = this.steps[this.stepIndex]!
-    this.checkContext(prompt, this.request.max_tokens)
-    this.writeInput(prompt)
+    const imageTokens = this.loadingHistory ? 0 : this.finalStepImageTokens
+    this.checkContext(prompt, this.request.max_tokens, imageTokens)
+    this.writeInput(prompt, imageTokens)
     if (!this.loadingHistory && !this.reusable) this.child!.stdin.end()
   }
   private acceptReplayFrame(event: z.infer<typeof envelope>): boolean {
@@ -254,7 +256,9 @@ export class AntigravityRun {
       this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal)
       const planned = this.request.messages.slice(this.restored?.count ?? 0)
       const messages = await this.attachments.messages(planned)
-      this.steps = this.plan({ ...this.request, messages }, countAgImages(planned))
+      const images = countAgImages(planned)
+      this.steps = this.plan({ ...this.request, messages }, images)
+      this.finalStepImageTokens = images * AG_IMAGE_TOKENS
       if (this.loadingHistory) await writeFile(join(this.workspace, "history-loading"), "", { mode: 0o600 })
       await writeFile(join(this.workspace, "policy-audit.jsonl"), "", { mode: 0o600 })
       const hookPath = join(this.workspace, "policy.cjs")
@@ -453,6 +457,8 @@ export class AntigravityRun {
     try {
       await this.runtime.verifyAccount()
       const newMessages = request.messages.slice(this.history.length)
+      const images = countAgImages(newMessages)
+      const imageTokens = images * AG_IMAGE_TOKENS
       const delta = await this.attachments!.messages(newMessages)
       if (this.stopped || signal?.aborted || this.runtime.draining) throw new AntigravityError("Native conversation is no longer available", 409)
       Object.assign(this.request, request)
@@ -465,16 +471,17 @@ export class AntigravityRun {
         steps = [assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation: true }) + this.promptSuffix, promptBytes, limits.stepTokens)]
       } catch (error) {
         if (!this.splitEligible(request) || !isPromptTooLong(error)) throw error
-        steps = this.admitSplit({ ...request, messages: delta }, limits.stepTokens, countAgImages(newMessages), true)
+        steps = this.admitSplit({ ...request, messages: delta }, limits.stepTokens, images, true)
       }
       if (steps.length === 1) {
-        this.checkContext(steps[0]!, request.max_tokens)
-        this.writeInput(steps[0]!)
+        this.checkContext(steps[0]!, request.max_tokens, imageTokens)
+        this.writeInput(steps[0]!, imageTokens)
       } else {
         // Deliver through the cold multi-step machinery: tools stay denied until the final step's input marker.
         await writeFile(join(this.workspace!, "history-loading"), "", { mode: 0o600 })
         if (this.stopped) throw new AntigravityError("Native conversation is no longer available", 409)
         this.steps = steps; this.stepIndex = 0
+        this.finalStepImageTokens = imageTokens
         this.replayInputIndex = undefined; this.replayFinalText = false
         this.writeReplayStep()
       }
@@ -521,7 +528,9 @@ export class AntigravityRun {
   async accept(results: AgResult[], clientMessages: AgMessage[] = []): Promise<void> {
     this.continuation = "tool-result"
     if (results.length !== this.delivered.length || results.some(result => !this.delivered.some(call => call.id === result.tool_use_id))) throw new AntigravityError("Tool results must match the entire delivered batch", 409)
-    if (hasAgImages([{ role: "user", content: results }, ...clientMessages]) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
+    const incoming: AgMessage[] = [{ role: "user", content: results }, ...clientMessages]
+    if (hasAgImages(incoming) && !this.runtime.options.allowToolBridge) throw new AntigravityError("Images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1")
+    const imageTokens = countAgImages(incoming) * AG_IMAGE_TOKENS
     this.resumeModelTimer()
     // Prepare the whole batch before resolving anything: malformed attachments
     // must never partially execute a continuation.
@@ -530,8 +539,8 @@ export class AntigravityRun {
     const messages = await this.attachments!.messages(clientMessages)
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
     const batch = assertAgStep(JSON.stringify({ results: prepared, messages }), this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
-    this.checkContext(batch, this.request.max_tokens)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32
+    this.checkContext(batch, this.request.max_tokens, imageTokens)
+    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
     clearTimeout(this.pendingTimer)
     this.delivered = []
     for (let index = 0; index < results.length; index++) {

@@ -194,6 +194,8 @@ The single-input admissions (the unsplit request, cold trim and a restored
 single step) reserve the same surcharge from the context budget, not from the
 per-step text limit, because agy reads images later through `view_file`. Single-step
 requests render byte-identically.
+The final rendered step and client tool-result batch both retain this surcharge
+in the running context estimate, including for later turns on the same process.
 
 ## Request normalization
 

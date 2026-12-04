@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { blocks, parseAgRequest, type AgMessage } from "../proxy/backends/antigravityProtocol"
-import { estimateAgTextTokens } from "../proxy/backends/antigravityTokens"
+import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
 import { AG_PART_END, AG_REQUEST_PREFIX } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 
@@ -20,6 +20,8 @@ afterEach(async () => {
     else process.env[key] = saved[key]
   }
 })
+const budgetImage = { type: "image", source: { type: "base64", media_type: "image/png",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=" } } as const
 const tools = [{ name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }]
 const text = (content: string): AgMessage => ({ role: "user", content })
 const assistant = (content: string): AgMessage => ({ role: "assistant", content })
@@ -211,6 +213,60 @@ describe("Antigravity context budgeting", () => {
     expect(frames[0]!.prompt).toContain("omitted")
     expect(frames[0]!.prompt).toContain("CURRENT_TAIL")
     expect(estimateAgTextTokens(frames[0]!.prompt) + 6 * 1568 + 128 + 32).toBeLessThanOrEqual(16000)
+  })
+
+  it("charges warmed image attachments using the rendered prompt before writing the input", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first = text("SKIP_TOOLS FIRST")
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: { text: string }[] }
+    const next: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS NEXT" }, budgetImage, budgetImage] }
+    const raw = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorInput = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    const roughDelta = estimateAgTokens(raw, true).input_tokens
+    runtime.historyLimits.contextBudget = () => priorInput + 10 + roughDelta + 128 + 32
+
+    const overBudget = await send([first, assistant(answer.content[0]!.text), next])
+    expect(overBudget.status).toBe(400)
+    expect(await overBudget.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    expect(await steps()).toHaveLength(1)
+  })
+
+  it("retains previously written image costs when checking warm context", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first: AgMessage = { role: "user", content: [{ type: "text", text: "SKIP_TOOLS FIRST" }, budgetImage, budgetImage] }
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: { text: string }[] }
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    runtime.historyLimits.contextBudget = () => priorText + 2000
+
+    const overBudget = await send([first, assistant(answer.content[0]!.text), text("SKIP_TOOLS NEXT")])
+    expect(overBudget.status).toBe(400)
+    expect(runtime.reused).toBe(0)
+    expect(await steps()).toHaveLength(1)
+  })
+
+  it("charges images in a live tool result before sending the batch", async () => {
+    const { send, steps, runtime } = await fixture()
+    const first = text("Look up the value")
+    const response = await send([first])
+    expect(response.status).toBe(200)
+    const answer = await response.json() as { content: ReturnType<typeof blocks> }
+    const call = answer.content.find(block => block.type === "tool_use")
+    expect(call?.type).toBe("tool_use")
+    if (call?.type !== "tool_use") throw new Error("Fixture did not return its lookup call")
+    const firstPrompt = (await steps())[0]!.prompt
+    const priorText = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
+    runtime.historyLimits.contextBudget = () => priorText + 1500
+
+    const overBudget = await send([first, { role: "assistant", content: answer.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: [budgetImage] }] }])
+    expect(overBudget.status).toBe(400)
+    expect(await overBudget.text()).toContain("new input exceeds the estimated Antigravity context budget")
   })
 
   for (const mode of ["rpc", "tool-frame", "no-marker"] as const) {
