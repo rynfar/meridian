@@ -94,7 +94,9 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import { contextWindowFor, replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import { capClientToolResults, formatBytes, formatWithheldNote, resolveToolResultLimits, type ToolResultCut, type ToolResultLimits } from "./toolResultLimits"
+import { describeCompaction, extractCompaction, formatCompactionNote, type Compaction } from "./compactionNote"
 import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
@@ -670,7 +672,17 @@ function buildFreshPrompt(
   renderToolName?: (name: string) => string,
   budget?: number,
   attempt = "fallback",
+  toolResultLimits?: ToolResultLimits,
 ): string | AsyncIterable<any> {
+  if (toolResultLimits) {
+    // Bound client tool results before the replay budget estimates them: a
+    // result the model will never see must not drop history to make room.
+    const capped = capClientToolResults(messages, toolResultLimits, buildToolUseIndex(messages))
+    messages = capped.messages
+    for (const cut of capped.cuts) {
+      claudeLog("session.tool_result_withheld", { ...cut, windowTokens: toolResultLimits.windowTokens, attempt })
+    }
+  }
   if (budget !== undefined) {
     const trimmed = trimReplayHistory(messages, budget)
     messages = trimmed.messages
@@ -726,6 +738,29 @@ function buildFreshPrompt(
       return { role: m.role, text: flattenUserContent(m.content, sanitizeOpts, toolIndex, renderToolName) }
     })
   )
+}
+
+/** Log every client tool result the proxy replaced while building a prompt. */
+function logToolResultCuts(cuts: readonly ToolResultCut[], limits: ToolResultLimits, requestId: string): void {
+  for (const cut of cuts) {
+    const scope = cut.reason === "result" ? "per-result" : "per-turn"
+    const message = `${requestId} tool_result_withheld: ${cut.tool} result of ${formatBytes(cut.originalBytes)} exceeds the ${scope} limit of ${formatBytes(cut.limitBytes)} (${limits.windowTokens.toLocaleString("en-US")}-token window)`
+    plog(`[PROXY] ${message}`)
+    diagnosticLog.log({ level: "warn", category: "token", message, requestId })
+    claudeLog("session.tool_result_withheld", { ...cut, windowTokens: limits.windowTokens, attempt: "primary" })
+  }
+}
+
+/** Log a compaction Claude Code ran inside this request's session. */
+function logCompaction(compaction: Compaction, requestId: string): void {
+  const message = `${requestId} ${describeCompaction(compaction)}`
+  plog(`[PROXY] ${message}`)
+  diagnosticLog.log({ level: "info", category: "token", message, requestId })
+}
+
+/** The person's note for a compaction, unless MERIDIAN_NO_COMPACTION_NOTE turns it off. */
+function compactionNoteFor(compaction: Compaction): string {
+  return process.env.MERIDIAN_NO_COMPACTION_NOTE ? "" : formatCompactionNote(compaction)
 }
 
 function logLateIdleDeadline(mode: string): (late: LateIdleDeadline) => void {
@@ -4520,6 +4555,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         messages: lineageMessages,
       })
 
+      // Client tool results are bounded by a fraction of this model's context
+      // window before anything estimates or renders them: a result the model
+      // will never see must neither drop history to make room nor overflow the
+      // live turn, which no replay budget can shorten (toolResultLimits.ts).
+      // Lineage and the SDK UUID mapping keep the client's original messages.
+      const toolResultLimits = resolveToolResultLimits(
+        contextWindowFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel()),
+      )
+      const cappedToolResults = capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages))
+      messagesToConvert = cappedToolResults.messages
+      logToolResultCuts(cappedToolResults.cuts, toolResultLimits, requestMeta.requestId)
+      // Proxy notes are for an answer the person reads. An auxiliary one-shot
+      // (Zed's title and summary, Claude Code's session title) is read by the
+      // client: Zed keeps the first line as the thread's title. Zed asks for
+      // the title right after the first tool round, while the cut result is
+      // still in the live turn, so the live-turn rule below cannot cover it.
+      const proxyNotesOff = requestMeta.auxiliaryRequest === true
+      // Shown to the person at the top of the answer; the model's own notice is
+      // already in the prompt. Only the live turn's cuts count: a result cut in
+      // history was announced when it arrived, and Zed resends the thread on
+      // every later request. MERIDIAN_NO_TOOL_RESULT_NOTE turns it off.
+      const withheldNote = process.env.MERIDIAN_NO_TOOL_RESULT_NOTE || proxyNotesOff
+        ? ""
+        : formatWithheldNote(cappedToolResults.liveCuts, toolResultLimits)
+
       // Budget only the replay payload, never the lineage or SDK UUID mapping.
       const replaySource = messagesToConvert
       const freshReplay = !isResume && !resumeSessionId
@@ -5353,6 +5413,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         if (!stream) {
           const contentBlocks: Array<Record<string, unknown>> = []
+          // Notes for the person about compactions Claude Code ran during this turn.
+          const compactionNotes: string[] = []
           let assistantMessages = 0
           let hasStructuredOutput = false
           let structuredOutput: unknown
@@ -5575,7 +5637,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     yield* runSdkQueryAttempt(buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay"),
+                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -5630,7 +5692,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     yield* runSdkQueryAttempt(buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback"),
+                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -5748,6 +5810,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   ? managedForkTarget.sessionId
                   : returnedSessionId
                 validateManagedForkResult(returnedSessionId)
+              }
+              // Claude Code compacted the session's context: tell the person
+              // at the top of the answer, once it is assembled.
+              const compaction = extractCompaction(message)
+              if (compaction) {
+                logCompaction(compaction, requestMeta.requestId)
+                const note = proxyNotesOff ? "" : compactionNoteFor(compaction)
+                if (note) compactionNotes.push(note)
               }
               // Passthrough single-turn guard: once the model re-emits a call it
               // already made (detected in the PreToolUse hook between turns), it
@@ -6181,13 +6251,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
           }
 
-          // If no content at all, add a fallback text block
-          if (contentBlocks.length === 0) {
+          // If no content at all, add a fallback text block. A turn that only
+          // compacted the context (a manual `/compact`) answers with its note.
+          if (contentBlocks.length === 0 && compactionNotes.length === 0) {
             contentBlocks.push({
               type: "text",
               text: "I can help with that. Could you provide more details about what you'd like me to do?"
             })
             claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
+          }
+
+          // Tool results withheld while building this prompt, and compactions
+          // Claude Code ran during the turn: tell the person, as the first
+          // text of the answer. Structured output is one JSON value, so it
+          // carries no note.
+          if (!outputFormat) {
+            if (withheldNote) {
+              claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
+            }
+            if (compactionNotes.length > 0) {
+              claudeLog("response.context_compacted", { mode: "non_stream", count: compactionNotes.length })
+            }
+            const leadingNotes = withheldNote + compactionNotes.join("")
+            if (leadingNotes) contentBlocks.unshift({ type: "text", text: leadingNotes })
           }
 
           const totalDurationMs = Date.now() - requestStartAt
@@ -6539,6 +6625,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             let currentClientAssistantUuid: string | null = null
 
             let messageStartEmitted = false
+            let withheldNoteEmitted = false
+            // Compaction notes seen before the client's message started; they
+            // go out with its first block.
+            const pendingCompactionNotes: string[] = []
             // Claude Code re-sends a turn without streaming when its stream fails
             // before message_start (a burst rate_limit_error does this). Such a
             // turn arrives only as assistant messages, never as stream events, so
@@ -6724,6 +6814,44 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               : undefined
             let nextClientBlockIndex = 0
 
+            // A note from the proxy to the person, as a text block of its own.
+            // Only between blocks, once message_start has gone out. Structured
+            // output is one JSON value, so it carries no note.
+            const emitProxyNote = (text: string, source: string): boolean => {
+              if (outputFormat) return false
+              const noteIndex = nextClientBlockIndex++
+              const frames: Array<[string, Record<string, unknown>]> = [
+                ["content_block_start", { type: "content_block_start", index: noteIndex, content_block: { type: "text", text: "" } }],
+                ["content_block_delta", { type: "content_block_delta", index: noteIndex, delta: { type: "text_delta", text } }],
+                ["content_block_stop", { type: "content_block_stop", index: noteIndex }],
+              ]
+              for (const [frameType, data] of frames) {
+                if (!safeEnqueue(encoder.encode(`event: ${frameType}\ndata: ${JSON.stringify(data)}\n\n`), `${source}_${frameType}`)) return false
+                eventsForwarded += 1
+                if (frameType === "content_block_start") contentBlocksForwarded += 1
+              }
+              return true
+            }
+
+            // Tool results withheld while building this prompt: tell the person
+            // as the first text block of the answer, right after message_start.
+            // The cuts are known before generation, so the note also reaches
+            // tool-call turns, which close the stream before any trailing
+            // block. Compactions seen before the message started follow it.
+            const emitLeadingNotes = (source: string): void => {
+              if (withheldNote && !withheldNoteEmitted && !outputFormat) {
+                withheldNoteEmitted = true
+                if (emitProxyNote(withheldNote, "withheld_note")) {
+                  claudeLog("response.tool_results_withheld", { mode: "stream", source, count: cappedToolResults.liveCuts.length })
+                }
+              }
+              for (const note of pendingCompactionNotes.splice(0)) {
+                if (emitProxyNote(note, "compaction_note")) {
+                  claudeLog("response.context_compacted", { mode: "stream", source, placement: "leading" })
+                }
+              }
+            }
+
             // Call only after shouldEarlyStop(earlyStop) returned true.
             const freezeEarlyStopCheckpoint = (): void => {
               nextPassthroughToolCallAssistantUuid = settledToolCallAssistantUuid(earlyStop)
@@ -6774,6 +6902,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ), "unstreamed_message_start")) {
                 messageStartEmitted = true
                 eventsForwarded += 1
+                emitLeadingNotes("unstreamed_envelope")
               }
               for (const turn of turns) {
                 for (const block of turn.content ?? []) {
@@ -6990,7 +7119,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       yield* runSdkQueryAttempt(buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay"),
+                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -7041,7 +7170,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       yield* runSdkQueryAttempt(buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback"),
+                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -7215,6 +7344,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       ? managedForkTarget.sessionId
                       : returnedSessionId
                     validateManagedForkResult(returnedSessionId)
+                  }
+
+                  // Claude Code compacted the session's context. The boundary
+                  // arrives between API calls, so no content block is open: once
+                  // the client's message has started the note goes out at once;
+                  // before that it waits for message_start, like the withheld note.
+                  const compaction = extractCompaction(message)
+                  if (compaction) {
+                    logCompaction(compaction, requestMeta.requestId)
+                    const note = proxyNotesOff ? "" : compactionNoteFor(compaction)
+                    if (note) {
+                      if (messageStartEmitted) {
+                        if (emitProxyNote(note, "compaction_note")) {
+                          claudeLog("response.context_compacted", { mode: "stream", source: "sdk_message", placement: "inline" })
+                        }
+                      } else {
+                        pendingCompactionNotes.push(note)
+                      }
+                    }
                   }
                   let assistantAddedForwardedCall = false
                   if (earlyStopEnabled && message.type === "assistant" && !earlyStopFired) {
@@ -7531,6 +7679,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       if (eventType === "content_block_start" && (event as { content_block?: { type?: unknown } }).content_block?.type === "tool_use") {
                         clientToolUseExposed = true
                       }
+                      if (eventType === "message_start") emitLeadingNotes("stream_event")
                     }
 
                     // Track envelope integrity: which forwarded blocks are open.
@@ -8267,6 +8416,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
               if (!streamClosed) {
                 const unstreamedStopReason = openUnstreamedEnvelope()
+
+                // A turn that only compacted the context (a manual `/compact`)
+                // produced no assistant message, so nothing opened the envelope:
+                // open one for the note, or the person sees an empty answer. No
+                // SDK message_delta was seen either, so the terminal delta below
+                // needs an explicit end_turn.
+                let noteOnlyStopReason: string | undefined
+                if (!messageStartEmitted && pendingCompactionNotes.length > 0 && !outputFormat) {
+                  if (safeEnqueue(encoder.encode(
+                    `event: message_start\ndata: ${JSON.stringify({
+                      type: "message_start",
+                      message: {
+                        id: `msg_${Date.now()}`, type: "message", role: "assistant", model,
+                        content: [], stop_reason: null, stop_sequence: null, usage: lastUsage ?? {},
+                      },
+                    })}\n\n`
+                  ), "compaction_note_message_start")) {
+                    messageStartEmitted = true
+                    eventsForwarded += 1
+                    noteOnlyStopReason = "end_turn"
+                    emitLeadingNotes("compaction_only_turn")
+                  }
+                }
                 const unseenToolUses = capturedToolUses.filter(tu => !streamedToolUseIds.has(tu.id))
 
                 // In passthrough mode, emit captured tool_use blocks as stream events
@@ -8356,7 +8528,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 assertPriorityPublicationReady()
                 await finalizePriorityPublication()
                 if (messageStartEmitted) {
-                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason)
+                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason ?? noteOnlyStopReason)
                   sendTerminalStop("final_message_stop")
                 }
 
