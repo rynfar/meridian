@@ -44,7 +44,7 @@ meridian
 Open `http://127.0.0.1:3456`. For OpenCode V1, run `meridian setup` and restart
 OpenCode. For Pi and other clients, follow the [client setup guide](docs/agents.md).
 See [configuration](docs/configuration.md) for API-key protection and Windows
-setup, or [deployment](docs/deployment.md) for Docker and Nix.
+setup, or [deployment](docs/deployment.md) for Homebrew, Docker, and Nix.
 
 ## Try Antigravity
 

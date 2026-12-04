@@ -1,0 +1,65 @@
+name: Homebrew
+
+on:
+  pull_request:
+    paths:
+      - Formula/meridian.rb
+      - .github/workflows/homebrew.yml
+  push:
+    branches: [main]
+    paths:
+      - Formula/meridian.rb
+      - .github/workflows/homebrew.yml
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and test the checked-out formula
+        run: |
+          brew --version
+          brew tap rynfar/meridian "file://$PWD"
+          brew trust --formula rynfar/meridian/meridian
+          brew install --build-from-source rynfar/meridian/meridian
+          brew test rynfar/meridian/meridian
+      - name: Start the installed proxy and verify health and SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          meridian="$(brew --prefix rynfar/meridian/meridian)/bin/meridian"
+          port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+          env -i HOME="$scratch" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+            MERIDIAN_HOST=127.0.0.1 MERIDIAN_PORT="$port" \
+            MERIDIAN_CONFIG_DIR="$scratch/config" MERIDIAN_SESSION_DIR="$scratch/sessions" \
+            MERIDIAN_CREDENTIALS_READONLY=1 MERIDIAN_TELEMETRY_PERSIST=1 \
+            MERIDIAN_TELEMETRY_DB="$scratch/telemetry.sqlite" \
+            "$meridian" > "$scratch/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            http=$(curl -s --max-time 3 -o "$scratch/health.json" -w '%{http_code}' "http://127.0.0.1:$port/health" || true)
+            if [[ "$http" == 200 || "$http" == 503 ]]; then
+              expected=$("$meridian" --version)
+              jq -e --arg version "$expected" --arg http "$http" '
+                .version == $version and
+                ($http == "200" or (.status == "unhealthy" and .auth.loggedIn == false))
+              ' "$scratch/health.json"
+              schema_count=$(sqlite3 -readonly "$scratch/telemetry.sqlite" \
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('metrics', 'diagnostic_logs');")
+              test "$schema_count" = 2
+              exit 0
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat "$scratch/server.log"
+          exit 1
