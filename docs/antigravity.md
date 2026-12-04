@@ -219,12 +219,12 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
-| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last; a current request that alone does not fit returns 400 `prompt is too long`. `0` disables it. |
+| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input. |
-| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each experimental replay input; 1–190000. |
-| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total experimental replay inputs including the final request; 1–64. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
+| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
 
 The context safety budget is selected before cold replay and continuation.
 `gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
@@ -661,7 +661,36 @@ and context budgets bound how far that reuse can grow. On context exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
-If the latest content still cannot fit, the request fails explicitly.
+
+When even the newest turn cannot fit one input, Meridian splits the request
+across several inputs in the same agy process instead of failing. This applies
+to new, restored and warm conversations. Completed history goes in its own
+inputs, as with optional chunking. Then, only as far as needed, the client's
+tool definitions, its system text and the largest text blocks of the current
+user message move verbatim into labeled earlier inputs. Each such input asks the
+model to store the text and reply ACK. The final input keeps the start and end
+of each moved text beside a marker that names its parts (shorter, or the marker
+alone, when the final input is still too large; each shorter size replans from
+the start), and asks the model to act on the complete request. Client
+`system`-role steering messages are never moved or split: every turn that
+contains steering stays whole and verbatim in the final input, in conversation
+order, wherever it appears. Text Meridian renders for an image, document or
+media attachment does not count as the user's typed request. Tools stay disabled until the final input, and the
+ACK replies are not part of the client answer. Because a moved request part is
+live text, the model may try a tool while it loads; Meridian denies the attempt
+and continues, and the final input tells the model that tools are now available.
+An attempt while old history loads still fails the request. Nothing runs before
+the final input in either case. Tool calls, tool results and
+steering are never split: a newest turn whose tool results alone exceed one
+input, steering too large for the final input, an oversized pending
+tool-result batch, structured output, and native browser/subagent grants still
+fail with 400 `prompt is too long`. The split uses
+the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
+`MERIDIAN_AGY_HISTORY_MAX_STEPS` and context limits; a plan over any of them
+fails before the model starts, and its error lists the sizes of the tool
+definitions, system text, messages and any steering. A single-input cold trim
+never drops steering that follows the user's typed request; when keeping it
+does not fit, the request goes to the split instead.
 The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
 overestimating many dense CJK inputs. With the default settings, a CJK-only input
 around 54 KB may now need splitting even though it fit the older byte guard.
@@ -675,7 +704,10 @@ telemetry. Structured output or native browser/subagent grants use one bounded
 cold input. Dense histories with tools have encountered native subscriber lag
 even when each planned step fits, so chunking remains opt-in.
 The final input explicitly includes the most recent user goal when the last
-unit is only a tool result. Plans exceeding the step count or an indivisible
+unit has no typed request of its own and either carries tool results or
+attachments or follows a goal that has no assistant answer yet; it also keeps
+every steering turn. The client images in the planned messages count against
+the context budget. Plans exceeding the step count or an indivisible
 unit's input budget fail before starting the model.
 
 ## What the remaining limits mean

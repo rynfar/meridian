@@ -7,7 +7,7 @@ const exec = promisify(execFile)
 import { createHash } from "node:crypto"
 import { writeFile, rename } from "node:fs/promises"
 import { join } from "node:path"
-import { AntigravityError, blocks, type AgBlock, type AgMessage, type AgResult } from "./antigravityProtocol"
+import { AntigravityError, blocks, markAgAttachmentText, type AgBlock, type AgMessage, type AgResult } from "./antigravityProtocol"
 
 /** Materialize supplied bytes and validated public images, never caller filesystem paths. */
 export class AgAttachments {
@@ -43,7 +43,7 @@ export class AgAttachments {
           await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
           this.paths.add(path)
         }
-        result.push({ type: "text", text: `Meridian image attachment (${mime}): use view_file (read_file in agy 1.5) to inspect exactly ${path}` })
+        result.push(markAgAttachmentText({ type: "text", text: `Meridian image attachment (${mime}): use view_file (read_file in agy 1.5) to inspect exactly ${path}` }))
       } else if (block.type === "audio" || block.type === "video") {
         const bytes = Buffer.from(block.source.data, "base64")
         if (bytes.toString("base64") !== block.source.data || !bytes.length) throw new AntigravityError("Media requires canonical nonempty base64")
@@ -51,13 +51,13 @@ export class AgAttachments {
         const path = join(this.workspace, `media-${createHash("sha256").update(bytes).digest("hex")}`)
         await writeFile(path, bytes, { mode: 0o600 })
         const media = await preprocessAgMedia(path, block.type, this.workspace, this.signal)
-        result.push({ type: "text", text: media.text })
+        result.push(markAgAttachmentText({ type: "text", text: media.text }))
         for (let index = 0; index < media.frames.length; index++) {
           const frame = media.frames[index]!
           await chmod(frame, 0o600)
           this.reserve((await stat(frame)).size)
           this.paths.add(frame)
-          result.push({ type: "text", text: `Video sampled frame ${index + 1} at source time ${media.frameTimes[index]!.toFixed(3)} seconds: use view_file (read_file in agy 1.5) to inspect exactly ${frame}` })
+          result.push(markAgAttachmentText({ type: "text", text: `Video sampled frame ${index + 1} at source time ${media.frameTimes[index]!.toFixed(3)} seconds: use view_file (read_file in agy 1.5) to inspect exactly ${frame}` }))
         }
       } else if (block.type === "document") {
         const bytes = block.source.type === "text" ? Buffer.from(block.source.data) : Buffer.from(block.source.data, "base64")
@@ -67,7 +67,7 @@ export class AgAttachments {
           let text: string
           try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes) }
           catch { throw new AntigravityError("Text documents require valid UTF-8") }
-          result.push({ type: "text", text: `Document ${block.title ?? "attachment"}:\n${text}` })
+          result.push(markAgAttachmentText({ type: "text", text: `Document ${block.title ?? "attachment"}:\n${text}` }))
         } else {
           if (bytes.subarray(0, 5).toString() !== "%PDF-") throw new AntigravityError("Document bytes are not a PDF")
           const digest = createHash("sha256").update(bytes).digest("hex")
@@ -82,7 +82,7 @@ export class AgAttachments {
             await exec("pdftoppm", ["-f", "1", "-l", String(pages), "-scale-to", "1600", "-png", input, prefix], { timeout: 30000, maxBuffer: 65536, signal: this.signal })
             const files = (await readdir(this.workspace)).filter(file => file.startsWith(`page-${digest}-`) && file.endsWith(".png")).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
             if (files.length !== pages) throw new AntigravityError("PDF renderer omitted pages")
-            result.push({ type: "text", text: `Document ${block.title ?? "attachment"}: ${pages} rendered pages. Page references below are local preprocessing, not native document citations.` })
+            result.push(markAgAttachmentText({ type: "text", text: `Document ${block.title ?? "attachment"}: ${pages} rendered pages. Page references below are local preprocessing, not native document citations.` }))
             for (let page = 0; page < files.length; page++) {
               const path = join(this.workspace, files[page]!)
               await chmod(path, 0o600)
@@ -90,7 +90,7 @@ export class AgAttachments {
               this.reserve(size)
               if (size > 8 * 1024 * 1024) throw new AntigravityError("Rendered PDF page exceeded 8 MiB")
               this.paths.add(path)
-              result.push({ type: "text", text: `Document page ${page + 1}: use view_file (read_file in agy 1.5) to inspect exactly ${path}` })
+              result.push(markAgAttachmentText({ type: "text", text: `Document page ${page + 1}: use view_file (read_file in agy 1.5) to inspect exactly ${path}` }))
             }
           } catch (error) {
             if (error instanceof AntigravityError) throw error
