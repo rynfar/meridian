@@ -12,7 +12,7 @@ interface TestReply {
   stop_reason: string
   stop_sequence?: string
   content: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>
-  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number }
+  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
 }
 async function decode(response: Response): Promise<TestReply> { return await response.json() as TestReply }
 
@@ -28,6 +28,16 @@ function fixture(options = {}) {
 const tool = { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
+function usageObserver() {
+  const metrics: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number }> = []
+  const observed: unknown[] = []
+  const plugin = {
+    name: "usage-capture",
+    onResponse: ({ response }: { response: unknown }) => { observed.push((response as TestReply).usage) },
+    onTelemetry: ({ metric }: { metric: unknown }) => { metrics.push(metric as typeof metrics[number]) },
+  }
+  return { metrics, observed, plugin }
+}
 
 describe("Antigravity request contract", () => {
   for (const count of [129, 256]) it(`preserves all ${count} client tool definitions`, () => {
@@ -328,13 +338,30 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(JSON.parse(answer.content[0]!.text!)).toEqual([{ role: "user", content: [text] }])
     expect(runtime.completed).toBe(1)
   })
+  it("reports the latest model call as response usage and the summed spend as telemetry", async () => {
+    const { metrics, observed, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
+    const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
+    const spend = { inputTokens: 4120, outputTokens: 17, cacheReadTokens: 520 }
+    const answer = await decode(await send({ ...initial("TWO_MODEL_CALLS"), tools: [] }))
+    expect(answer.usage).toEqual(latest) // Not the 4000-token earlier call, nor the sum.
+    expect(observed).toEqual([latest])
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0]).toMatchObject(spend)
+  })
   it("serializes a parallel upstream batch into individually correlated client calls", async () => {
-    const { send } = fixture()
+    const { metrics, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
     const request = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     let messages: unknown[] = request.messages
     for (let i = 0; i < 2; i++) {
       const response = await decode(await send({ ...request, messages }))
       expect(response.stop_reason).toBe("tool_use")
+      // The second queued call arrives without a new model call: it repeats the
+      // latest observed call as context size and charges nothing to telemetry.
+      expect(response.usage).toEqual({ input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+      expect(metrics).toHaveLength(i + 1)
+      expect(metrics[i]).toMatchObject(i === 0 ? { inputTokens: 100, outputTokens: 5 } : { inputTokens: 0, outputTokens: 0 })
       const call = response.content.find((b: { type: string }) => b.type === "tool_use")!
       messages = [...messages, { role: "assistant", content: response.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: `value${i}` }] }]
     }
@@ -370,11 +397,12 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()
-    const response = await send({ ...initial(), tools: [], stream: true })
+    const response = await send({ ...initial("TWO_MODEL_CALLS"), tools: [], stream: true })
     const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
     expect(events.map(e => e.type)).toEqual(["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"])
     expect(events[2].delta.text).toBe("READY")
-    expect(events[4].usage.output_tokens).toBe(10)
+    // The latest of two model calls, not their sum.
+    expect(events[4].usage).toEqual({ input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 })
   })
   it("does not report denied actions as a successful response", async () => {
     const { send } = fixture()
