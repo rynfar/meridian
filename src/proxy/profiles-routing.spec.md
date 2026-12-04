@@ -310,6 +310,13 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   Anthropic call. Forced reads, and profiles the followed instance could not
   read, use this instance's own credentials; a forced read newer than the
   followed copy is not replaced by it.
+- **Usage polling cooldown is per profile.** After the existing token-refresh
+  retry, a final 429 with a positive `Retry-After` sets the wait between the
+  configured minimum and the stale snapshot lifetime, with a 15-minute cap.
+  Without a usable hint, the wait grows exponentially with jitter and has the
+  same cap. A successful read or profile reset clears escalation. The wait
+  applies to ordinary polls and forced reads, even if the display snapshot
+  expires during the wait.
 - **OAuth usage request identity.** Usage, identity and reset requests send
   `User-Agent: claude-cli/<version> (external, cli)`, where `<version>` is the
   `@anthropic-ai/claude-code` package installed with Meridian
