@@ -112,13 +112,47 @@ submitted inputs. The count endpoint and the guard use a conservative estimate
 that accounts for dense Unicode text. Neither supplies the provider tokenizer.
 This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
-A separate estimated context budget reserves output space and uses submitted
-inputs, observed output and reported input usage. Reused processes take only
-new messages or results. A user message sent to a reused or restored
+A separate estimated context budget reserves output space for the next input.
+It charges the larger of two baselines:
+
+- Local: every input Meridian wrote to the process (prompts, tool-result
+  batches and image charges) plus all output agy reported. This is the only
+  baseline before agy reports any usage, for example on a fresh or restored
+  process.
+- Observed: the input, cache-read and output tokens of the latest model call
+  agy reported, priming calls included, plus the writes that call cannot have
+  seen. agy's `input_tokens` excludes cache reads, so the observed baseline adds
+  them. It does not add earlier outputs, because the next call's input already
+  contains them. It also captures agy's own system prompt, tool catalog and
+  native file reads, which the local baseline cannot see.
+
+A write counts as seen by a reported call only when the write precedes the
+latest stdin prompt before that report. Tool results travel over MCP and can be
+accepted before the DONE frame of the call that requested them arrives, so
+within a turn a result batch stays charged until agy reports a call after the
+next stdin prompt. This is conservative: in long tool loops a warm process can
+retire earlier, or a result batch can be refused nearer the real limit, than an
+exact per-call ledger would allow.
+
+At a successful terminal result no client tool is pending. When agy reported a
+call after its last activity (an accepted result batch, or any response, tool
+or subagent step, with or without text), that reported call is the final one and has read every
+write, so all writes are credited. When agy produced activity after its latest
+report, for example when the call that requested a batch reports late and the
+final call reports nothing, the writes stay charged.
+
+A priming report that leaves no room for the next history or request part
+stops the load with the 400 `prompt is too long` error before Meridian writes
+that part.
+
+Reused processes take only new messages or results. A user message sent to a reused or restored
 conversation describes the JSON as the new input and directs the backend to
 use earlier answers and completed tool calls from the same conversation. The
-warm admission estimate includes this prompt text. When a continuation would
-exceed the budget, retire the cached process and start a bounded fresh replay. Do not partially
+warm admission estimate includes this prompt text and the native tool catalog,
+but it renders attachments as placeholders, so it is only a pre-check. The
+rendered continuation is checked again before Meridian writes it. When either
+check finds that a continuation would exceed the budget, retire the cached
+process and start a bounded fresh replay in the same request. Do not partially
 resolve an oversized client tool batch.
 
 `gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
@@ -238,6 +272,33 @@ also passed as the CLI print timeout. It is not reset on tool-result acceptance.
 Successful completion clears both clocks; a warm user turn starts fresh clocks.
 Timer replacement clears the prior handle first, and the phase deadline is
 validated before the absolute cap so invalid phase settings name the right option.
+
+## Response usage
+
+`agy` reports usage once for each model call it finishes, and one HTTP response
+can contain several model calls. For example, a client tool result larger than
+the inline MCP limit makes the model spend an extra `read_file` call before it
+answers. The top-level `usage` of a Messages response (JSON body, streamed
+`message_delta`, `onResponse` and the saved answer) is the
+`input_tokens`/`cache_read_input_tokens`/`output_tokens` tuple of the latest
+model call that response consumed. All three fields come from that one call, so
+they describe the context size of the latest prompt.
+
+When a response consumes no model call, for example a second queued tool call
+delivered on its own or a stop sequence reached before `agy` reports usage, it
+repeats the latest call observed on the same run. A run that has observed no
+call reports zeros. `cache_creation_input_tokens` is always 0.
+
+Anthropic's convention sums all model calls (iterations) at the top level.
+Meridian departs from it because clients such as OpenCode read top-level usage
+as the current context size; summing doubled the reported context whenever
+`agy` made an extra call. For the same reason the response carries no
+per-iteration array, which those clients would sum again.
+
+Telemetry keeps spend: each request's record (`/telemetry`, `onTelemetry`,
+totals) sums every model call that response consumed plus the usage of history
+priming steps.
+Saved-answer replay returns the stored usage unchanged and records no new spend.
 
 ## Client-tool allowance
 
