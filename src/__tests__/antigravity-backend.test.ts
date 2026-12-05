@@ -380,9 +380,9 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const { send } = fixture()
     expect((await send({ ...initial("DENIED"), tools: [] })).status).toBe(502)
     const response = await send({ ...initial("DENIED"), tools: [], stream: true })
-    const sse = await response.text()
-    expect(sse).toContain("event: error")
-    expect(sse).not.toContain("event: message_stop")
+    expect(response.status).toBe(502)
+    expect(response.headers.get("content-type")).not.toContain("text/event-stream")
+    expect(await response.text()).not.toContain("event: message_stop")
   })
   it("bounds pending tool lifetime and recovers completed history without repeating a call", async () => {
     const { send, runtime } = fixture({ pendingToolTimeoutMs: 40, idleConversationMs: 3000 })
@@ -501,7 +501,9 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("cancels the subprocess when a streaming reader disconnects", async () => {
     const { send, runtime } = fixture()
-    const response = await send({ ...initial("HANG"), tools: [], stream: true })
+    process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "0" // HANG never produces an event; test the committed stream
+    let response: Response
+    try { response = await send({ ...initial("HANG"), tools: [], stream: true }) } finally { delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS }
     const run = [...runtime.runs.values()][0]!
     const reader = response.body!.getReader()
     await reader.read()
@@ -560,9 +562,33 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const response = await send({ ...initial("RATE_LIMIT"), tools: [] })
     expect(response.status).toBe(429)
     expect(response.headers.get("retry-after")).toBe("45")
-    const stream = await (await send({ ...initial("RATE_LIMIT"), tools: [], stream: true })).text()
-    expect(stream).toContain('"retry_after":45')
-    expect(stream).not.toContain("event: message_stop")
+    // A refusal before any content returns the real status, so gateways can fail over.
+    const held = await send({ ...initial("RATE_LIMIT"), tools: [], stream: true })
+    expect(held.status).toBe(429)
+    expect(held.headers.get("retry-after")).toBe("45")
+    expect(await held.text()).not.toContain("event: message_stop")
+    // With the hold disabled the refusal stays inside the committed stream, as before.
+    process.env.MERIDIAN_AGY_STREAM_HOLD_MS = "0"
+    try {
+      const committed = await send({ ...initial("RATE_LIMIT"), tools: [], stream: true })
+      expect(committed.status).toBe(200)
+      const stream = await committed.text()
+      expect(stream).toContain('"retry_after":45')
+      expect(stream).not.toContain("event: message_stop")
+    } finally { delete process.env.MERIDIAN_AGY_STREAM_HOLD_MS }
+  })
+  it("commits the stream at agy's first event and still reports later failures in-stream", async () => {
+    const { send } = fixture()
+    const ok = await send({ ...initial(), tools: [], stream: true })
+    expect(ok.status).toBe(200)
+    expect(ok.headers.get("content-type")).toContain("text/event-stream")
+    expect(await ok.text()).toContain("event: message_stop")
+    const late = await send({ ...initial("BAD_EXIT"), tools: [], stream: true })
+    expect(late.status).toBe(200)
+    const sse = await late.text()
+    expect(sse).toContain("event: content_block_start")
+    expect(sse).toContain("event: error")
+    expect(sse).not.toContain("event: message_stop")
   })
   it("does not commit success before a clean CLI exit", async () => {
     // Observe a bad exit independently of the short deadline used for a
