@@ -3364,7 +3364,7 @@ describe("priority cooldown resolution", () => {
       await proxy6.closeBackend?.()
     }
 
-    // 7a. Contradictory usage-credit, billing, and qualified-limit refusals do not confirm
+    // 7a. Contradictory usage-credit, billing, RPM/model, and qualified-limit refusals do not confirm
     //     weekly provenance even when the attempt emits a rejected seven_day SDK event.
     for (const msg of [
       "You're out of usage credits. /model to switch models.",
@@ -3372,6 +3372,9 @@ describe("priority cooldown resolution", () => {
       "You've hit your weekly limit; payment method declined",
       "429 subscription expired",
       "429 monthly usage limit reached",
+      "429 RPM exceeded",
+      "429 limit reached for claude-3-opus",
+      "You have hit your weekly limit; 429 RPM exceeded",
     ]) {
       rateLimitStore.clear()
       resetOAuthUsageCache()
@@ -3458,7 +3461,7 @@ describe("priority cooldown resolution", () => {
       onFailingModelEntered = null
       await proxy7b.closeBackend?.()
     }
-  }, 20_000)
+  }, 45_000)
 
   it("clamps the synchronous mark to the 6-hour cap even when the profile's own reset is far beyond it", async () => {
     const farReset = Date.now() + 12 * 60 * 60_000 // 12h out — beyond the 6h cap

@@ -337,34 +337,30 @@ export interface AttemptRateLimitSignal {
   utilization?: number
 }
 
-const NON_WEEKLY_REFUSAL_SIGNALS: readonly RegExp[] = [
-  /\b402\b(?!:\d)/i,
-  /billing[_ ](?:error|issue|problem|failure)/i,
-  /subscription (?:is |has )?(?:inactive|expired|lapsed|cancell?ed|ended|invalid|not active)/i,
-  /(?:expired|inactive|lapsed|invalid|no active|cancell?ed) subscription/i,
-  /payment (?:method|required|failed|declined|details|info)/i,
-  /update your payment/i,
-  /your (?:organization|org) has disabled claude subscription access/i,
-  /(?:out of|draw from|draws from)(?: your)? extra usage/i,
-  /extra usage is required/i,
-  /\boverage\b/i,
-  /out of(?: your)? usage credits|\busage credits?\b/i,
-  /\bcredit balance is too low\b/i,
-  /\binsufficient (?:credit|funds|balance)\b/i,
-  /\bspend limit\b/i,
-  /\busage limit is set to \$\d/i,
-  /\b(?:session|five[- ]?hour|5[- ]?h(?:our|r)?|hourly|daily|monthly|annual|yearly|per[- ]?(?:minute|second|hour|day|month)|model|fable|mythos|opus|sonnet|haiku)\s+(?:usage\s+|spend\s+|rate\s+)?limit\b/i,
-  /\b(?:group|org(?:anization)?)(?:'|’)s\s+(?:[\w'’.-]+\s+){0,3}(?:usage\s+|spend\s+|rate\s+)?limit\b/i,
-  /\b(?:(?:request|token)s?\s+(?:rate\s+)?limit|(?:tokens?|requests?)\s+per\s+(?:minute|second|hour|day)|[rt]pm\s+limit)\b/i,
-  /\blimit(?: reached)? for (?:claude[- ]?)?(?:fable|mythos|opus|sonnet|haiku)\b/i,
-]
-const ANY_LIMIT_CLAUSE =
-  /(?:hit your ((?:[\w'’.-]+ ){0,8})|reached your ((?:[\w'’.-]+ ){0,8}))limit/gi
+const REFUSAL_WRAPPER_PREFIX =
+  /^\s*(?:claude code process exited with code \d+\s*\r?\n\s*)?(?:(?:error|api[ _]error|claude code returned an error result|subprocess stderr):\s*)*(?:429\s+)?/i
+
+const RESET_SUFFIX =
+  /(?:\s*[·•,-]\s*resets\s+(?:(?:[a-z]{3,9}\s+\d{1,2}(?:,|\s+at)?\s+|[a-z]{3,9}\s+)?(?:[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm)?|midnight|noon)(?:\s*\([A-Za-z0-9_/+:-]+\))?))?/i
+
+const CANONICAL_WEEKLY_REFUSAL = new RegExp(
+  `${REFUSAL_WRAPPER_PREFIX.source}you(?:'ve|’ve| have) hit your (?:weekly|week) limit${RESET_SUFFIX.source}[.!\\s]*$`,
+  "i",
+)
+
+const CANONICAL_UNQUALIFIED_REFUSAL = new RegExp(
+  `${REFUSAL_WRAPPER_PREFIX.source}(?:you(?:'ve|’ve| have) hit your limit${RESET_SUFFIX.source}|(?:api\\s+)?rate[_ ]limit(?:_error| reached(?: for this account)?| exceeded)?|usage limit reached|too many requests)[.!\\s]*$`,
+  "i",
+)
 
 /**
  * Whether the current refusal itself directly confirms an included account-wide
- * `seven_day` limit, using only this attempt's error wording and SDK
+ * `seven_day` limit, using only this attempt's canonical error wording and SDK
  * `rate_limit_event` frames (never an older entry retained in rateLimitStore).
+ *
+ * Uses a strict whole-message allowlist rather than a blocklist so any extra
+ * clause, billing/credit/overage refusal, RPM/TPM/concurrency message, or
+ * model-specific limit can never falsely establish weekly-recovery provenance.
  */
 export function isConfirmedWeeklyRefusal(
   message: string,
@@ -377,19 +373,7 @@ export function isConfirmedWeeklyRefusal(
     if (entry.rateLimitType === "seven_day") sawWeeklyRejected = true
     else return false
   }
-  if (NON_WEEKLY_REFUSAL_SIGNALS.some(rx => rx.test(message))) return false
-  let sawWeeklyWording = false
-  const matcher = new RegExp(ANY_LIMIT_CLAUSE.source, "gi")
-  for (const match of message.matchAll(matcher)) {
-    const tierBanner = match[2] !== undefined
-    if (tierBanner) return false
-    const words = (match[1] ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)
-    if (words.length === 0) continue
-    if (words.length === 1 && QUALIFIER_BUCKETS[words[0]!] === "seven_day") {
-      sawWeeklyWording = true
-    } else {
-      return false
-    }
-  }
-  return sawWeeklyWording || sawWeeklyRejected
+  if (CANONICAL_WEEKLY_REFUSAL.test(message)) return true
+  if (sawWeeklyRejected && CANONICAL_UNQUALIFIED_REFUSAL.test(message)) return true
+  return false
 }

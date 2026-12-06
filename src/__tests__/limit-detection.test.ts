@@ -225,7 +225,8 @@ describe("isConfirmedWeeklyRefusal", () => {
     expect(isConfirmedWeeklyRefusal("You've hit your weekly limit", [
       { status: "allowed", rateLimitType: "five_hour", utilization: 0.2 },
     ])).toBe(true)
-    expect(isConfirmedWeeklyRefusal("This request hit your weekly limit", [])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("You've hit your weekly limit · resets Apr 20, 2pm (America/New_York)", [])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("Claude Code process exited with code 1\nSubprocess stderr: You've hit your weekly limit · resets 2pm (UTC)", [])).toBe(true)
   })
 
   it("confirms unqualified wording from a current-attempt seven_day SDK rejection even when overageStatus is rejected", () => {
@@ -279,6 +280,13 @@ describe("isConfirmedWeeklyRefusal", () => {
       "429 5-hour limit reached",
       "429 per-minute rate limit",
       "429 tokens per minute exceeded",
+      "429 RPM exceeded",
+      "429 limit reached for claude-3-opus",
+      "You have hit your weekly limit; 429 RPM exceeded",
+      "You've hit your weekly limit · resets 2pm (UTC) · payment method declined",
+      "You've hit your weekly limit · resets 2pm (payment method declined)",
+      "API Error: 402 You've hit your weekly limit",
+      "429 concurrency limit exceeded",
     ]) {
       expect(isConfirmedWeeklyRefusal(mixed, [])).toBe(false)
       expect(isConfirmedWeeklyRefusal(mixed, weeklySdk)).toBe(false)
