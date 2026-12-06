@@ -225,6 +225,7 @@ describe("isConfirmedWeeklyRefusal", () => {
     expect(isConfirmedWeeklyRefusal("You've hit your weekly limit", [
       { status: "allowed", rateLimitType: "five_hour", utilization: 0.2 },
     ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("This request hit your weekly limit", [])).toBe(true)
   })
 
   it("confirms unqualified wording from a current-attempt seven_day SDK rejection even when overageStatus is rejected", () => {
@@ -267,6 +268,17 @@ describe("isConfirmedWeeklyRefusal", () => {
       "You've hit your weekly limit; you've hit your organization's monthly usage limit",
       "You've hit your weekly limit; You're out of usage credits. /model to switch models.",
       "You've hit your weekly opus limit",
+      "You've hit your weekly limit; payment method declined",
+      "You've hit your weekly limit; billing error",
+      "You've hit your weekly limit; credit balance is too low",
+      "You've hit your weekly limit; 402 payment required",
+      "You've hit your weekly limit; your organization has disabled claude subscription access",
+      "429 subscription expired",
+      "429 monthly usage limit reached",
+      "429 daily limit reached",
+      "429 5-hour limit reached",
+      "429 per-minute rate limit",
+      "429 tokens per minute exceeded",
     ]) {
       expect(isConfirmedWeeklyRefusal(mixed, [])).toBe(false)
       expect(isConfirmedWeeklyRefusal(mixed, weeklySdk)).toBe(false)

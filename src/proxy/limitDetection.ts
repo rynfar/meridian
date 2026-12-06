@@ -337,8 +337,27 @@ export interface AttemptRateLimitSignal {
   utilization?: number
 }
 
-const NON_WEEKLY_REFUSAL_WORDING =
-  /(?:(?:out of|draw from|draws from)(?: your)? extra usage|extra usage is required|out of(?: your)? usage credits|\busage credits?\b|\bcredit balance is too low\b|\binsufficient (?:credit|funds|balance)\b|\boverage\b|\bspend limit\b|\busage limit is set to \$\d|\blimit(?: reached)? for (?:claude[- ]?)?(?:fable|mythos|opus|sonnet|haiku)\b)/i
+const NON_WEEKLY_REFUSAL_SIGNALS: readonly RegExp[] = [
+  /\b402\b(?!:\d)/i,
+  /billing[_ ](?:error|issue|problem|failure)/i,
+  /subscription (?:is |has )?(?:inactive|expired|lapsed|cancell?ed|ended|invalid|not active)/i,
+  /(?:expired|inactive|lapsed|invalid|no active|cancell?ed) subscription/i,
+  /payment (?:method|required|failed|declined|details|info)/i,
+  /update your payment/i,
+  /your (?:organization|org) has disabled claude subscription access/i,
+  /(?:out of|draw from|draws from)(?: your)? extra usage/i,
+  /extra usage is required/i,
+  /\boverage\b/i,
+  /out of(?: your)? usage credits|\busage credits?\b/i,
+  /\bcredit balance is too low\b/i,
+  /\binsufficient (?:credit|funds|balance)\b/i,
+  /\bspend limit\b/i,
+  /\busage limit is set to \$\d/i,
+  /\b(?:session|five[- ]?hour|5[- ]?h(?:our|r)?|hourly|daily|monthly|annual|yearly|per[- ]?(?:minute|second|hour|day|month)|model|fable|mythos|opus|sonnet|haiku)\s+(?:usage\s+|spend\s+|rate\s+)?limit\b/i,
+  /\b(?:group|org(?:anization)?)(?:'|’)s\s+(?:[\w'’.-]+\s+){0,3}(?:usage\s+|spend\s+|rate\s+)?limit\b/i,
+  /\b(?:(?:request|token)s?\s+(?:rate\s+)?limit|(?:tokens?|requests?)\s+per\s+(?:minute|second|hour|day)|[rt]pm\s+limit)\b/i,
+  /\blimit(?: reached)? for (?:claude[- ]?)?(?:fable|mythos|opus|sonnet|haiku)\b/i,
+]
 const ANY_LIMIT_CLAUSE =
   /(?:hit your ((?:[\w'’.-]+ ){0,8})|reached your ((?:[\w'’.-]+ ){0,8}))limit/gi
 
@@ -358,7 +377,7 @@ export function isConfirmedWeeklyRefusal(
     if (entry.rateLimitType === "seven_day") sawWeeklyRejected = true
     else return false
   }
-  if (NON_WEEKLY_REFUSAL_WORDING.test(message)) return false
+  if (NON_WEEKLY_REFUSAL_SIGNALS.some(rx => rx.test(message))) return false
   let sawWeeklyWording = false
   const matcher = new RegExp(ANY_LIMIT_CLAUSE.source, "gi")
   for (const match of message.matchAll(matcher)) {

@@ -3364,11 +3364,14 @@ describe("priority cooldown resolution", () => {
       await proxy6.closeBackend?.()
     }
 
-    // 7a. Contradictory usage-credit and organization monthly-usage refusals do not confirm
+    // 7a. Contradictory usage-credit, billing, and qualified-limit refusals do not confirm
     //     weekly provenance even when the attempt emits a rejected seven_day SDK event.
     for (const msg of [
       "You're out of usage credits. /model to switch models.",
       "You've hit your organization's monthly usage limit",
+      "You've hit your weekly limit; payment method declined",
+      "429 subscription expired",
+      "429 monthly usage limit reached",
     ]) {
       rateLimitStore.clear()
       resetOAuthUsageCache()
