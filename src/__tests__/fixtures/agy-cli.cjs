@@ -232,7 +232,9 @@ async function main(inputPrompt) {
   }
   // USAGE_<input>_<cache>_<output> sets the usage each call reports; NO_FINAL_USAGE drops the final call's.
   const marked = prompt.match(/USAGE_(\d+)_(\d+)_(\d+)/)?.slice(1).map(Number)
-  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
+  const convIdx = args.indexOf('--conversation')
+  const reportCid = prompt.includes('MATCH_ARG_CID') && convIdx >= 0 ? { conversation_id: args[convIdx + 1] } : {}
+  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', ...reportCid, usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
@@ -269,9 +271,11 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'tool', usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 5 } } })
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 5, output_tokens: 1, cache_read_tokens: 2 } } })
   }
   if (prompt.includes('FOREIGN_CHILD_AFTER_PARENT') || answer.includes('FOREIGN_CHILD_AFTER_PARENT')) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
   }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))

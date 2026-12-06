@@ -540,6 +540,31 @@ describe("Antigravity context budgeting", () => {
     expect(runtime.reused).toBe(1)
     expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(1)
   })
+
+  it("accepts a restored session's matching conversation_id without init while rejecting foreign or empty IDs", async () => {
+    const { send, steps, runtime } = await fixture(undefined, true)
+    const history = [text("SKIP_TOOLS completed"), assistant("READY")]
+    const native = runtime.nativeSessions!
+    const workspace = await mkdtemp(join(native.directory, "conversation-"))
+    native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
+      conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
+    })
+    const restoredTurn = text("SKIP_TOOLS MATCH_ARG_CID USAGE_100_40000_500 SUBAGENT_SMALL_USAGE")
+    const first = await send([...history, restoredTurn])
+    expect(first.status).toBe(200)
+    expect(runtime.restored).toBe(1)
+    const body = await first.json() as { content: { text: string }[]; usage: Record<string, number> }
+    expect(body.usage).toEqual({ input_tokens: 100, output_tokens: 500, cache_read_input_tokens: 40000, cache_creation_input_tokens: 0 })
+    const messages = [...history, restoredTurn, assistant(body.content[0]!.text)]
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(runtime.reused).toBe(0)
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
 })
 
 /** Request loading frames, then one final frame that anchors the same verbatim text, each within the default step limits. */
