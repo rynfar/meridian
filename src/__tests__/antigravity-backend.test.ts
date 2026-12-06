@@ -349,15 +349,15 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(metrics).toHaveLength(1)
     expect(metrics[0]).toMatchObject(spend)
   })
-  it("ignores non-parent subagent or foreign-conversation usage frames for response usage while retaining telemetry spend", async () => {
+  for (const prompt of ["INIT_CID SUBAGENT_SMALL_USAGE", "SUBAGENT_SMALL_USAGE"]) it(`ignores non-parent tool, subagent, or child-conversation usage frames (${prompt.includes("INIT_CID") ? "established parent id" : "unknown parent id"})`, async () => {
     const { metrics, observed, plugin } = usageObserver()
     const { send } = fixture({ plugins: [plugin] })
     const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
-    const answer = await decode(await send({ ...initial("INIT_CID SUBAGENT_SMALL_USAGE"), tools: [] }))
+    const answer = await decode(await send({ ...initial(prompt), tools: [] }))
     expect(answer.usage).toEqual(latest)
     expect(observed).toEqual([latest])
     expect(metrics).toHaveLength(1)
-    expect(metrics[0]).toMatchObject({ inputTokens: 160, outputTokens: 17, cacheReadTokens: 35 })
+    expect(metrics[0]).toMatchObject({ inputTokens: 170, outputTokens: 19, cacheReadTokens: 40 })
   })
   it("resets response usage on a new warm turn and reports zeros when a turn or stop_sequence finishes unreported", async () => {
     const { metrics, plugin } = usageObserver()

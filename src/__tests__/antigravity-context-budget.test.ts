@@ -501,15 +501,15 @@ describe("Antigravity context budgeting", () => {
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid) // Bounded fresh replay.
   })
 
-  it("does not let a smaller subagent or child-conversation usage overwrite the parent context admission baseline", async () => {
+  for (const cidFlag of ["INIT_CID ", ""]) it(`does not let a smaller tool, subagent, or child-conversation usage overwrite the parent context admission baseline (${cidFlag ? "established parent id" : "unknown parent id"})`, async () => {
     const { send, steps, runtime } = await fixture()
-    const messages: AgMessage[] = [text("SKIP_TOOLS INIT_CID USAGE_100_40000_500 SUBAGENT_SMALL_USAGE")]
+    const messages: AgMessage[] = [text(`SKIP_TOOLS ${cidFlag}USAGE_100_40000_500 SUBAGENT_SMALL_USAGE`)]
     const first = await send(messages)
     expect(first.status).toBe(200)
     messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
     const next = text("SKIP_TOOLS NEXT")
     const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
-    // Parent baseline is 40,600 tokens; smaller subagent/child usage must not relax admission below it.
+    // Parent baseline is 40,600 tokens; smaller tool/subagent/child usage must not relax admission below it.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
     expect((await send([...messages, next])).status).toBe(200)
     const frames = await steps()
@@ -518,9 +518,9 @@ describe("Antigravity context budgeting", () => {
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
   })
 
-  it("keeps terminal write credit and local output baseline untouched by foreign-conversation frames", async () => {
+  for (const cidFlag of ["INIT_CID ", ""]) it(`keeps terminal write credit and local output baseline untouched by foreign-conversation frames (${cidFlag ? "established parent id" : "unknown parent id"})`, async () => {
     const { send, steps, runtime } = await fixture()
-    const messages: unknown[] = [text("Call lookup INIT_CID USAGE_100_40000_500")]
+    const messages: unknown[] = [text(`Call lookup ${cidFlag}USAGE_100_40000_500`)]
     const first = await send(messages)
     const reply = await first.json() as { stop_reason: string; content: { type: string; id: string }[] }
     expect(reply.stop_reason).toBe("tool_use")

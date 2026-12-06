@@ -129,7 +129,10 @@ export class AntigravityRun {
   constructor(readonly runtime: AntigravityRuntime, readonly request: AgRequest, private readonly restored?: AgNativeSnapshot) {
     this.grammars = new AgGrammars(request, this.attachmentAbort.signal)
     this.continuation = restored ? "restored" : "new"
-    if (restored) this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    if (restored) {
+      this.conversationId = restored.conversationId
+      this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    }
     this.reusable = runtime.options.reuseConversations !== false && !request.output_config?.format && !request.stop_sequences?.length
     this.history = request.messages
     this.contract = contractKey(request)
@@ -314,7 +317,7 @@ export class AntigravityRun {
           const step = event.step_update
           const usage = step?.state === "DONE" && step.usage ? { input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 } : undefined
           const cid = step?.conversation_id ?? event.conversation_id
-          const isParentConversation = !cid || !this.conversationId || cid === this.conversationId
+          const isParentConversation = !cid || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
           if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
           if (isParentUsage) {

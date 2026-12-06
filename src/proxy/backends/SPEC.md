@@ -126,11 +126,13 @@ It charges the larger of two baselines:
   does not add earlier outputs, because the next call's input already contains
   them. It also captures `agy`'s own system prompt, tool catalog and native
   file reads, which the local baseline cannot see. On single-step runs,
-  non-parent child reports (`tool`, `subagent`, or another `conversation_id`)
-  do not overwrite `reportedOffset` or inflate local `outputTokens`;
-  foreign-`conversation_id` frames also do not set `activitySinceReport` or
-  block terminal write credit. Multi-step history loading and split replay
-  reject foreign-`conversation_id` frames outright (native subagents use the
+  non-parent child reports (`tool`, `subagent`, or a `conversation_id` that does
+  not match an `init`/restored parent ID; frames omitting `conversation_id`
+  follow `step_type`) do not overwrite `reportedOffset` or inflate local
+  `outputTokens`; frames carrying a non-matching `conversation_id` also do not
+  set `activitySinceReport` or block terminal write credit. Multi-step history
+  loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
+  differing from an established parent ID (native subagents use the
   single-input policy).
 
 A write counts as seen by a reported call only when the write precedes the
@@ -291,8 +293,10 @@ Responses translations) is the
 `input_tokens`/`cache_read_input_tokens`/`output_tokens` tuple of the latest
 parent `agent_response` model call that response consumed. All three fields come
 from that one call, so they describe the context size of the latest prompt.
-Child `tool` or `subagent` usage frames (or frames carrying a different
-`conversation_id`) do not overwrite response `usage`.
+Child `tool` or `subagent` usage frames—and any frame carrying a
+`conversation_id` when no matching `init` or restored parent ID is established—do
+not overwrite response `usage` (frames omitting `conversation_id` count as
+parent when `step_type` is `agent_response`).
 
 When a response consumes no parent model call, for example a second queued tool
 call delivered on its own or a stop sequence reached before `agy` reports usage,
@@ -308,11 +312,12 @@ per-iteration array, which those clients would sum again.
 
 Telemetry keeps spend: each request's record (`/telemetry`, `onTelemetry`,
 totals) sums every emitted model-call usage frame that response consumed
-(including `tool`, `subagent`, and single-step foreign-`conversation_id`
+(including `tool`, `subagent`, and single-step child `conversation_id`
 frames) plus the emitted usage of history priming steps. Multi-step history
-loading and split replay reject foreign-`conversation_id` frames rather than
-accumulating them. Any call whose usage `agy` never emitted or that was not
-consumed before termination is outside that sum.
+loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
+differing from an established parent ID rather than accumulating it. Any call
+whose usage `agy` never emitted or that was not consumed before termination is
+outside that sum.
 Saved-answer replay returns the stored usage unchanged and records no new spend.
 
 ## Client-tool allowance
