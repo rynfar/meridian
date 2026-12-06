@@ -209,7 +209,7 @@ by the request plus emitted history priming (#1652).
 Streaming Antigravity Messages responses (and foreground OpenAI translations)
 hold committing HTTP `200 text/event-stream` until the first validated
 deliverable output or `MERIDIAN_AGY_STREAM_HOLD_MS` (default `45000`, capped at
-`90000`, `0` disables; invalid/whitespace values fall back to default) so
+`90000`, `0` disables; invalid or whitespace-only values fall back to default) so
 pre-output failures return real HTTP status codes and `Retry-After` instead of
 `200` + SSE `event: error`. Usage events, discarded forced-tool text, and
 pre-validation errors never commit the stream; failures after commit or hold

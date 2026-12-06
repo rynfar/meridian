@@ -1110,6 +1110,23 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(excludedTool.status).toBe(502)
     expect(excludedTool.headers.get("content-type")).toContain("application/json")
     expect(await excludedTool.text()).toContain("excluded by tool_choice")
+
+    const req2 = { ...initial("PARALLEL2"), tools: [tool, { ...tool, name: "other" }], tool_choice: { type: "auto", disable_parallel_tool_use: true } }
+    const firstNamed = await decode(await send(req2))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const mismatchedTool = await send({
+      ...req2,
+      tool_choice: { type: "tool", name: "other" },
+      stream: true,
+      messages: [
+        ...req2.messages,
+        { role: "assistant", content: firstNamed.content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: firstNamed.content[0]!.id, content: "ok" }] },
+      ],
+    })
+    expect(mismatchedTool.status).toBe(502)
+    expect(mismatchedTool.headers.get("content-type")).toContain("application/json")
+    expect(await mismatchedTool.text()).toContain("excluded by tool_choice")
   })
   it("commits valid empty streaming completions and enforces hold-timeout and abort lifecycles", async () => {
     const { send, runtime } = fixture()
@@ -1134,13 +1151,17 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       expect(slowSse).toContain('"retry_after":45')
       expect(slowSse).not.toContain("event: message_stop")
 
+      const recordedBefore = runtime.requests.length
       const timedOut = await send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "hold-timeout-cancel" })
       expect(timedOut.status).toBe(200)
+      const timedOutRun = [...runtime.runs.values()][0]!
       const reader = timedOut.body!.getReader()
       const firstChunk = new TextDecoder().decode((await reader.read()).value)
       expect(firstChunk).toContain("event: message_start")
       await reader.cancel()
-      for (let i = 0; i < 40 && runtime.runs.size > 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      await timedOutRun.settled
+      for (let i = 0; i < 40 && runtime.requests.length === recordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      await new Promise(resolve => setTimeout(resolve, 15))
       expect(runtime.runs.size).toBe(0)
       const retry = await send({ ...initial(), tools: [], meridian_request_id: "hold-timeout-cancel" })
       expect(retry.status).toBe(200)
@@ -1149,12 +1170,17 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previous
     }
 
+    const abortRecordedBefore = runtime.requests.length
     const controller = new AbortController()
     const abortedPromise = send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "abort-during-hold" }, controller.signal)
     for (let i = 0; i < 40 && runtime.runs.size === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    const abortRun = [...runtime.runs.values()][0]!
     controller.abort()
     const aborted = await abortedPromise
     expect(aborted.status).toBe(499)
+    await abortRun.settled
+    for (let i = 0; i < 40 && runtime.requests.length === abortRecordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 15))
     expect(runtime.runs.size).toBe(0)
     const afterAbort = await send({ ...initial(), tools: [], meridian_request_id: "abort-during-hold" })
     expect(afterAbort.status).toBe(200)
