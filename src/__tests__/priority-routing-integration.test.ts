@@ -2879,6 +2879,360 @@ describe("priority cooldown resolution", () => {
     }
   }, 20_000)
 
+  it("unbenches a confirmed included-weekly profile despite an independent Extra Usage rejection under MERIDIAN_CLAUDE_EXTRA_USAGE=never", async () => {
+    const resetsAt = Date.now() + 3 * 24 * 60 * 60_000
+    const overageResetsAt = Date.now() + 14 * 24 * 60 * 60_000
+    const fiveHourReset = Date.now() + 3 * 60 * 60_000
+    let fiveHourUtil = 0.2
+    let weeklyUtil = 1
+    let fableUtil = 0
+    let readingAt = Date.now()
+    const extraUsage = {
+      isEnabled: true,
+      monthlyLimit: 50,
+      usedCredits: 50,
+      utilization: 100,
+      currency: "USD",
+      exponent: 2,
+    }
+    __setFetchOAuthUsageOverride(async (opts) => opts?.profileId === "work"
+      ? {
+        windows: [
+          { type: "five_hour", utilization: fiveHourUtil, resetsAt: fiveHourReset },
+          { type: "seven_day", utilization: weeklyUtil, resetsAt },
+          { type: "seven_day_fable", utilization: fableUtil, resetsAt },
+        ],
+        extraUsage,
+        bankedResets: null,
+        fetchedAt: readingAt,
+      }
+      : null)
+    const previousExtraUsage = process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+    process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
+    rateLimitStore.record("work", {
+      status: "rejected",
+      rateLimitType: "seven_day",
+      utilization: 1,
+      resetsAt,
+      overageStatus: "rejected",
+      overageResetsAt,
+    }, readingAt)
+    failureMessage = "You've hit your weekly limit"
+    failingDirs.add("prof-work")
+    const proxy = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    const { app } = proxy
+    try {
+      expect((await post(app, {}, "confirmed weekly bench with independent overage rejection")).status).toBe(200)
+      expect(await exhaustedMarks(app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      const freshAt = readingAt + 10
+      fiveHourUtil = 0.18
+      weeklyUtil = 0.58
+      fableUtil = 0
+
+      // A newer included-weekly SDK rejection keeps the profile benched even after OAuth shows room.
+      readingAt = freshAt
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+        overageStatus: "rejected",
+        overageResetsAt,
+      }, freshAt + 1)
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(app)).toHaveLength(1)
+
+      // Once a newer OAuth reading arrives, included weekly recovery lifts the bench while preserving SDK overage state.
+      readingAt = freshAt + 2
+      const quotaRes = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(quotaRes.status).toBe(200)
+      const quotaBody = await quotaRes.json() as {
+        buckets: Array<{ type: string; utilization: number | null; status: string; resetsAt: number | null; overageStatus: string | null; overageResetsAt: number | null }>
+        extraUsage: typeof extraUsage | null
+      }
+      expect(quotaBody.extraUsage).toEqual(extraUsage)
+      expect(quotaBody.buckets).toContainEqual(expect.objectContaining({
+        type: "seven_day",
+        utilization: 0.58,
+        status: "allowed",
+        resetsAt,
+        overageStatus: "rejected",
+        overageResetsAt,
+      }))
+      expect(await exhaustedMarks(app)).toEqual([])
+
+      failingDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await post(app, {}, "fresh unpinned request after confirmed weekly recovery")).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      if (previousExtraUsage === undefined) delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+      else process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = previousExtraUsage
+      await proxy.closeBackend?.()
+    }
+  }, 20_000)
+
+  it("reconciles via /v1/usage/quota/all with OAuth extraUsage exposed, and enforces provenance and model-bench controls", async () => {
+    const resetsAt = Date.now() + 3 * 24 * 60 * 60_000
+    const overageResetsAt = Date.now() + 14 * 24 * 60 * 60_000
+    const fableReset = Date.now() + 5 * 24 * 60 * 60_000
+    const fiveHourReset = Date.now() + 3 * 60 * 60_000
+    let fiveHourUtil = 0.18
+    let weeklyUtil = 1
+    let fableUtil = 1
+    let readingAt = Date.now()
+    const extraUsage = {
+      isEnabled: true,
+      monthlyLimit: 50,
+      usedCredits: 50,
+      utilization: 100,
+      currency: "USD",
+      exponent: 2,
+    }
+    __setFetchOAuthUsageOverride(async (opts) => opts?.profileId === "work"
+      ? {
+        windows: [
+          { type: "five_hour", utilization: fiveHourUtil, resetsAt: fiveHourReset },
+          { type: "seven_day", utilization: weeklyUtil, resetsAt },
+          { type: "seven_day_fable", utilization: fableUtil, resetsAt: fableReset },
+        ],
+        extraUsage,
+        bankedResets: null,
+        fetchedAt: readingAt,
+      }
+      : null)
+    const previousExtraUsage = process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+    process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
+
+    // 1. Live five_hour at 100% blocks confirmed-weekly recovery even with overage intact;
+    //    once five_hour drops below 100%, /v1/usage/quota/all reconciles and exposes extraUsage.
+    const proxy1 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+        overageStatus: "rejected",
+        overageResetsAt,
+      }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy1.app, {}, "confirmed weekly bench before /all check")).status).toBe(200)
+      expect(await exhaustedMarks(proxy1.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      readingAt += 10
+      fiveHourUtil = 1
+      weeklyUtil = 0.58
+      await proxy1.app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect(await exhaustedMarks(proxy1.app)).toHaveLength(1)
+
+      fiveHourUtil = 0.18
+      readingAt += 10
+      const allRes = await proxy1.app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect(allRes.status).toBe(200)
+      const allBody = await allRes.json() as { profiles: Array<{ id: string; extraUsage: typeof extraUsage | null }> }
+      expect(allBody.profiles.find(p => p.id === "work")?.extraUsage).toEqual(extraUsage)
+      expect(await exhaustedMarks(proxy1.app)).toEqual([])
+      failingDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await post(proxy1.app, {}, "fresh request after /v1/usage/quota/all recovery")).status).toBe(200)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      await proxy1.closeBackend?.()
+    }
+
+    // 2. Ambiguous refusal + independent overageStatus: "rejected" stays benched.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    weeklyUtil = 1
+    fiveHourUtil = 0.18
+    readingAt += 100
+    const proxy2 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", {
+        status: "allowed",
+        rateLimitType: "seven_day",
+        utilization: 0.9,
+        resetsAt,
+        overageStatus: "rejected",
+        overageResetsAt,
+      }, readingAt)
+      failureMessage = "You've hit your limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy2.app, {}, "ambiguous refusal on work")).status).toBe(200)
+      expect(await exhaustedMarks(proxy2.app)).toHaveLength(1)
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy2.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy2.app)).toHaveLength(1)
+    } finally {
+      await proxy2.closeBackend?.()
+    }
+
+    // 2b. Overage-origin account-wide mark stays benched when OAuth seven_day later shows room.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    weeklyUtil = 1
+    fiveHourUtil = 0.18
+    readingAt += 100
+    const proxy2b = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", {
+        status: "allowed",
+        rateLimitType: "seven_day",
+        utilization: 0.9,
+        resetsAt,
+        overageStatus: "rejected",
+        overageResetsAt,
+      }, readingAt)
+      failureMessage = "You're out of extra usage"
+      failingDirs.add("prof-work")
+      expect((await post(proxy2b.app, {}, "overage-origin refusal on work")).status).toBe(200)
+      expect(await exhaustedMarks(proxy2b.app)).toHaveLength(1)
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy2b.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy2b.app)).toHaveLength(1)
+    } finally {
+      await proxy2b.closeBackend?.()
+    }
+
+    // 3. Later Extra Usage refusal wipes confirmed-weekly provenance while keeping cooldown.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    weeklyUtil = 1
+    readingAt += 100
+    const proxy3 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+      }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy3.app, {}, "initial weekly refusal on work")).status).toBe(200)
+      expect(await exhaustedMarks(proxy3.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      failingDirs.add("prof-personal")
+      expect((await post(proxy3.app, {}, "bench personal too so later probe reaches work")).status).toBe(429)
+      failureMessage = "You're out of extra usage"
+      await post(proxy3.app, {}, "subsequent extra usage refusal on work")
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy3.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy3.app)).toContainEqual({ id: "work", reason: "rate_limit_error", until: resetsAt })
+    } finally {
+      await proxy3.closeBackend?.()
+    }
+
+    // 3b. Active non-weekly included SDK rejection (e.g. seven_day_opus) blocks confirmed-weekly recovery.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    weeklyUtil = 1
+    readingAt += 100
+    const proxy3b = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy3b.app, {}, "confirmed weekly bench before opus check")).status).toBe(200)
+      expect(await exhaustedMarks(proxy3b.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day_opus", utilization: 1, resetsAt: fableReset }, readingAt - 1)
+      await proxy3b.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy3b.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+    } finally {
+      await proxy3b.closeBackend?.()
+    }
+
+    // 4. Separate per-model bench (seven_day_fable) stays intact across account-wide weekly reconciliation.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingModelDirs.clear()
+    weeklyUtil = 0.4
+    fableUtil = 1
+    readingAt += 100
+    const proxy4 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+      failingModelDirs.set("prof-work", "fable")
+      expect((await postMessages(proxy4.app, { model: "claude-fable-5-2", content: "fable refusal before weekly", stream: false })).status).toBe(200)
+      await Bun.sleep(20)
+
+      weeklyUtil = 1
+      readingAt += 10
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await postMessages(proxy4.app, { model: "claude-opus-4-1", content: "opus weekly refusal on work", stream: false })).status).toBe(200)
+      expect(await exhaustedMarks(proxy4.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy4.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      const healthBody = await (await proxy4.app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+        exhausted: unknown[]
+        exhaustedModels: Array<{ id: string; modelFamily: string; until: number }>
+      }
+      expect(healthBody.exhausted).toEqual([])
+      expect(healthBody.exhaustedModels).toEqual([expect.objectContaining({ id: "work", modelFamily: "fable", until: fableReset })])
+
+      failingDirs.delete("prof-work")
+      failingModelDirs.clear()
+      capturedEnvs = []
+      expect((await postMessages(proxy4.app, { model: "claude-opus-4-1", content: "opus routes back to work", stream: false })).status).toBe(200)
+      expect(capturedEnvs.at(-1)).toContain("prof-work")
+
+      capturedEnvs = []
+      expect((await postMessages(proxy4.app, { model: "claude-fable-5-2", content: "fable still skips work", stream: false })).status).toBe(200)
+      expect(capturedEnvs.at(-1)).toContain("prof-personal")
+    } finally {
+      await proxy4.closeBackend?.()
+    }
+
+    // 5. Model-only refinement while OAuth seven_day is 1.0 never creates a weekly-reconcilable account-wide mark.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingModelDirs.clear()
+    weeklyUtil = 1
+    fableUtil = 1
+    readingAt += 100
+    const proxy5 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+      failingModelDirs.set("prof-work", "fable")
+      expect((await postMessages(proxy5.app, { model: "claude-fable-5-2", content: "fable refusal while weekly 100%", stream: false })).status).toBe(200)
+      await Bun.sleep(20)
+      const beforeReconcile = await exhaustedMarks(proxy5.app)
+      expect(beforeReconcile).toHaveLength(1)
+
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy5.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy5.app)).toEqual(beforeReconcile)
+    } finally {
+      if (previousExtraUsage === undefined) delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+      else process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = previousExtraUsage
+      await proxy5.closeBackend?.()
+    }
+  }, 20_000)
+
   it("clamps the synchronous mark to the 6-hour cap even when the profile's own reset is far beyond it", async () => {
     const farReset = Date.now() + 12 * 60 * 60_000 // 12h out — beyond the 6h cap
     rateLimitStore.record("work", {

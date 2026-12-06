@@ -299,10 +299,18 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - **A weekly quota reading can lift a bench after an external reset.** A bench
   confirmed by an exhausted weekly OAuth window can be lifted when a newer
   local quota read shows that same window below 100%, even if its reset time
-  stays the same. A stale or followed reading cannot lift it. Active session
-  or overage refusals, a newer SDK rejection, and benches on other profiles
-  retain their effect. Both quota routes use their existing reads, without
-  adding a poll or redeeming a grant.
+  stays the same. An independent SDK `overageStatus: "rejected"` only blocks
+  recovery when the account-wide mark's cause is not established as an
+  included `seven_day` refusal (such as an overage or ambiguous refusal); a
+  confirmed included-weekly bench disregards independent overage rejections on
+  reconciliation while retaining independent Extra Usage metadata and
+  per-model benches (such as `seven_day_fable`). Model-only refinement never
+  creates a weekly-reconcilable account-wide mark, and a later non-weekly or
+  ambiguous refusal drops weekly provenance. A stale or followed reading cannot
+  lift it, and active `five_hour`, non-weekly included bucket rejections, a
+  newer weekly SDK rejection, and benches on other profiles retain their
+  effect. Both quota routes use their existing reads, without adding a poll
+  or redeeming a grant.
 - **Usage reads resolve the profile type first.** `/v1/usage/quota`,
   `/v1/usage/quota/all`, cooldown refinement and redemption run
   `resolveProfile` before touching credentials, so a profile whose type is

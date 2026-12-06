@@ -1936,7 +1936,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  it's skipped too — the conservative default is the safer thing to
    *  leave standing. `sharedWith` are the profiles the refusal also benched
    *  (`quotaSharedWith`): one account, so the refined reset is theirs too. */
-  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }): void {
+  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }, confirmedWeekly = false): void {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const target = profiles.find(p => p.id === profileId)
     // Only `claude-max` profiles have credentials this can consult. `api`
@@ -1979,7 +1979,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const until = resolveCooldownUntil(windows, now, 0)
         if (until <= now || priorityExhaustion.get(profileId) !== markAtStart) return
         const weeklyUntil = findCooldownReset(windows.filter(w => w.type === WEEKLY_RESERVE_WINDOW), now)
-        priorityExhaustion.mark(profileId, until, "rate_limit_error", weeklyUntil === until ? usage.fetchedAt : undefined)
+        const weeklyUsageAt = !model && markAtStart !== undefined && weeklyUntil === until ? usage.fetchedAt : undefined
+        const isConfirmedWeekly = Boolean(weeklyUsageAt !== undefined && confirmedWeekly && markAtStart?.confirmedWeekly)
+        priorityExhaustion.mark(
+          profileId,
+          until,
+          "rate_limit_error",
+          weeklyUsageAt !== undefined ? { weeklyUsageAt, confirmedWeekly: isConfirmedWeekly } : undefined,
+        )
         for (const { id, mark } of twinMarks) {
           if (priorityExhaustion.get(id) === mark) priorityExhaustion.mark(id, until, "rate_limit_error")
         }
@@ -2126,7 +2133,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const until = quotaRefusal
       ? priorityCooldownUntil(candidate, now)
       : now + PRIORITY_DEFAULT_COOLDOWN_MS
-    priorityExhaustion.mark(candidate, until, reason)
+    const confirmedWeekly = Boolean(quotaRefusal && spent?.diagnosis.reported && spent.diagnosis.bucket === WEEKLY_RESERVE_WINDOW)
+    priorityExhaustion.mark(candidate, until, reason, confirmedWeekly ? { confirmedWeekly: true } : undefined)
     claudeLog("priority.exhausted", { profile: candidate, until, reason })
     if (!quotaRefusal) return until
     const twins = await sharedQuotaTwins(candidate)
@@ -2135,7 +2143,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sharedQuota.add(twin)
       claudeLog("priority.exhausted", { profile: twin, until, reason, sharedWith: candidate })
     }
-    refinePriorityCooldown(candidate, twins)
+    refinePriorityCooldown(candidate, twins, undefined, confirmedWeekly)
     return until
   }
 
@@ -11804,10 +11812,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const rejected = (entry.status === "rejected" || (entry.utilization ?? 0) >= 1)
         && (entry.resetsAt === undefined || entry.resetsAt > now)
       return (rejected && (entry.rateLimitType !== WEEKLY_RESERVE_WINDOW || entry.observedAt >= usage.fetchedAt))
-        || (entry.overageStatus === "rejected" && (entry.overageResetsAt === undefined || entry.overageResetsAt > now))
+        || (!mark.confirmedWeekly && entry.overageStatus === "rejected" && (entry.overageResetsAt === undefined || entry.overageResetsAt > now))
     })) return
 
-    priorityExhaustion.forget(profileId)
+    priorityExhaustion.forgetProfile(profileId)
     rateLimitStore.clearBuckets(profileId, [WEEKLY_RESERVE_WINDOW])
     const spent = spentProfiles.get(profileId)
     if (spent?.diagnosis.bucket === WEEKLY_RESERVE_WINDOW && spent.at < usage.fetchedAt) spentProfiles.forget(profileId)

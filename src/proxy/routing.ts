@@ -281,7 +281,12 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
   modelFamily: ClaudeModelFamily
 }
 
-type Mark = { until: number; reason: string; weeklyUsageAt?: number }
+export interface ExhaustionMarkOptions {
+  weeklyUsageAt?: number
+  confirmedWeekly?: boolean
+}
+
+type Mark = { until: number; reason: string; weeklyUsageAt?: number; confirmedWeekly?: boolean }
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -299,13 +304,16 @@ export class ProfileExhaustion {
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
   constructor(private readonly now: () => number = Date.now) {}
 
-  mark(id: string, until: number, reason: string, weeklyUsageAt?: number): void {
+  mark(id: string, until: number, reason: string, options?: ExhaustionMarkOptions): void {
     const existing = this.marks.get(id)
-    const mark = existing && existing.until >= until ? existing : { until, reason }
+    const keepExisting = existing !== undefined && existing.until >= until
+    const mark = keepExisting ? existing : { until, reason }
+    const sameMark = !keepExisting || (existing.until === until && existing.reason === reason)
     this.marks.set(id, {
       until: mark.until,
       reason: mark.reason,
-      weeklyUsageAt: mark.until === until && mark.reason === reason ? weeklyUsageAt : undefined,
+      weeklyUsageAt: sameMark ? options?.weeklyUsageAt : undefined,
+      confirmedWeekly: sameMark ? (options?.confirmedWeekly || undefined) : undefined,
     })
   }
 
@@ -338,6 +346,11 @@ export class ProfileExhaustion {
   forget(id: string): void {
     this.marks.delete(id)
     this.modelMarks.delete(id)
+  }
+
+  /** Clear only the profile-wide exhaustion mark, leaving per-model benches intact. */
+  forgetProfile(id: string): void {
+    this.marks.delete(id)
   }
 
   forgetModel(id: string, family: ClaudeModelFamily): void {
