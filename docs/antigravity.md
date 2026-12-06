@@ -218,6 +218,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_TIMEOUT_MS` | `300000` | Full model/preprocessing deadline for each phase, refreshed after each accepted tool-result batch; paused while waiting for client tools |
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
+| `MERIDIAN_AGY_STREAM_HOLD_MS` | `45000` | Milliseconds to hold SSE HTTP `200` before first validated output (max `90000`, `0` disables) |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
@@ -234,7 +235,11 @@ Gemini routes. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all
 models on that instance.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
-is created. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
+is created. Streaming responses also hold committing HTTP `200` for up to
+`MERIDIAN_AGY_STREAM_HOLD_MS` (default 45 s, max 90 s; `0` commits immediately)
+until validated output begins so pre-output failures return real HTTP statuses
+and `Retry-After` to gateways; no `ping` heartbeats are sent while held, and
+failures after commit/timeout are still delivered as SSE `event: error`. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
 Prompts use stdin to avoid OS argument-size limits. Shutdown terminates owned
 process groups and closes the MCP listener. Because child processes are spawned
 detached and receive `--print-timeout` equal to `turnMaxDurationMs` (two hours

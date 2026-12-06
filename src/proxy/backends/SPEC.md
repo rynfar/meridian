@@ -336,6 +336,26 @@ A restored live process starts a fresh counter; this is not a persistent native
 conversation lifetime ledger. Model/turn and pending-tool deadlines remain
 independent of the allowance.
 
+## Streaming response hold
+
+Streaming Messages responses hold committing HTTP `200 text/event-stream` until
+the first validated deliverable output arrives (`text` chunk after stop-sequence
+buffering, validated `tool_use` batch after `tool_choice` checks, or valid empty
+completion after `forcedAgTool` validation) or `MERIDIAN_AGY_STREAM_HOLD_MS`
+elapses. Usage events, discarded forced-tool text, and pre-validation errors
+(such as 401/429/502/503 or 422 structured-output stop collisions) never commit
+the stream; failures before commitment return their real HTTP status and
+`Retry-After` as JSON so upstream gateways can fail over.
+
+`MERIDIAN_AGY_STREAM_HOLD_MS` defaults to `45000`, caps at `90000`, and treats
+`0` as disabled (immediate commit); trimmed strings that are empty or not
+non-negative base-10 integer literals fall back to `45000`. No SSE `ping`
+heartbeats emit during the hold; once `200` commits (on validated output or
+timeout), `message_start` and 10-second `ping` heartbeats begin and any later
+failure is delivered inside SSE `event: error`. Foreground OpenAI streaming
+routes (`/v1/chat/completions`, `/v1/responses`) propagate pre-commit statuses,
+while already-queued background Responses jobs record failures in the job object.
+
 ## Known limitations
 
 - **Platform verification.** Authenticated acceptance exists on macOS arm64
