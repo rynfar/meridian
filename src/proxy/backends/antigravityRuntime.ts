@@ -74,7 +74,7 @@ export class AntigravityRun {
   private workspace?: string
   conversationId?: string
   continuation = "new"
-  /** Usage of the latest live model call a response consumed; see SPEC.md "Response usage". */
+  /** Usage of the latest parent model call in the active turn; see SPEC.md "Response usage". */
   latestUsage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
   private completedSnapshot = false
   private attachments?: AgAttachments
@@ -313,11 +313,17 @@ export class AntigravityRun {
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
           const usage = step?.state === "DONE" && step.usage ? { input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 } : undefined
+          const cid = step?.conversation_id ?? event.conversation_id
+          const isParentUsage = usage !== undefined
+            && step?.step_type === "agent_response"
+            && (!cid || !this.conversationId || cid === this.conversationId)
           if (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response") this.activitySinceReport = true
           if (usage) {
             this.outputTokens += usage.output
-            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-            this.activitySinceReport = false
+            if (isParentUsage) {
+              this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
+              this.activitySinceReport = false
+            }
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
@@ -343,7 +349,7 @@ export class AntigravityRun {
             if (step.text_delta.trim()) this.replayFinalText = true
             this.queue.push({ kind: "text", text: step.text_delta })
           }
-          if (usage) this.queue.push({ kind: "usage", ...usage })
+          if (usage) this.queue.push({ kind: "usage", ...usage, parent: isParentUsage })
           if (event.event === "result" && event.result) {
             this.terminal = true
             if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
@@ -461,6 +467,7 @@ export class AntigravityRun {
   rememberCompleted(): void { this.completedSnapshot = true }
   async resume(request: AgRequest, signal?: AbortSignal): Promise<void> {
     this.completedSnapshot = false
+    this.latestUsage = undefined
     this.continuation = "live"
     this.busy = true
     this.idle = false

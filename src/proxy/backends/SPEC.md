@@ -119,12 +119,15 @@ It charges the larger of two baselines:
   batches and image charges) plus all output agy reported. This is the only
   baseline before agy reports any usage, for example on a fresh or restored
   process.
-- Observed: the input, cache-read and output tokens of the latest model call
-  agy reported, priming calls included, plus the writes that call cannot have
-  seen. agy's `input_tokens` excludes cache reads, so the observed baseline adds
-  them. It does not add earlier outputs, because the next call's input already
-  contains them. It also captures agy's own system prompt, tool catalog and
-  native file reads, which the local baseline cannot see.
+- Observed: the input, cache-read and output tokens of the latest parent
+  `agent_response` model call `agy` reported for this conversation (including
+  history priming calls), plus the writes that call cannot have seen. `agy`'s
+  `input_tokens` excludes cache reads, so the observed baseline adds them. It
+  does not add earlier outputs, because the next call's input already contains
+  them. It also captures `agy`'s own system prompt, tool catalog and native
+  file reads, which the local baseline cannot see. Non-parent child reports
+  (such as `tool`, `subagent`, or another `conversation_id`) do not overwrite
+  the parent context baseline or clear pending write charges.
 
 A write counts as seen by a reported call only when the write precedes the
 latest stdin prompt before that report. Tool results travel over MCP and can be
@@ -279,15 +282,19 @@ validated before the absolute cap so invalid phase settings name the right optio
 can contain several model calls. For example, a client tool result larger than
 the inline MCP limit makes the model spend an extra `read_file` call before it
 answers. The top-level `usage` of a Messages response (JSON body, streamed
-`message_delta`, `onResponse` and the saved answer) is the
+`message_delta`, `onResponse`, the saved answer, and OpenAI Chat Completions /
+Responses translations) is the
 `input_tokens`/`cache_read_input_tokens`/`output_tokens` tuple of the latest
-model call that response consumed. All three fields come from that one call, so
-they describe the context size of the latest prompt.
+parent `agent_response` model call that response consumed. All three fields come
+from that one call, so they describe the context size of the latest prompt.
+Child `tool` or `subagent` usage frames (or frames carrying a different
+`conversation_id`) do not overwrite response `usage`.
 
-When a response consumes no model call, for example a second queued tool call
-delivered on its own or a stop sequence reached before `agy` reports usage, it
-repeats the latest call observed on the same run. A run that has observed no
-call reports zeros. `cache_creation_input_tokens` is always 0.
+When a response consumes no parent model call, for example a second queued tool
+call delivered on its own or a stop sequence reached before `agy` reports usage,
+it repeats the latest parent call observed in the current turn. A new warm turn
+clears that state before running, so a turn (or fresh run) that has observed no
+parent call reports zeros. `cache_creation_input_tokens` is always 0.
 
 Anthropic's convention sums all model calls (iterations) at the top level.
 Meridian departs from it because clients such as OpenCode read top-level usage
@@ -296,8 +303,10 @@ as the current context size; summing doubled the reported context whenever
 per-iteration array, which those clients would sum again.
 
 Telemetry keeps spend: each request's record (`/telemetry`, `onTelemetry`,
-totals) sums every model call that response consumed plus the usage of history
-priming steps.
+totals) sums every emitted model-call usage frame that response consumed
+(including `tool` and `subagent` frames) plus the emitted usage of history
+priming steps. Any call whose usage `agy` never emitted or that was not
+consumed before termination is outside that sum.
 Saved-answer replay returns the stored usage unchanged and records no new spend.
 
 ## Client-tool allowance

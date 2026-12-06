@@ -349,6 +349,37 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(metrics).toHaveLength(1)
     expect(metrics[0]).toMatchObject(spend)
   })
+  it("ignores non-parent subagent or foreign-conversation usage frames for response usage while retaining telemetry spend", async () => {
+    const { metrics, observed, plugin } = usageObserver()
+    const { send } = fixture({ plugins: [plugin] })
+    const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
+    const answer = await decode(await send({ ...initial("INIT_CID SUBAGENT_SMALL_USAGE"), tools: [] }))
+    expect(answer.usage).toEqual(latest)
+    expect(observed).toEqual([latest])
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0]).toMatchObject({ inputTokens: 160, outputTokens: 17, cacheReadTokens: 35 })
+  })
+  it("resets response usage on a new warm turn and reports zeros when a turn or stop_sequence finishes unreported", async () => {
+    const { metrics, plugin } = usageObserver()
+    const { send, runtime } = fixture({ plugins: [plugin], reuseConversations: true })
+    const first = await decode(await send({ ...initial("SKIP_TOOLS"), tools: [] }))
+    expect(first.usage).toEqual({ input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 })
+    const second = await decode(await send({
+      ...initial(),
+      tools: [],
+      messages: [
+        { role: "user", content: "SKIP_TOOLS" },
+        { role: "assistant", content: first.content },
+        { role: "user", content: "SKIP_TOOLS NO_FINAL_USAGE" },
+      ],
+    }))
+    expect(runtime.reused).toBe(1)
+    expect(second.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    expect(metrics[1]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 })
+    const stopped = await decode(await send({ ...initial("LINGER"), tools: [], stop_sequences: ["AD"] }))
+    expect(stopped.stop_reason).toBe("stop_sequence")
+    expect(stopped.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+  })
   it("serializes a parallel upstream batch into individually correlated client calls", async () => {
     const { metrics, plugin } = usageObserver()
     const { send } = fixture({ plugins: [plugin] })

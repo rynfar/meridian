@@ -274,16 +274,19 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   native hard output-token cap. Health reports this as `advisory`.
 - CLI-reported terminal permission denial is an error even when terminal status
   says `SUCCESS`. Individual denied tool attempts may be recovered by the CLI. Interrupted or malformed streams never receive a success stop.
-- Top-level response `usage` describes the latest agy model call in that
-  response, which is the current context size. One response can contain
-  several model calls, for example when a large tool result makes the model
-  read a spilled result file first. Anthropic's convention sums those calls at
-  the top level. Meridian reports the latest call instead because clients such
-  as OpenCode read top-level usage as context size, and a sum doubled it. A
-  response that contains no model call of its own, such as a queued tool call
-  delivered separately, repeats the latest call from the same conversation
-  process. Meridian telemetry keeps spend: each request records the sum of its
-  model calls plus any history priming usage. The CLI reports uncached input
+- Top-level response `usage` describes the latest parent `agent_response` model
+  call consumed by that response, rather than summing multi-call turns. One
+  response can contain several model calls, for example when a large tool
+  result makes the model read a spilled result file first. Anthropic's
+  convention sums those calls at the top level. Meridian reports the latest
+  parent call instead because clients such as OpenCode read top-level usage as
+  context size, and a sum doubled it; child `tool`/`subagent` usage frames do
+  not overwrite it. A response in the same turn that consumes no parent call of
+  its own (such as a queued tool call delivered separately or an early stop
+  sequence) repeats the latest parent call from that turn, while a new warm
+  turn or fresh run with no reported parent call reports zeros. Meridian
+  telemetry keeps spend: each request records the sum of consumed emitted model
+  calls plus any emitted history priming usage. The CLI reports uncached input
   and cached reads separately; Meridian preserves them as `input_tokens` and
   `cache_read_input_tokens` without subtracting twice.
 - Fresh replay, full native prompt inheritance and account quotas can make

@@ -187,7 +187,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           const event = await run.queue.next()
           if (event.kind === "error") throw event.error
           if (event.kind === "usage") {
-            run.latestUsage = { input_tokens: event.input, output_tokens: event.output, cache_read_input_tokens: event.cache, cache_creation_input_tokens: 0 }
+            if (event.parent) run.latestUsage = { input_tokens: event.input, output_tokens: event.output, cache_read_input_tokens: event.cache, cache_creation_input_tokens: 0 }
             spend.input += event.input; spend.output += event.output; spend.cache += event.cache
             continue
           }

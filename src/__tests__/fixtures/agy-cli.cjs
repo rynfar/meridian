@@ -95,7 +95,7 @@ async function main(inputPrompt) {
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
-  emit({ event: 'init' })
+  emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
@@ -265,6 +265,10 @@ async function main(inputPrompt) {
   if (prompt.includes('TWO_MODEL_CALLS')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 4000, output_tokens: 7, cache_read_tokens: 500 } } })
   emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: answer } })
   if (!prompt.includes('NO_FINAL_USAGE')) report(marked ?? [120, 20, 10])
+  if (prompt.includes('SUBAGENT_SMALL_USAGE')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
+  }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })

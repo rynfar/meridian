@@ -500,6 +500,23 @@ describe("Antigravity context budgeting", () => {
     expect(frames).toHaveLength(2)
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid) // Bounded fresh replay.
   })
+
+  it("does not let a smaller subagent or child-conversation usage overwrite the parent context admission baseline", async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: AgMessage[] = [text("SKIP_TOOLS INIT_CID USAGE_100_40000_500 SUBAGENT_SMALL_USAGE")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // Parent baseline is 40,600 tokens; smaller subagent/child usage must not relax admission below it.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(runtime.reused).toBe(0)
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
 })
 
 /** Request loading frames, then one final frame that anchors the same verbatim text, each within the default step limits. */
