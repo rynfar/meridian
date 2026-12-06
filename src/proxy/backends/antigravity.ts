@@ -164,14 +164,14 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     const id = "msg_agy_" + randomUUID().replaceAll("-", "")
     async function consume(emit?: (event: string, value: unknown) => void) {
       const content: AgBlock[] = []
-      const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+      const spend = { input: 0, output: 0, cache: 0 }
       let status = 200
       let failure: string | undefined
       let textOpen = false
       let emittedTool = false
       let reason: "end_turn" | "tool_use" | "stop_sequence" = "end_turn"
       const stops = new AgTextStops(body.stop_sequences ?? [])
-      const base = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { ...usage } }
+      const base = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
       function emitText(text: string) {
         if (!textOpen) {
           content.push({ type: "text", text: "" }); textOpen = true
@@ -186,7 +186,11 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         while (true) {
           const event = await run.queue.next()
           if (event.kind === "error") throw event.error
-          if (event.kind === "usage") { usage.input_tokens += event.input; usage.output_tokens += event.output; usage.cache_read_input_tokens += event.cache; continue }
+          if (event.kind === "usage") {
+            if (event.parent) run.latestUsage = { input_tokens: event.input, output_tokens: event.output, cache_read_input_tokens: event.cache, cache_creation_input_tokens: 0 }
+            spend.input += event.input; spend.output += event.output; spend.cache += event.cache
+            continue
+          }
           if (event.kind === "text") {
             if (forcedAgTool(body)) continue
             if (body.output_config?.format && body.stop_sequences?.some(stop => event.text.includes(stop))) throw new AntigravityError("A stop sequence occurs inside the structured result; truncation would violate the requested JSON schema", 422)
@@ -211,10 +215,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
             reason = "tool_use"
             // Save the whole validated batch before exposing any client action.
             // If transport loss kills its owner, completed results can use history replay.
-            await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage }, request.signal)
+            await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage: run.latestUsage ?? base.usage }, request.signal)
             if (requestId) {
               const output = content.filter(block => block.type === "text" || block.type === "tool_use")
-              completedAnswers.put(body, scope, { ...base, content: output, stop_reason: reason, stop_sequence: null, usage }, requestId)
+              completedAnswers.put(body, scope, { ...base, content: output, stop_reason: reason, stop_sequence: null, usage: run.latestUsage ?? base.usage }, requestId)
             }
             for (const [offset, call] of calls.entries()) {
             const index = firstIndex + offset
@@ -227,11 +231,11 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         }
         if (forcedAgTool(body) && reason !== "tool_use") throw new AntigravityError("Antigravity completed without the required tool call", 502, "api_error")
         if (reason === "end_turn") { run.history = [...run.history, { role: "assistant", content }]; run.rememberCompleted() }
-        if (!emittedTool) await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage }, request.signal)
-        const answer = { ...base, content, stop_reason: reason, stop_sequence: stops.matched ?? null, usage }
+        if (!emittedTool) await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage: run.latestUsage ?? base.usage }, request.signal)
+        const answer = { ...base, content, stop_reason: reason, stop_sequence: stops.matched ?? null, usage: run.latestUsage ?? base.usage }
         const textContent = content.filter(block => block.type === "text")
         if (canSaveAnswer && !emittedTool && textContent.length === content.length) completedAnswers.put(body, scope, { ...answer, content: textContent }, requestId)
-        emit?.("message_delta", { type: "message_delta", delta: { stop_reason: reason, stop_sequence: stops.matched ?? null }, usage })
+        emit?.("message_delta", { type: "message_delta", delta: { stop_reason: reason, stop_sequence: stops.matched ?? null }, usage: answer.usage })
         emit?.("message_stop", { type: "message_stop" })
         return answer
       } catch (error) {
@@ -251,7 +255,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
             catch (error) { console.error("[antigravity] Interrupted-continuation recovery could not be recorded:", String(error)) }
           }
           const priming = run.historyUsage()
-          const metric = { conversationId: run.conversationId ?? run.id, continuation: run.continuation, requestId: id, timestamp: started, durationMs: Date.now() - started, model: body.model, status, error: failure, inputTokens: usage.input_tokens + priming.input, outputTokens: usage.output_tokens + priming.output, cacheReadTokens: usage.cache_read_input_tokens + priming.cache }
+          const metric = { conversationId: run.conversationId ?? run.id, continuation: run.continuation, requestId: id, timestamp: started, durationMs: Date.now() - started, model: body.model, status, error: failure, inputTokens: spend.input + priming.input, outputTokens: spend.output + priming.output, cacheReadTokens: spend.cache + priming.cache }
           runtime.record(metric)
           await runtime.plugins.observe("onTelemetry", metric, request.signal)
         } finally {

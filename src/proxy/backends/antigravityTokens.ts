@@ -20,7 +20,7 @@ export function countAgImages(messages: AgMessage[]): number {
 }
 
 /** Planning estimate only: agy exposes neither its tokenizer nor hidden harness context. */
-export function estimateAgTokens(request: AgRequest, continuation = false) {
+export function estimateAgTokens(request: AgRequest, continuation = false, nativeTools: string[] = [], suffix = "") {
   let unprocessedMedia = 0
   function attachment(block: Exclude<AgBlock, { type: 'tool_use' | 'tool_result' }>): { type: 'text'; text: string } {
     if (block.type === 'text') return block
@@ -37,7 +37,7 @@ export function estimateAgTokens(request: AgRequest, continuation = false) {
     return attachment(block)
   }) }))
   return {
-    input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, [], { continuation })) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
+    input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, nativeTools, { continuation }) + suffix) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
     estimated: true,
     estimation: { method: 'max-utf8-bytes/4-ascii/4-plus-non-ascii-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
   }
