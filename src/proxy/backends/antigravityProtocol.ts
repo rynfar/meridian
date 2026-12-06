@@ -579,7 +579,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
 export type AgEvent =
   | { kind: "text"; text: string }
   | { kind: "tool"; call: AgCall }
-  | { kind: "usage"; input: number; output: number; cache: number }
+  | { kind: "usage"; input: number; output: number; cache: number; parent: boolean }
   | { kind: "end" }
   | { kind: "error"; error: Error }
 

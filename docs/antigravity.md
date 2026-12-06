@@ -274,9 +274,21 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   native hard output-token cap. Health reports this as `advisory`.
 - CLI-reported terminal permission denial is an error even when terminal status
   says `SUCCESS`. Individual denied tool attempts may be recovered by the CLI. Interrupted or malformed streams never receive a success stop.
-- Usage is accumulated from per-step usage for each HTTP response, avoiding
-  double-counting cumulative CLI conversation totals. The CLI reports uncached input and cached reads separately; Meridian preserves
-  them as `input_tokens` and `cache_read_input_tokens` without subtracting twice.
+- Top-level response `usage` describes the latest parent `agent_response` model
+  call consumed by that response, rather than summing multi-call turns. One
+  response can contain several model calls, for example when a large tool
+  result makes the model read a spilled result file first. Anthropic's
+  convention sums those calls at the top level. Meridian reports the latest
+  parent call instead because clients such as OpenCode read top-level usage as
+  context size, and a sum doubled it; child `tool`/`subagent` usage frames do
+  not overwrite it. A response in the same turn that consumes no parent call of
+  its own (such as a queued tool call delivered separately or an early stop
+  sequence) repeats the latest parent call from that turn, while a new warm
+  turn or fresh run with no reported parent call reports zeros. Meridian
+  telemetry keeps spend: each request records the sum of consumed emitted model
+  calls plus any emitted history priming usage. The CLI reports uncached input
+  and cached reads separately; Meridian preserves them as `input_tokens` and
+  `cache_read_input_tokens` without subtracting twice.
 - Fresh replay, full native prompt inheritance and account quotas can make
   this less efficient than Claude's existing resume implementation.
 
@@ -657,7 +669,13 @@ and a multi-megabyte image request through production Node and live CLI vision.
 ## Warm context and cold replay
 
 Matching live conversations already submit only the new input. The per-step
-and context budgets bound how far that reuse can grow. On context exhaustion,
+and context budgets bound how far that reuse can grow. The context budget uses
+the larger of Meridian's own input estimate and the latest model call agy
+reported, including its cache reads, so agy's system prompt and native file
+reads count too. Tool results accepted after Meridian's latest prompt to agy stay charged on
+top of that call until a later reported call covers them (see the backend
+[spec](../src/proxy/backends/SPEC.md#input-and-context-budgets)). On context
+exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.

@@ -9,6 +9,7 @@ import { blocks, parseAgRequest, type AgMessage } from "../proxy/backends/antigr
 import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
 import { AG_PART_END, AG_REQUEST_PREFIX } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
+import { agNativeTools } from "../proxy/backends/antigravityNative"
 
 const executable = fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url))
 const cleanup: (() => Promise<void>)[] = []
@@ -40,10 +41,10 @@ function expectPairs(messages: AgMessage[]) {
   expect(pending.size).toBe(0)
 }
 
-async function fixture(priming?: string, persist = false) {
+async function fixture(priming?: string, persist = false, options: { allowNativeSubagents?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "agy-context-budget-"))
   const path = join(directory, "steps.jsonl")
-  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, statePath: persist ? join(directory, "state.sqlite") : undefined })
+  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, statePath: persist ? join(directory, "state.sqlite") : undefined, ...options })
   runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
   if (priming) runtime.childEnv.AGY_FIXTURE_CONTEXT_PRIMING = priming
   const backend = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, runtime)
@@ -215,7 +216,7 @@ describe("Antigravity context budgeting", () => {
     expect(estimateAgTextTokens(frames[0]!.prompt) + 6 * 1568 + 128 + 32).toBeLessThanOrEqual(16000)
   })
 
-  it("charges warmed image attachments using the rendered prompt before writing the input", async () => {
+  it("checks warmed image attachments as rendered and replays fresh when they exceed the estimate", async () => {
     const { send, steps, runtime } = await fixture()
     const first = text("SKIP_TOOLS FIRST")
     const response = await send([first])
@@ -228,10 +229,13 @@ describe("Antigravity context budgeting", () => {
     const roughDelta = estimateAgTokens(raw, true).input_tokens
     runtime.historyLimits.contextBudget = () => priorInput + 10 + roughDelta + 128 + 32
 
-    const overBudget = await send([first, assistant(answer.content[0]!.text), next])
-    expect(overBudget.status).toBe(400)
-    expect(await overBudget.text()).toContain("new input exceeds the estimated Antigravity context budget")
-    expect(await steps()).toHaveLength(1)
+    // The placeholder estimate fits; the rendered attachment paths do not.
+    expect((await send([first, assistant(answer.content[0]!.text), next])).status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(2) // The refused continuation never reached the warm process.
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+    expect(runtime.reused).toBe(0)
+    expect(runtime.failed).toBe(0)
   })
 
   it("retains previously written image costs when checking warm context", async () => {
@@ -304,8 +308,10 @@ describe("Antigravity context budgeting", () => {
     const message = "LIVE_HEAD\n" + "x".repeat(400000) + "\nNow call the lookup tool with the key from LIVE_HEAD."
     const result = await send([text(message)])
     expect(result.status).toBe(200)
-    const reply = await result.json() as { stop_reason: string; content: { type: string; name?: string; input?: unknown }[] }
+    const reply = await result.json() as { stop_reason: string; content: { type: string; name?: string; input?: unknown }[]; usage: unknown }
     expect(reply.stop_reason).toBe("tool_use")
+    // The final step reports no usage of its own; the loading steps' usage is not the response's.
+    expect(reply.usage).toEqual({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
     expect(reply.content.filter(block => block.type === "tool_use")).toEqual([expect.objectContaining({ name: "lookup", input: { key: "probe0" } })])
     const prompts = (await steps()).map(frame => frame.prompt)
     expect(prompts.length).toBeGreaterThan(1)
@@ -389,6 +395,175 @@ describe("Antigravity context budgeting", () => {
     expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
     expectSplitFrames(frames.map(frame => frame.prompt), message)
     expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
+  })
+
+  for (const extraCache of [0, 1]) it(`bases warm admission on the latest reported call (${extraCache ? "one token over" : "exact fit"})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: AgMessage[] = []
+    // Noncumulative, cache-heavy calls: the latest call already contains every earlier output.
+    for (const usage of ["USAGE_100_30000_500", `USAGE_100_${40000 + extraCache}_500`]) {
+      messages.push(text(`SKIP_TOOLS ${usage}`))
+      const response = await send(messages)
+      expect(response.status).toBe(200)
+      messages.push(assistant((await response.json() as { content: { text: string }[] }).content[0]!.text))
+    }
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(frames).toHaveLength(3)
+    if (extraCache) {
+      expect(runtime.reused).toBe(1)
+      expect(frames[2]!.pid).not.toBe(frames[0]!.pid) // Bounded fresh replay.
+    } else {
+      expect(runtime.reused).toBe(2)
+      expect(frames[2]!.pid).toBe(frames[0]!.pid)
+    }
+  })
+
+  it("keeps a tool result charged when the requesting call's usage arrives after it", async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: unknown[] = [text("DELAYED_DONE")]
+    const reply = async (response: Response) => {
+      expect(response.status).toBe(200)
+      return await response.json() as { content: { type: string; id: string }[] }
+    }
+    const first = await reply(await send(messages))
+    const call = first.content.find(block => block.type === "tool_use")!
+    // About 10,000 tokens: above the inline MCP limit, so agy receives a file pointer, but the full text is charged.
+    messages.push({ role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) }] })
+    const second = await reply(await send(messages))
+    const batch = second.content.filter(block => block.type === "tool_use")
+    expect(batch).toHaveLength(2)
+    // The delayed call reported 30,105 tokens. Crediting the result to that call would leave ample room;
+    // keeping its ~10,000-token charge does not fit.
+    runtime.historyLimits.contextBudget = () => 30105 + 5000
+    messages.push({ role: "assistant", content: second.content }, { role: "user", content: batch.map(block => ({ type: "tool_result", tool_use_id: block.id, content: "small" })) })
+    const refused = await send(messages)
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    const delivered = (await steps()).filter(line => "result" in line)
+    expect(delivered).toHaveLength(1) // Only the first result; neither member of the refused batch.
+  })
+
+  it("refuses the next history part when a priming call reports a full context", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const { send, steps, runtime } = await fixture()
+    runtime.childEnv.AGY_FIXTURE_PRIMING_CACHE = "500000"
+    const result = await send([text("EARLIEST"), ...historicalPairs(12, "x".repeat(24000)), assistant("Done"), text("SKIP_TOOLS CURRENT_TAIL")])
+    expect(result.status).toBe(400)
+    expect(await result.text()).toContain("prompt is too long: new input exceeds the estimated Antigravity context budget")
+    expect(await steps()).toHaveLength(1)
+  })
+
+  for (const [name, prompt, credited] of [
+    ["reported", "Call lookup USAGE_100_40000_500", true],
+    ["unreported", "Call lookup USAGE_100_40000_500 NO_FINAL_USAGE", false],
+    ["only the requesting call reports, late", "LATE_DONE_NO_FINAL", false],
+    ["only the requesting call reports, late; the final call streams no text", "LATE_DONE_THINKING", false],
+  ] as const) it(`keeps tool results charged by a finished turn until a later call reports them (${name})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: unknown[] = [text(prompt)]
+    const first = await send(messages)
+    const reply = await first.json() as { stop_reason: string; content: { type: string; id: string }[] }
+    expect(reply.stop_reason).toBe("tool_use")
+    const call = reply.content.find(block => block.type === "tool_use")!
+    messages.push({ role: "assistant", content: reply.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) }] })
+    const second = await send(messages)
+    expect(second.status).toBe(200)
+    messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // Calls report 40,600 tokens. Only a call after the ~10,000-token result has read it; otherwise it stays charged.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    expect((await send([...messages, next])).status).toBe(200)
+    expect(runtime.reused).toBe(credited ? 1 : 0)
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(credited ? 1 : 2)
+  })
+
+  it("estimates warm reuse with the native tools the continuation renders", async () => {
+    const { send, steps, runtime } = await fixture(undefined, false, { allowNativeSubagents: true })
+    const messages: AgMessage[] = [text("SKIP_TOOLS USAGE_100_40000_500")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
+    const next = text("SKIP_TOOLS NEXT")
+    const request = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
+    const rendered = estimateAgTokens(request, true, agNativeTools(runtime.options)).input_tokens
+    expect(rendered).toBeGreaterThan(estimateAgTokens(request, true).input_tokens)
+    // One token short for the continuation as rendered with native tools.
+    runtime.historyLimits.contextBudget = () => 40600 + rendered + 32 + 128 - 1
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(runtime.reused).toBe(0)
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid) // Bounded fresh replay.
+  })
+
+  for (const cidFlag of ["INIT_CID ", ""]) it(`does not let a smaller tool, subagent, or child-conversation usage overwrite the parent context admission baseline (${cidFlag ? "established parent id" : "unknown parent id"})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: AgMessage[] = [text(`SKIP_TOOLS ${cidFlag}USAGE_100_40000_500 SUBAGENT_SMALL_USAGE`)]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // Parent baseline is 40,600 tokens; smaller tool/subagent/child usage must not relax admission below it.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(runtime.reused).toBe(0)
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
+
+  for (const cidFlag of ["INIT_CID ", ""]) it(`keeps terminal write credit and local output baseline untouched by foreign-conversation frames (${cidFlag ? "established parent id" : "unknown parent id"})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: unknown[] = [text(`Call lookup ${cidFlag}USAGE_100_40000_500`)]
+    const first = await send(messages)
+    const reply = await first.json() as { stop_reason: string; content: { type: string; id: string }[] }
+    expect(reply.stop_reason).toBe("tool_use")
+    const call = reply.content.find(block => block.type === "tool_use")!
+    messages.push(
+      { role: "assistant", content: reply.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) + " FOREIGN_CHILD_AFTER_PARENT" }] },
+    )
+    const second = await send(messages)
+    expect(second.status).toBe(200)
+    messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // Foreign child reports 50,000 output tokens after parent report: must neither block terminal credit nor inflate local outputTokens.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    expect((await send([...messages, next])).status).toBe(200)
+    expect(runtime.reused).toBe(1)
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(1)
+  })
+
+  it("accepts a restored session's matching conversation_id without init while rejecting foreign or empty IDs", async () => {
+    const { send, steps, runtime } = await fixture(undefined, true)
+    const history = [text("SKIP_TOOLS completed"), assistant("READY")]
+    const native = runtime.nativeSessions!
+    const workspace = await mkdtemp(join(native.directory, "conversation-"))
+    native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
+      conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
+    })
+    const restoredTurn = text("SKIP_TOOLS MATCH_ARG_CID USAGE_100_40000_500 SUBAGENT_SMALL_USAGE")
+    const first = await send([...history, restoredTurn])
+    expect(first.status).toBe(200)
+    expect(runtime.restored).toBe(1)
+    const body = await first.json() as { content: { text: string }[]; usage: Record<string, number> }
+    expect(body.usage).toEqual({ input_tokens: 100, output_tokens: 500, cache_read_input_tokens: 40000, cache_creation_input_tokens: 0 })
+    const messages = [...history, restoredTurn, assistant(body.content[0]!.text)]
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
+    expect((await send([...messages, next])).status).toBe(200)
+    const frames = await steps()
+    expect(runtime.reused).toBe(0)
+    expect(frames).toHaveLength(2)
+    expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
   })
 })
 
