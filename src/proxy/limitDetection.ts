@@ -330,3 +330,31 @@ export function diagnoseLimit(input: DiagnoseLimitInput): LimitDiagnosis {
       : `Anthropic refused without naming a window`,
   }
 }
+
+export interface AttemptRateLimitSignal {
+  status?: string
+  rateLimitType?: string
+  utilization?: number
+}
+
+/**
+ * Whether the current refusal itself directly confirms an included account-wide
+ * `seven_day` limit, using only this attempt's error wording and SDK
+ * `rate_limit_event` frames (never an older entry retained in rateLimitStore).
+ */
+export function isConfirmedWeeklyRefusal(
+  message: string,
+  attemptSdkEvents: readonly AttemptRateLimitSignal[] = [],
+): boolean {
+  let sawWeeklyRejected = false
+  for (const entry of attemptSdkEvents) {
+    const rejected = entry.status === "rejected" || (entry.utilization ?? 0) >= 1
+    if (!rejected) continue
+    if (entry.rateLimitType === "seven_day") sawWeeklyRejected = true
+    else return false
+  }
+  const wording = parseLimitWording(message)
+  if (wording.bucket !== null) return wording.bucket === "seven_day" && !wording.tierBanner
+  if (wording.qualifier !== null) return false
+  return sawWeeklyRejected
+}

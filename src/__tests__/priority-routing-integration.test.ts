@@ -73,6 +73,7 @@ let capturedEnvs: string[] = []
 let capturedSdkCalls: CapturedSdkCall[] = []
 let capturePhase = 0
 let failingDirs = new Set<string>()
+let failingRateLimitEvents = new Map<string, Record<string, unknown>[]>()
 // Accounts that refuse only one model: dir fragment -> SDK model substring.
 let failingModelDirs = new Map<string, string>()
 // Accounts that fail only AFTER streaming some content — the error frame then
@@ -226,6 +227,12 @@ installSdkMock(() => ({
           throw new Error(failureMessage)
         }
         if ([...failingDirs].some((f) => dir.includes(f))) {
+          const matchedEvents = [...failingRateLimitEvents.entries()].find(([f]) => dir.includes(f))?.[1]
+          if (matchedEvents) {
+            for (const rate_limit_info of matchedEvents) {
+              yield withReturnedSessionId({ type: "rate_limit_event", rate_limit_info, uuid: "rl-evt" })
+            }
+          }
           throw new Error(failureMessage)
         }
         const sdkModel = String(params.options?.model ?? "")
@@ -516,6 +523,8 @@ let savedPriorityFailbackSetting: PriorityFailbackPolicy | undefined
 // still win for those tests.
 beforeEach(() => {
   failureMessage = DEFAULT_FAILURE
+  failingDirs = new Set()
+  failingRateLimitEvents = new Map()
   failAfterContentDirs = new Set()
   failingModelDirs = new Map()
   preludePingDirs = new Set()
@@ -3104,10 +3113,12 @@ describe("priority cooldown resolution", () => {
       await proxy2b.closeBackend?.()
     }
 
-    // 3. Later Extra Usage refusal wipes confirmed-weekly provenance while keeping cooldown.
+    // 3. Later Extra Usage refusal wipes confirmed-weekly provenance while keeping cooldown
+    //    (even without an active SDK overage rejection blocking reconciliation).
     rateLimitStore.clear()
     resetOAuthUsageCache()
     failingDirs.clear()
+    failingRateLimitEvents.clear()
     weeklyUtil = 1
     readingAt += 100
     const proxy3 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
@@ -3126,14 +3137,93 @@ describe("priority cooldown resolution", () => {
       failingDirs.add("prof-personal")
       expect((await post(proxy3.app, {}, "bench personal too so later probe reaches work")).status).toBe(429)
       failureMessage = "You're out of extra usage"
-      await post(proxy3.app, {}, "subsequent extra usage refusal on work")
+      capturedEnvs = []
+      const extraRes = await post(proxy3.app, {}, "subsequent extra usage refusal on work")
+      expect(extraRes.status).toBe(402)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
 
+      // Clear weekly SDK entry so only mark provenance keeps the later bench intact.
+      rateLimitStore.clearBuckets("work", ["seven_day"])
       weeklyUtil = 0.58
       readingAt += 10
       await proxy3.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
       expect(await exhaustedMarks(proxy3.app)).toContainEqual({ id: "work", reason: "rate_limit_error", until: resetsAt })
     } finally {
       await proxy3.closeBackend?.()
+    }
+
+    // 3a. Later ambiguous refusal (while a prior seven_day SDK rejection sits in rateLimitStore AND
+    //     OAuth seven_day is still 100%) drops weekly provenance and refinement does not recreate it.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingRateLimitEvents.clear()
+    weeklyUtil = 1
+    readingAt += 100
+    const proxy3a = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+      }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy3a.app, {}, "confirmed weekly bench before ambiguous overwrite")).status).toBe(200)
+      await Bun.sleep(20)
+      expect(await exhaustedMarks(proxy3a.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      failingDirs.add("prof-personal")
+      expect((await post(proxy3a.app, {}, "bench personal before ambiguous probe")).status).toBe(429)
+
+      // Later ambiguous refusal hits work; old seven_day SDK entry still sits in rateLimitStore and OAuth still shows 100%.
+      failureMessage = "You've hit your limit"
+      capturedEnvs = []
+      await post(proxy3a.app, {}, "subsequent ambiguous refusal on work")
+      await Bun.sleep(20)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+
+      // Also verify a session-limit refusal while old seven_day SDK entry is present is not misclassified as confirmed weekly.
+      const sessionBefore = (await (await proxy3a.app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+        spent: Array<{ profileId: string; diagnosis: { bucket: string | null } }>
+      }).spent
+      expect(sessionBefore.find(s => s.profileId === "work")?.diagnosis.bucket).toBe("seven_day")
+
+      rateLimitStore.clearBuckets("work", ["seven_day"])
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy3a.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy3a.app)).toContainEqual({ id: "work", reason: "rate_limit_error", until: resetsAt })
+    } finally {
+      await proxy3a.closeBackend?.()
+    }
+
+    // 3b. Later session-limit refusal while prior seven_day SDK entry is in rateLimitStore cannot gain weekly recovery.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingRateLimitEvents.clear()
+    weeklyUtil = 1
+    readingAt += 100
+    const proxy3s = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt }, readingAt)
+      failureMessage = "You've hit your session limit"
+      failingDirs.add("prof-work")
+      await post(proxy3s.app, {}, "session refusal with stale weekly sdk entry")
+      await Bun.sleep(20)
+      expect(await exhaustedMarks(proxy3s.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      rateLimitStore.clearBuckets("work", ["seven_day"])
+      weeklyUtil = 0.58
+      readingAt += 10
+      await proxy3s.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy3s.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+    } finally {
+      await proxy3s.closeBackend?.()
     }
 
     // 3b. Active non-weekly included SDK rejection (e.g. seven_day_opus) blocks confirmed-weekly recovery.
@@ -3227,9 +3317,45 @@ describe("priority cooldown resolution", () => {
       await proxy5.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
       expect(await exhaustedMarks(proxy5.app)).toEqual(beforeReconcile)
     } finally {
+      await proxy5.closeBackend?.()
+    }
+
+    // 6. Current-attempt seven_day SDK rate_limit_event confirms weekly even with unqualified message,
+    //    and follower mode (MERIDIAN_FOLLOW_ACTIVE) does not reconcile until unset.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingRateLimitEvents.clear()
+    weeklyUtil = 1
+    fiveHourUtil = 0.18
+    readingAt = Math.max(readingAt + 100, Date.now())
+    const previousFollow = process.env.MERIDIAN_FOLLOW_ACTIVE
+    const proxy6 = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      failingRateLimitEvents.set("prof-work", [
+        { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: Math.floor(resetsAt / 1000), overageStatus: "rejected", overageResetsAt: Math.floor(overageResetsAt / 1000) },
+      ])
+      failureMessage = "You've hit your limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy6.app, {}, "unqualified wording confirmed by current-attempt sdk event")).status).toBe(200)
+      await Bun.sleep(20)
+      expect(await exhaustedMarks(proxy6.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      weeklyUtil = 0.58
+      readingAt = Math.max(readingAt + 10, Date.now() + 1)
+      process.env.MERIDIAN_FOLLOW_ACTIVE = "http://127.0.0.1:9"
+      await proxy6.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy6.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      delete process.env.MERIDIAN_FOLLOW_ACTIVE
+      await proxy6.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await exhaustedMarks(proxy6.app)).toEqual([])
+    } finally {
+      if (previousFollow === undefined) delete process.env.MERIDIAN_FOLLOW_ACTIVE
+      else process.env.MERIDIAN_FOLLOW_ACTIVE = previousFollow
       if (previousExtraUsage === undefined) delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
       else process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = previousExtraUsage
-      await proxy5.closeBackend?.()
+      await proxy6.closeBackend?.()
     }
   }, 20_000)
 

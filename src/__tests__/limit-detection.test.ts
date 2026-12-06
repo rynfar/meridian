@@ -7,7 +7,7 @@
  * the weekly/short variants are the ones errors.ts already carries fixtures for.
  */
 import { describe, it, expect } from "bun:test"
-import { parseLimitWording, resolveResetClock, diagnoseLimit } from "../proxy/limitDetection"
+import { parseLimitWording, resolveResetClock, diagnoseLimit, isConfirmedWeeklyRefusal } from "../proxy/limitDetection"
 
 const LIVE_SESSION_LIMIT = "Claude Code returned an error result: You've hit your session limit \u00b7 resets 12:30am (America/Chicago)"
 const WEEKLY_LIMIT = "Claude Code returned an error result: You've hit your weekly limit \u00b7 resets 2pm (Asia/Jerusalem)"
@@ -216,5 +216,49 @@ describe("diagnoseLimit", () => {
     expect(d.reported).toBe(false)
     expect(d.source).toBe("unknown")
     expect(d.rationale).toContain("without naming a window")
+  })
+})
+
+describe("isConfirmedWeeklyRefusal", () => {
+  it("confirms explicit weekly wording without contradicting current-attempt SDK rejections", () => {
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("You've hit your weekly limit", [
+      { status: "allowed", rateLimitType: "five_hour", utilization: 0.2 },
+    ])).toBe(true)
+  })
+
+  it("confirms unqualified wording from a current-attempt seven_day SDK rejection even when overageStatus is rejected", () => {
+    expect(isConfirmedWeeklyRefusal(BARE_LIMIT, [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal(NAMELESS, [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
+  })
+
+  it("rejects unqualified wording with no current-attempt seven_day rejection or allowed overage-only event", () => {
+    expect(isConfirmedWeeklyRefusal(BARE_LIMIT, [])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(NAMELESS, [
+      { status: "allowed", rateLimitType: "seven_day", utilization: 0.9 },
+    ])).toBe(false)
+  })
+
+  it("rejects contradicting wording even when the attempt emitted a seven_day SDK rejection", () => {
+    const weeklySdk = [{ status: "rejected", rateLimitType: "seven_day", utilization: 1 }]
+    expect(isConfirmedWeeklyRefusal(LIVE_SESSION_LIMIT, weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your Fable limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your monthly limit", weeklySdk)).toBe(false)
+  })
+
+  it("rejects contradicting current-attempt SDK rejections even when wording says weekly", () => {
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected", rateLimitType: "five_hour", utilization: 1 },
+    ])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected", rateLimitType: "overage" },
+    ])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected" },
+    ])).toBe(false)
   })
 })
