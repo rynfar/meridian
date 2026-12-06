@@ -269,6 +269,9 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
   }
+  if (prompt.includes('FOREIGN_CHILD_AFTER_PARENT') || answer.includes('FOREIGN_CHILD_AFTER_PARENT')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+  }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })

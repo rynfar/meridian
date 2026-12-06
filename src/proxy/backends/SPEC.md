@@ -116,18 +116,22 @@ A separate estimated context budget reserves output space for the next input.
 It charges the larger of two baselines:
 
 - Local: every input Meridian wrote to the process (prompts, tool-result
-  batches and image charges) plus all output agy reported. This is the only
-  baseline before agy reports any usage, for example on a fresh or restored
-  process.
+  batches and image charges) plus all parent `agent_response` output `agy`
+  reported for this conversation. This is the only baseline before `agy`
+  reports any parent usage, for example on a fresh or restored process.
 - Observed: the input, cache-read and output tokens of the latest parent
   `agent_response` model call `agy` reported for this conversation (including
   history priming calls), plus the writes that call cannot have seen. `agy`'s
   `input_tokens` excludes cache reads, so the observed baseline adds them. It
   does not add earlier outputs, because the next call's input already contains
   them. It also captures `agy`'s own system prompt, tool catalog and native
-  file reads, which the local baseline cannot see. Non-parent child reports
-  (such as `tool`, `subagent`, or another `conversation_id`) do not overwrite
-  the parent context baseline or clear pending write charges.
+  file reads, which the local baseline cannot see. On single-step runs,
+  non-parent child reports (`tool`, `subagent`, or another `conversation_id`)
+  do not overwrite `reportedOffset` or inflate local `outputTokens`;
+  foreign-`conversation_id` frames also do not set `activitySinceReport` or
+  block terminal write credit. Multi-step history loading and split replay
+  reject foreign-`conversation_id` frames outright (native subagents use the
+  single-input policy).
 
 A write counts as seen by a reported call only when the write precedes the
 latest stdin prompt before that report. Tool results travel over MCP and can be
@@ -304,8 +308,10 @@ per-iteration array, which those clients would sum again.
 
 Telemetry keeps spend: each request's record (`/telemetry`, `onTelemetry`,
 totals) sums every emitted model-call usage frame that response consumed
-(including `tool` and `subagent` frames) plus the emitted usage of history
-priming steps. Any call whose usage `agy` never emitted or that was not
+(including `tool`, `subagent`, and single-step foreign-`conversation_id`
+frames) plus the emitted usage of history priming steps. Multi-step history
+loading and split replay reject foreign-`conversation_id` frames rather than
+accumulating them. Any call whose usage `agy` never emitted or that was not
 consumed before termination is outside that sum.
 Saved-answer replay returns the stored usage unchanged and records no new spend.
 

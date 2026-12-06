@@ -517,6 +517,29 @@ describe("Antigravity context budgeting", () => {
     expect(frames).toHaveLength(2)
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
   })
+
+  it("keeps terminal write credit and local output baseline untouched by foreign-conversation frames", async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: unknown[] = [text("Call lookup INIT_CID USAGE_100_40000_500")]
+    const first = await send(messages)
+    const reply = await first.json() as { stop_reason: string; content: { type: string; id: string }[] }
+    expect(reply.stop_reason).toBe("tool_use")
+    const call = reply.content.find(block => block.type === "tool_use")!
+    messages.push(
+      { role: "assistant", content: reply.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) + " FOREIGN_CHILD_AFTER_PARENT" }] },
+    )
+    const second = await send(messages)
+    expect(second.status).toBe(200)
+    messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // Foreign child reports 50,000 output tokens after parent report: must neither block terminal credit nor inflate local outputTokens.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    expect((await send([...messages, next])).status).toBe(200)
+    expect(runtime.reused).toBe(1)
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(1)
+  })
 })
 
 /** Request loading frames, then one final frame that anchors the same verbatim text, each within the default step limits. */

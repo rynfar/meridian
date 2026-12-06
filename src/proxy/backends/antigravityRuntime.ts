@@ -314,16 +314,13 @@ export class AntigravityRun {
           const step = event.step_update
           const usage = step?.state === "DONE" && step.usage ? { input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 } : undefined
           const cid = step?.conversation_id ?? event.conversation_id
-          const isParentUsage = usage !== undefined
-            && step?.step_type === "agent_response"
-            && (!cid || !this.conversationId || cid === this.conversationId)
-          if (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response") this.activitySinceReport = true
-          if (usage) {
+          const isParentConversation = !cid || !this.conversationId || cid === this.conversationId
+          const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
+          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          if (isParentUsage) {
             this.outputTokens += usage.output
-            if (isParentUsage) {
-              this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-              this.activitySinceReport = false
-            }
+            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
+            this.activitySinceReport = false
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
