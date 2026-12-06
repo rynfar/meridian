@@ -2118,6 +2118,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const until = findModelCooldownReset(bucket, spent.diagnosis.resetsAt, profileCooldownWindows(candidate), now)
         ?? now + PRIORITY_DEFAULT_COOLDOWN_MS
       priorityExhaustion.markModel(candidate, modelFamily, until, reason)
+      priorityExhaustion.clearWeeklyProvenance(candidate)
       // Clients read this to tell a model-only bench from a profile-wide one;
       // the diagnosis alone can name a bucket this refusal was not benched for.
       spent.modelFamily = modelFamily
@@ -2125,6 +2126,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const twins = await sharedQuotaTwins(candidate)
       for (const twin of twins) {
         priorityExhaustion.markModel(twin, modelFamily, until, reason)
+        priorityExhaustion.clearWeeklyProvenance(twin)
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }

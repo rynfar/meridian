@@ -234,10 +234,14 @@ describe("isConfirmedWeeklyRefusal", () => {
     expect(isConfirmedWeeklyRefusal(NAMELESS, [
       { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
     ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("usage limit reached", [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
   })
 
   it("rejects unqualified wording with no current-attempt seven_day rejection or allowed overage-only event", () => {
     expect(isConfirmedWeeklyRefusal(BARE_LIMIT, [])).toBe(false)
+    expect(isConfirmedWeeklyRefusal("usage limit reached", [])).toBe(false)
     expect(isConfirmedWeeklyRefusal(NAMELESS, [
       { status: "allowed", rateLimitType: "seven_day", utilization: 0.9 },
     ])).toBe(false)
@@ -252,11 +256,17 @@ describe("isConfirmedWeeklyRefusal", () => {
     expect(isConfirmedWeeklyRefusal("You\u2019re out of extra usage.", weeklySdk)).toBe(false)
     expect(isConfirmedWeeklyRefusal("Third-party apps now draw from your extra usage, not your plan limits.", weeklySdk)).toBe(false)
     expect(isConfirmedWeeklyRefusal("You've hit your org's monthly spend limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You're out of usage credits. /model to switch models.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your organization's monthly usage limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your limit for claude-fable-5-1", weeklySdk)).toBe(false)
     for (const mixed of [
       "You've hit your weekly limit; you've hit your session limit",
       "You've hit your session limit; you've hit your weekly limit",
       "You've hit your weekly limit; you've hit your monthly limit",
       "You've hit your weekly limit; you've reached your Claude Opus 4.6 limit",
+      "You've hit your weekly limit; you've hit your organization's monthly usage limit",
+      "You've hit your weekly limit; You're out of usage credits. /model to switch models.",
+      "You've hit your weekly opus limit",
     ]) {
       expect(isConfirmedWeeklyRefusal(mixed, [])).toBe(false)
       expect(isConfirmedWeeklyRefusal(mixed, weeklySdk)).toBe(false)

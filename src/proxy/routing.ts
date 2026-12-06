@@ -353,6 +353,13 @@ export class ProfileExhaustion {
     this.marks.delete(id)
   }
 
+  /** Drop weekly-recovery provenance from a live profile-wide mark without lifting the bench. */
+  clearWeeklyProvenance(id: string): void {
+    const existing = this.get(id)
+    if (!existing || (!existing.confirmedWeekly && existing.weeklyUsageAt === undefined)) return
+    this.marks.set(id, { until: existing.until, reason: existing.reason })
+  }
+
   forgetModel(id: string, family: ClaudeModelFamily): void {
     const families = this.modelMarks.get(id)
     families?.delete(family)

@@ -76,6 +76,8 @@ let failingDirs = new Set<string>()
 let failingRateLimitEvents = new Map<string, Record<string, unknown>[]>()
 // Accounts that refuse only one model: dir fragment -> SDK model substring.
 let failingModelDirs = new Map<string, string>()
+let failingModelGate: Promise<void> | null = null
+let onFailingModelEntered: (() => void) | null = null
 // Accounts that fail only AFTER streaming some content — the error frame then
 // lands behind message_start, where the sniffer must not touch it.
 let failAfterContentDirs = new Set<string>()
@@ -237,6 +239,8 @@ installSdkMock(() => ({
         }
         const sdkModel = String(params.options?.model ?? "")
         if ([...failingModelDirs].some(([f, model]) => dir.includes(f) && sdkModel.includes(model))) {
+          onFailingModelEntered?.()
+          if (failingModelGate) await failingModelGate
           throw new Error(failureMessage)
         }
         if ([...failAfterContentDirs].some((f) => dir.includes(f))) {
@@ -527,6 +531,8 @@ beforeEach(() => {
   failingRateLimitEvents = new Map()
   failAfterContentDirs = new Set()
   failingModelDirs = new Map()
+  failingModelGate = null
+  onFailingModelEntered = null
   preludePingDirs = new Set()
   preludePingSucceedDirs = new Set()
   preludeHeartbeatDirs = new Map()
@@ -3356,6 +3362,98 @@ describe("priority cooldown resolution", () => {
       if (previousExtraUsage === undefined) delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
       else process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = previousExtraUsage
       await proxy6.closeBackend?.()
+    }
+
+    // 7a. Contradictory usage-credit and organization monthly-usage refusals do not confirm
+    //     weekly provenance even when the attempt emits a rejected seven_day SDK event.
+    for (const msg of [
+      "You're out of usage credits. /model to switch models.",
+      "You've hit your organization's monthly usage limit",
+    ]) {
+      rateLimitStore.clear()
+      resetOAuthUsageCache()
+      failingDirs.clear()
+      failingRateLimitEvents.clear()
+      failingModelDirs.clear()
+      weeklyUtil = 1
+      readingAt = Math.max(readingAt + 100, Date.now())
+      const proxy7a = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+      try {
+        failingRateLimitEvents.set("prof-work", [
+          { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: Math.floor(resetsAt / 1000) },
+        ])
+        failureMessage = msg
+        failingDirs.add("prof-work")
+        expect((await post(proxy7a.app, {}, `contradictory: ${msg}`)).status).toBe(200)
+        await Bun.sleep(20)
+        expect(await exhaustedMarks(proxy7a.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+        rateLimitStore.clearBuckets("work", ["seven_day"])
+        weeklyUtil = 0.58
+        readingAt = Math.max(readingAt + 10, Date.now() + 1)
+        await proxy7a.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+        expect(await exhaustedMarks(proxy7a.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+      } finally {
+        await proxy7a.closeBackend?.()
+      }
+    }
+
+    // 7b. A subsequent model-only refusal drops existing account-wide weekly provenance immediately
+    //     so later weekly headroom neither unbenches the account nor drops the model bench.
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingRateLimitEvents.clear()
+    failingModelDirs.clear()
+    weeklyUtil = 1
+    fableUtil = 1
+    readingAt = Math.max(readingAt + 100, Date.now())
+    const proxy7b = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+    try {
+      let entered!: () => void
+      let releaseModel!: () => void
+      const modelInFlight = new Promise<void>(resolve => { entered = resolve })
+      failingModelGate = new Promise<void>(resolve => { releaseModel = resolve })
+      onFailingModelEntered = entered
+      failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+      failingModelDirs.set("prof-work", "fable")
+      const fableReq = postMessages(proxy7b.app, { model: "claude-fable-5-2", content: "in-flight fable refusal", stream: false })
+      await modelInFlight
+
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+      }, readingAt)
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await postMessages(proxy7b.app, { model: "claude-opus-4-1", content: "confirmed weekly while fable in flight", stream: false })).status).toBe(200)
+      await Bun.sleep(20)
+      expect(await exhaustedMarks(proxy7b.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      // Even before any later quota read sees seven_day=100%, release the model-only refusal
+      // while OAuth weeklyUtil is already 0.58 so refinement cannot save the account bench if
+      // weekly provenance wasn't stripped immediately on the model-only path.
+      rateLimitStore.clearBuckets("work", ["seven_day"])
+      weeklyUtil = 0.58
+      readingAt = Math.max(readingAt + 10, Date.now() + 1)
+      failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+      releaseModel()
+      expect((await fableReq).status).toBe(200)
+      await Bun.sleep(20)
+
+      await proxy7b.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      const healthBody = await (await proxy7b.app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+        exhausted: Array<{ id: string; reason: string; until: number }>
+        exhaustedModels: Array<{ id: string; modelFamily: string; until: number }>
+      }
+      expect(healthBody.exhausted).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+      expect(healthBody.exhaustedModels).toEqual([expect.objectContaining({ id: "work", modelFamily: "fable", until: fableReset })])
+    } finally {
+      failingModelGate = null
+      onFailingModelEntered = null
+      await proxy7b.closeBackend?.()
     }
   }, 20_000)
 

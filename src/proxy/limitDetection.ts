@@ -338,7 +338,9 @@ export interface AttemptRateLimitSignal {
 }
 
 const NON_WEEKLY_REFUSAL_WORDING =
-  /(?:(?:out of|draw from|draws from)(?: your)? extra usage|extra usage is required|\boverage\b|\bspend limit\b)/i
+  /(?:(?:out of|draw from|draws from)(?: your)? extra usage|extra usage is required|out of(?: your)? usage credits|\busage credits?\b|\bcredit balance is too low\b|\binsufficient (?:credit|funds|balance)\b|\boverage\b|\bspend limit\b|\busage limit is set to \$\d|\blimit(?: reached)? for (?:claude[- ]?)?(?:fable|mythos|opus|sonnet|haiku)\b)/i
+const ANY_LIMIT_CLAUSE =
+  /(?:hit your ((?:[\w'’.-]+ ){0,8})|reached your ((?:[\w'’.-]+ ){0,8}))limit/gi
 
 /**
  * Whether the current refusal itself directly confirms an included account-wide
@@ -358,18 +360,15 @@ export function isConfirmedWeeklyRefusal(
   }
   if (NON_WEEKLY_REFUSAL_WORDING.test(message)) return false
   let sawWeeklyWording = false
-  const matcher = new RegExp(LIMIT_WORDING.source, "gi")
+  const matcher = new RegExp(ANY_LIMIT_CLAUSE.source, "gi")
   for (const match of message.matchAll(matcher)) {
     const tierBanner = match[2] !== undefined
     if (tierBanner) return false
     const words = (match[1] ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)
-    const model = words.find(w => MODEL_BUCKETS[w])
-    const qualifierWord = words.find(w => QUALIFIER_BUCKETS[w])
-    const bucket = model ? MODEL_BUCKETS[model]! : qualifierWord ? QUALIFIER_BUCKETS[qualifierWord]! : null
-    if (bucket !== null) {
-      if (bucket !== "seven_day") return false
+    if (words.length === 0) continue
+    if (words.length === 1 && QUALIFIER_BUCKETS[words[0]!] === "seven_day") {
       sawWeeklyWording = true
-    } else if (words.length > 0) {
+    } else {
       return false
     }
   }
