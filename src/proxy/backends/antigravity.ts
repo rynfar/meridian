@@ -46,6 +46,13 @@ async function readBody(request: Request): Promise<unknown> {
   } finally { reader.releaseLock() }
 }
 
+/** Milliseconds a streaming response may wait for agy's first validated deliverable output before committing to HTTP 200 (0 disables; capped at 90_000). */
+export function agStreamHoldMs(): number {
+  const raw = process.env.MERIDIAN_AGY_STREAM_HOLD_MS?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return 45_000
+  const value = Number(raw)
+  return Number.isSafeInteger(value) ? Math.min(value, 90_000) : 45_000
+}
 export function createAntigravityServer(config: ProxyConfig, runtime = new AntigravityRuntime({ ...config.antigravity, maxConcurrent: config.antigravity?.maxConcurrent ?? config.maxConcurrent })): ProxyServer & { closeBackend(): Promise<void>; providerStatus(): Promise<ProviderUsage> } {
   if (config.profiles?.length || config.defaultProfile) throw new Error("Antigravity does not support Claude profile configuration")
   const responses = new AgResponseStore(undefined, undefined, runtime.state)
@@ -162,13 +169,20 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     if (request.signal.aborted) cancel()
     const started = Date.now()
     const id = "msg_agy_" + randomUUID().replaceAll("-", "")
-    async function consume(emit?: (event: string, value: unknown) => void) {
+    async function consume(emit?: (event: string, value: unknown) => void, commitStream?: () => Promise<void>) {
       const content: AgBlock[] = []
       const spend = { input: 0, output: 0, cache: 0 }
       let status = 200
       let failure: string | undefined
       let textOpen = false
       let emittedTool = false
+      let committedStream = false
+      const ensureCommitted = async () => {
+        if (!committedStream) {
+          committedStream = true
+          if (commitStream) await commitStream()
+        }
+      }
       let reason: "end_turn" | "tool_use" | "stop_sequence" = "end_turn"
       const stops = new AgTextStops(body.stop_sequences ?? [])
       const base = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
@@ -181,7 +195,6 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         if (tail?.type === "text") tail.text += text
         emit?.("content_block_delta", { type: "content_block_delta", index: content.length - 1, delta: { type: "text_delta", text: text } })
       }
-      emit?.("message_start", { type: "message_start", message: base })
       try {
         while (true) {
           const event = await run.queue.next()
@@ -195,19 +208,23 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
             if (forcedAgTool(body)) continue
             if (body.output_config?.format && body.stop_sequences?.some(stop => event.text.includes(stop))) throw new AntigravityError("A stop sequence occurs inside the structured result; truncation would violate the requested JSON schema", 422)
             const text = stops.push(event.text)
-            if (text) emitText(text)
+            if (text) {
+              await ensureCommitted()
+              emitText(text)
+            }
             if (!stops.matched) continue
             reason = "stop_sequence"
             await run.stopAtSequence()
-          } else {
-            const tail = stops.flush()
-            if (tail) emitText(tail)
+            break
           }
-          if (textOpen) { emit?.("content_block_stop", { type: "content_block_stop", index: content.length - 1 }); textOpen = false }
           if (event.kind === "tool") {
-            emittedTool = true
             const calls = await run.toolBatch(event.call)
             for (const call of calls) if (body.tool_choice?.type === "none" || (body.tool_choice?.type === "tool" && body.tool_choice.name !== call.name)) throw new AntigravityError("Antigravity requested a tool excluded by tool_choice", 502, "api_error")
+            await ensureCommitted()
+            const tail = stops.flush()
+            if (tail) emitText(tail)
+            if (textOpen) { emit?.("content_block_stop", { type: "content_block_stop", index: content.length - 1 }); textOpen = false }
+            emittedTool = true
             const firstIndex = content.length
             content.push(...calls)
             run.markDelivered(calls)
@@ -221,20 +238,36 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
               completedAnswers.put(body, scope, { ...base, content: output, stop_reason: reason, stop_sequence: null, usage: run.latestUsage ?? base.usage }, requestId)
             }
             for (const [offset, call] of calls.entries()) {
-            const index = firstIndex + offset
-            emit?.("content_block_start", { type: "content_block_start", index, content_block: { ...call, input: {} } })
-            emit?.("content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } })
-            emit?.("content_block_stop", { type: "content_block_stop", index })
+              const index = firstIndex + offset
+              emit?.("content_block_start", { type: "content_block_start", index, content_block: { ...call, input: {} } })
+              emit?.("content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } })
+              emit?.("content_block_stop", { type: "content_block_stop", index })
             }
+            break
           }
           break
         }
-        if (forcedAgTool(body) && reason !== "tool_use") throw new AntigravityError("Antigravity completed without the required tool call", 502, "api_error")
-        if (reason === "end_turn") { run.history = [...run.history, { role: "assistant", content }]; run.rememberCompleted() }
-        if (!emittedTool) await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage: run.latestUsage ?? base.usage }, request.signal)
+        if (!emittedTool) {
+          if (forcedAgTool(body) && reason !== "tool_use") throw new AntigravityError("Antigravity completed without the required tool call", 502, "api_error")
+          if (reason === "end_turn") {
+            const tail = stops.flush()
+            if (tail) {
+              await ensureCommitted()
+              emitText(tail)
+            }
+          }
+          if (textOpen) { emit?.("content_block_stop", { type: "content_block_stop", index: content.length - 1 }); textOpen = false }
+          await ensureCommitted()
+          if (reason === "end_turn") { run.history = [...run.history, { role: "assistant", content }]; run.rememberCompleted() }
+          await runtime.plugins.observe("onResponse", { ...base, content, stop_reason: reason, usage: run.latestUsage ?? base.usage }, request.signal)
+          const answer = { ...base, content, stop_reason: reason, stop_sequence: stops.matched ?? null, usage: run.latestUsage ?? base.usage }
+          const textContent = content.filter(block => block.type === "text")
+          if (canSaveAnswer && textContent.length === content.length) completedAnswers.put(body, scope, { ...answer, content: textContent }, requestId)
+          emit?.("message_delta", { type: "message_delta", delta: { stop_reason: reason, stop_sequence: stops.matched ?? null }, usage: answer.usage })
+          emit?.("message_stop", { type: "message_stop" })
+          return answer
+        }
         const answer = { ...base, content, stop_reason: reason, stop_sequence: stops.matched ?? null, usage: run.latestUsage ?? base.usage }
-        const textContent = content.filter(block => block.type === "text")
-        if (canSaveAnswer && !emittedTool && textContent.length === content.length) completedAnswers.put(body, scope, { ...answer, content: textContent }, requestId)
         emit?.("message_delta", { type: "message_delta", delta: { stop_reason: reason, stop_sequence: stops.matched ?? null }, usage: answer.usage })
         emit?.("message_stop", { type: "message_stop" })
         return answer
@@ -268,20 +301,61 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       }
     }
     if (!body.stream) return Response.json(await consume(), { headers: adaptationHeaders })
+    // Hold the 200 until agy's first validated deliverable output (or MERIDIAN_AGY_STREAM_HOLD_MS) so a
+    // failure before any output (quota, auth, denied, validation, lost process) is returned as a real
+    // HTTP status. Gateways only fail over and pause accounts on the status code; an error
+    // event inside an already-committed 200 stream reaches the client instead.
+    const holdMs = agStreamHoldMs()
+    const pending: [string, unknown][] = []
+    let live: ((event: string, value: unknown) => void) | undefined
+    let decide!: (outcome: { error?: unknown }) => void
+    const decision = new Promise<{ error?: unknown }>(resolve => { decide = resolve })
+    let committed = holdMs === 0
+    const commit = () => { if (!committed) { committed = true; decide({}) } }
+    if (committed) decide({})
+    const holdTimer = committed ? undefined : setTimeout(commit, holdMs)
+    holdTimer?.unref?.()
+    let goLive!: () => void
+    const liveReady = new Promise<void>(resolve => { goLive = resolve })
     let cancelled = false
+    let streamClosed = false
+    const relay = (event: string, value: unknown) => {
+      if (streamClosed || cancelled) return
+      if (live) return live(event, value)
+      pending.push([event, value])
+    }
+    const formatStreamError = (error: unknown) => ({
+      type: "error",
+      error: {
+        type: error instanceof AntigravityError ? error.type : "api_error",
+        message: String(error instanceof Error ? error.message : error),
+        retry_after: error instanceof AntigravityError ? error.retryAfter : undefined,
+      },
+    })
+    const consumed = consume(relay, async () => { commit(); await liveReady }).then(() => { commit() }, error => {
+      if (!committed) { committed = true; decide({ error }); return }
+      try { relay("error", formatStreamError(error)) }
+      catch (emitError) { run.abort(emitError instanceof Error ? emitError : new Error(String(emitError))) }
+    })
+    const outcome = await decision
+    clearTimeout(holdTimer)
+    if (outcome.error !== undefined) throw outcome.error
+    const baseMessage = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
     const encoder = new TextEncoder()
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const emit = (event: string, value: unknown) => {
-          if (cancelled) return
+          if (cancelled || streamClosed) return
           if ((controller.desiredSize ?? 0) <= 0) {
             cancelled = true
+            streamClosed = true
             const error = new AntigravityError("Streaming client is not reading; response buffer exceeded 1 MiB", 499, "api_error")
             run.abort(error); controller.error(error); throw error
           }
           const frame = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`)
           if (frame.byteLength > (controller.desiredSize ?? 0)) {
             cancelled = true
+            streamClosed = true
             const error = new AntigravityError("Streaming response exceeded its buffer budget", 502, "api_error")
             run.abort(error); controller.error(error); throw error
           }
@@ -289,11 +363,26 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         }
         const heartbeat = setInterval(() => { try { emit("ping", { type: "ping" }) } catch (error) { run.abort(error instanceof Error ? error : new Error(String(error))) } }, 10000)
         heartbeat.unref()
-        void consume(emit).catch(error => {
-          emit("error", { type: "error", error: { type: error instanceof AntigravityError ? error.type : "api_error", message: String(error instanceof Error ? error.message : error), retry_after: error instanceof AntigravityError ? error.retryAfter : undefined } })
-        }).finally(() => { clearInterval(heartbeat); if (!cancelled) controller.close() })
+        try {
+          emit("message_start", { type: "message_start", message: baseMessage })
+          for (const [event, value] of pending.splice(0)) emit(event, value)
+        } catch (error) {
+          run.abort(error instanceof Error ? error : new Error(String(error)))
+        }
+        live = emit
+        goLive()
+        void consumed.finally(() => {
+          clearInterval(heartbeat)
+          if (!cancelled && !streamClosed) {
+            streamClosed = true
+            try { controller.close() }
+            catch (error) { run.abort(error instanceof Error ? error : new Error(String(error))) }
+          }
+        }).catch(error => {
+          run.abort(error instanceof Error ? error : new Error(String(error)))
+        })
       },
-      cancel() { cancelled = true; cancel() },
+      cancel() { cancelled = true; streamClosed = true; cancel() },
     }, { highWaterMark: 1024 * 1024, size: chunk => chunk?.byteLength ?? 0 })
     return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-accel-buffering": "no", ...adaptationHeaders } })
   }

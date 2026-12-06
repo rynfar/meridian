@@ -206,6 +206,15 @@ and reports zeros if no parent call reports in that turn. `/telemetry/*`,
 `onTelemetry`, and totals still sum every emitted model-call usage frame consumed
 by the request plus emitted history priming (#1652).
 
+Streaming Antigravity Messages responses (and foreground OpenAI translations)
+hold committing HTTP `200 text/event-stream` until the first validated
+deliverable output or `MERIDIAN_AGY_STREAM_HOLD_MS` (default `45000`, capped at
+`90000`, `0` disables; invalid or whitespace-only values fall back to default) so
+pre-output failures return real HTTP status codes and `Retry-After` instead of
+`200` + SSE `event: error`. Usage events, discarded forced-tool text, and
+pre-validation errors never commit the stream; failures after commit or hold
+timeout continue to emit SSE `event: error` (#1073).
+
 The owner approved #1281's corrected full reachability contract on 2026-10-05.
 Claude/combined health adds aggregate `upstream.claude` observations without raw
 errors or account identities. The state is local and ephemeral; configured-egress

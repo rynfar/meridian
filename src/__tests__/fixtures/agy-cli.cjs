@@ -96,6 +96,15 @@ async function main(inputPrompt) {
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
   emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
+  if (prompt.includes('USAGE_THEN_RATE_LIMIT')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 50, output_tokens: 0, cache_read_tokens: 0 } } })
+    return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
+  }
+  if (prompt.includes('SLOW_RATE_LIMIT')) {
+    await new Promise(resolve => setTimeout(resolve, 120))
+    return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
+  }
+  if (prompt.includes('EMPTY_SUCCESS')) return emit({ event: 'result', result: { status: 'SUCCESS' } })
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
