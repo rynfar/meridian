@@ -337,6 +337,9 @@ export interface AttemptRateLimitSignal {
   utilization?: number
 }
 
+const NON_WEEKLY_REFUSAL_WORDING =
+  /(?:(?:out of|draw from|draws from)(?: your)? extra usage|extra usage is required|\boverage\b|\bspend limit\b)/i
+
 /**
  * Whether the current refusal itself directly confirms an included account-wide
  * `seven_day` limit, using only this attempt's error wording and SDK
@@ -353,8 +356,22 @@ export function isConfirmedWeeklyRefusal(
     if (entry.rateLimitType === "seven_day") sawWeeklyRejected = true
     else return false
   }
-  const wording = parseLimitWording(message)
-  if (wording.bucket !== null) return wording.bucket === "seven_day" && !wording.tierBanner
-  if (wording.qualifier !== null) return false
-  return sawWeeklyRejected
+  if (NON_WEEKLY_REFUSAL_WORDING.test(message)) return false
+  let sawWeeklyWording = false
+  const matcher = new RegExp(LIMIT_WORDING.source, "gi")
+  for (const match of message.matchAll(matcher)) {
+    const tierBanner = match[2] !== undefined
+    if (tierBanner) return false
+    const words = (match[1] ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const model = words.find(w => MODEL_BUCKETS[w])
+    const qualifierWord = words.find(w => QUALIFIER_BUCKETS[w])
+    const bucket = model ? MODEL_BUCKETS[model]! : qualifierWord ? QUALIFIER_BUCKETS[qualifierWord]! : null
+    if (bucket !== null) {
+      if (bucket !== "seven_day") return false
+      sawWeeklyWording = true
+    } else if (words.length > 0) {
+      return false
+    }
+  }
+  return sawWeeklyWording || sawWeeklyRejected
 }

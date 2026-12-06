@@ -248,6 +248,19 @@ describe("isConfirmedWeeklyRefusal", () => {
     expect(isConfirmedWeeklyRefusal(LIVE_SESSION_LIMIT, weeklySdk)).toBe(false)
     expect(isConfirmedWeeklyRefusal("You've hit your Fable limit", weeklySdk)).toBe(false)
     expect(isConfirmedWeeklyRefusal("You've hit your monthly limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You\u2019re out of extra usage.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("Third-party apps now draw from your extra usage, not your plan limits.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your org's monthly spend limit", weeklySdk)).toBe(false)
+    for (const mixed of [
+      "You've hit your weekly limit; you've hit your session limit",
+      "You've hit your session limit; you've hit your weekly limit",
+      "You've hit your weekly limit; you've hit your monthly limit",
+      "You've hit your weekly limit; you've reached your Claude Opus 4.6 limit",
+    ]) {
+      expect(isConfirmedWeeklyRefusal(mixed, [])).toBe(false)
+      expect(isConfirmedWeeklyRefusal(mixed, weeklySdk)).toBe(false)
+    }
   })
 
   it("rejects contradicting current-attempt SDK rejections even when wording says weekly", () => {
