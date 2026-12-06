@@ -1227,3 +1227,65 @@ describe("MERIDIAN_USAGE_CACHE_TTL_MS", () => {
     expect(getCalls()).toBe(2)
   })
 })
+
+describe("read-start fetchedAt watermark", () => {
+  beforeEach(() => {
+    resetOAuthUsageCache()
+  })
+
+  afterEach(() => {
+    setSystemTime()
+  })
+
+  test("stamps snapshot.fetchedAt when the upstream fetch starts rather than when it parses", async () => {
+    const start = 1_800_000_000_000
+    setSystemTime(start)
+    let entered!: () => void
+    let release!: () => void
+    const inFlight = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const fetchImpl: FetchLike = async () => {
+      entered()
+      await gate
+      return new Response(JSON.stringify(SAMPLE_RESPONSE), { status: 200 })
+    }
+    const store = makeStore("t")
+    const pending = fetchOAuthUsage({ force: true, store, fetchImpl, profileId: "watermark-start" })
+    await inFlight
+    const midFlight = start + 2_500
+    setSystemTime(midFlight)
+    release()
+    const snapshot = await pending
+    expect(snapshot).not.toBeNull()
+    expect(snapshot!.fetchedAt).toBe(start)
+    expect(snapshot!.fetchedAt).toBeLessThan(midFlight)
+  })
+
+  test("stamps snapshot.fetchedAt at the retry dispatch after a 401 refresh", async () => {
+    const start = 1_800_000_100_000
+    let now = start
+    setSystemTime(now)
+    let call = 0
+    const store: CredentialStore = {
+      async read() { return { claudeAiOauth: { accessToken: call === 0 ? "expired" : "fresh", refreshToken: "rt", expiresAt: now + 3_600_000 } } },
+      async write() { return true },
+    }
+    const refreshImpl = async () => {
+      now = start + 1_200
+      setSystemTime(now)
+      return true
+    }
+    const fetchImpl: FetchLike = async () => {
+      call++
+      if (call === 1) return new Response("unauthorized", { status: 401 })
+      const dispatchedAt = now
+      now = dispatchedAt + 3_000
+      setSystemTime(now)
+      return new Response(JSON.stringify(SAMPLE_RESPONSE), { status: 200 })
+    }
+    const snapshot = await fetchOAuthUsage({ force: true, store, refreshImpl, fetchImpl, profileId: "watermark-401" })
+    expect(snapshot).not.toBeNull()
+    expect(snapshot!.fetchedAt).toBe(start + 1_200)
+    expect(snapshot!.fetchedAt).toBeLessThan(now)
+  })
+})

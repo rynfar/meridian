@@ -3463,6 +3463,119 @@ describe("priority cooldown resolution", () => {
     }
   }, 45_000)
 
+  it("does not clear a newer seven_day rejection when an in-flight OAuth usage read finishes afterward", async () => {
+    const resetsAt = Date.now() + 3 * 24 * 60 * 60_000
+    const fiveHourReset = Date.now() + 4 * 60 * 60_000
+    const root = mkdtempSync(join(tmpdir(), "meridian-in-flight-quota-"))
+    const workDir = join(root, "prof-work")
+    const personalDir = join(root, "prof-personal")
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(personalDir, { recursive: true })
+    const credPayload = (accessToken: string) => JSON.stringify({
+      claudeAiOauth: { accessToken, refreshToken: "fake-refresh", expiresAt: Date.now() + 3_600_000, subscriptionType: "max" },
+    })
+    writeFileSync(join(workDir, ".credentials.json"), credPayload("fake-work-token"))
+    writeFileSync(join(personalDir, ".credentials.json"), credPayload("fake-personal-token"))
+
+    const tokens = await import("../proxy/tokenRefresh")
+    tokens.setCredentialStorePlatformForTests("linux")
+    const storeOverride = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options =>
+      createOwnedCredentialStore(root, options?.claudeConfigDir ?? join(root, "prof-default")),
+    )
+    const previousFetch = globalThis.fetch
+
+    let fetchPhase: "exhausted" | "gated" | "fresh" = "exhausted"
+    let enteredGated!: () => void
+    let releaseGated!: () => void
+    const gatedEntered = new Promise<void>(resolve => { enteredGated = resolve })
+    const gatedRelease = new Promise<void>(resolve => { releaseGated = resolve })
+
+    const makeOAuthResponse = (sevenDayPct: number) => Response.json({
+      five_hour: { utilization: 20, resets_at: new Date(fiveHourReset).toISOString() },
+      seven_day: { utilization: sevenDayPct, resets_at: new Date(resetsAt).toISOString() },
+    })
+
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      if (url.includes("api.anthropic.com/api/oauth/usage")) {
+        if (fetchPhase === "exhausted") return makeOAuthResponse(100)
+        if (fetchPhase === "gated") {
+          enteredGated()
+          await gatedRelease
+          return makeOAuthResponse(45)
+        }
+        return makeOAuthResponse(45)
+      }
+      return previousFetch(input, init)
+    }, { preconnect: previousFetch.preconnect })
+
+    __setFetchOAuthUsageOverride(null)
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    failingDirs.clear()
+    failingRateLimitEvents.clear()
+
+    const proxy = createProxyServer({
+      port: 0,
+      host: "127.0.0.1",
+      profiles: [
+        { id: "work", claudeConfigDir: workDir },
+        { id: "personal", claudeConfigDir: personalDir },
+      ],
+      defaultProfile: "work",
+    })
+
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+      })
+      failureMessage = "You've hit your weekly limit"
+      failingDirs.add("prof-work")
+      expect((await post(proxy.app, {}, "confirm weekly bench with real read")).status).toBe(200)
+      await Bun.sleep(30)
+      expect(await exhaustedMarks(proxy.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+
+      await Bun.sleep(15)
+      resetOAuthUsageCache()
+      fetchPhase = "gated"
+      const inFlightQuota = proxy.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      await gatedEntered
+
+      await Bun.sleep(15)
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt,
+      })
+      releaseGated()
+      expect((await inFlightQuota).status).toBe(200)
+
+      expect(await exhaustedMarks(proxy.app)).toEqual([{ id: "work", reason: "rate_limit_error", until: resetsAt }])
+      expect(rateLimitStore.getAll("work").some(e => e.rateLimitType === "seven_day" && e.status === "rejected")).toBe(true)
+
+      fetchPhase = "fresh"
+      resetOAuthUsageCache()
+      await Bun.sleep(15)
+      expect((await proxy.app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))).status).toBe(200)
+
+      expect(await exhaustedMarks(proxy.app)).toEqual([])
+      expect(rateLimitStore.getAll("work").filter(e => e.rateLimitType === "seven_day" && e.status === "rejected")).toEqual([])
+    } finally {
+      releaseGated()
+      globalThis.fetch = previousFetch
+      storeOverride.mockRestore()
+      __setFetchOAuthUsageOverride(async () => null)
+      tokens.setCredentialStorePlatformForTests(null)
+      resetOAuthUsageCache()
+      rmSync(root, { recursive: true, force: true })
+      await proxy.closeBackend?.()
+    }
+  }, 20_000)
+
   it("clamps the synchronous mark to the 6-hour cap even when the profile's own reset is far beyond it", async () => {
     const farReset = Date.now() + 12 * 60 * 60_000 // 12h out — beyond the 6h cap
     rateLimitStore.record("work", {

@@ -301,8 +301,10 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   included `seven_day` refusal wording or a `seven_day` SDK `rate_limit_event`
   rejection on that same attempt, with no contradicting non-weekly wording or
   SDK rejection) and an exhausted weekly OAuth window records weekly-recovery
-  provenance and can be lifted when a newer local quota read shows that same
-  window below 100%, even if its reset time stays the same. Independent SDK
+  provenance and can be lifted when a newer local quota read (ordered by when
+  the upstream read started, `fetchedAt` captured before dispatch) shows that same
+  window below 100%, even if its reset time stays the same, so an in-flight read
+  cannot clear a newer rejection. Independent SDK
   `overageStatus: "rejected"` does not block recovery of that confirmed
   included-weekly bench, while SDK overage metadata and per-model benches
   (such as `seven_day_fable`) are preserved. Ambiguous, non-weekly, or overage
