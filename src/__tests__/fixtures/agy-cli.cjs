@@ -19,11 +19,14 @@ async function main(inputPrompt) {
   nativePrompts.push(prompt)
   if (inputPrompt !== undefined && process.env.AGY_FIXTURE_CONTEXT_LOG) {
     contextFrameIndex = (nativePrompts.length - 1) * 2
-    if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'no-marker') {
+    const primingMode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
+    const skipMarker = primingMode === 'no-marker' ||
+      (primingMode === 'live-input-tool-no-marker' && prompt.startsWith('Request loading step.'))
+    if (!skipMarker) {
       emit({ event: 'step_update', step_update: { step_type: 'user_input', step_index: contextFrameIndex } })
     }
     appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt }) + '\n')
-    if (prompt.startsWith('History loading step.')) {
+    if (/^(History|Contract|Request) loading step\./.test(prompt)) {
       const result = spawnSync(process.execPath, ['policy.cjs'], {
         input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
         encoding: 'utf8',
@@ -33,6 +36,9 @@ async function main(inputPrompt) {
       if (mode === 'tool-frame') {
         emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup' } })
       }
+      // agy 1.5.13 lets the model attempt a tool on a live request part; the hook denies it and the result lists the denial.
+      const deniedEarly = (mode === 'live-input-tool' || mode === 'live-input-tool-no-marker') && /^(Contract|Request) loading step\./.test(prompt)
+      if (deniedEarly) emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'call_mcp_tool', state: 'ACTIVE' } })
       if (mode === 'rpc') {
         const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
         const response = await fetch(config.mcpServers.meridian_client.serverUrl, {
@@ -46,7 +52,7 @@ async function main(inputPrompt) {
       }
       if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1 } } })
-      return emit({ event: 'result', result: { status: 'SUCCESS' } })
+      return emit({ event: 'result', result: { status: 'SUCCESS', ...(deniedEarly ? { denied_actions: [{ action: 'call_mcp_tool' }] } : {}) } })
     }
     if (prompt.startsWith('The earlier input steps')) {
       emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })

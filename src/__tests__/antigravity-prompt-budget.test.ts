@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test"
-import { AG_MAX_PROMPT_BYTES, AntigravityError, agPromptByteLimit, parseAgRequest, renderAgPrompt, renderAgPromptWithinLimit } from "../proxy/backends/antigravityProtocol"
+import { AG_MAX_PROMPT_BYTES, AntigravityError, agPromptByteLimit, blocks, markAgAttachmentText, parseAgRequest, renderAgPrompt, renderAgPromptWithinLimit } from "../proxy/backends/antigravityProtocol"
+import { renderAgColdTrim } from "../proxy/backends/antigravityColdTrim"
+import { estimateAgTextTokens } from "../proxy/backends/antigravityTokens"
 
 // agy keeps only about 192,000 bytes of one user input step and silently drops the rest, which is the end of the history:
 // the newest messages and tool results. Past the limit Meridian shrinks the oldest large content itself instead.
@@ -123,6 +125,49 @@ describe("Antigravity prompt byte limit", () => {
     expect(error).toBeInstanceOf(AntigravityError)
     expect(error).toMatchObject({ status: 400, type: "invalid_request_error" })
     expect((error as Error).message).toMatch(/prompt is too long: \d+ bytes > 190000/)
+  })
+
+  it("cold trim keeps the typed request ahead of trailing steering or rejects it, never answering steering alone", () => {
+    const budget = { bytes: 10_000, tokens: 52_000, estimateTokens: estimateAgTextTokens }
+    const withSteering = (question: string) => parseAgRequest({ model: "fixture-model", tools, messages: [
+      { role: "user", content: "Inspect the repo." }, { role: "assistant", content: "OLD_ANSWER " + "o".repeat(20_000) },
+      { role: "user", content: question }, { role: "system", content: "STEERING_NOTE answer briefly" },
+    ] })
+    const kept = renderAgColdTrim(withSteering("TYPED_QUESTION fits"), [], "", budget)
+    expect(kept).toContain("TYPED_QUESTION fits")
+    expect(kept).toContain("STEERING_NOTE")
+    const error = tooLong(() => renderAgColdTrim(withSteering("TYPED_QUESTION " + "q".repeat(30_000)), [], "", budget))
+    expect(error).toBeInstanceOf(AntigravityError)
+    expect((error as Error).message).toStartWith("prompt is too long:")
+  })
+
+  it("cold trim never omits steering that follows the typed request: it keeps it or fails", () => {
+    const budget = { bytes: 4000, tokens: 52_000, estimateTokens: estimateAgTextTokens }
+    const request = parseAgRequest({ model: "fixture-model", tools, messages: [
+      { role: "user", content: "GOAL" }, { role: "assistant", content: "a".repeat(3000) },
+      { role: "system", content: "STEERING_KEEP " + "k".repeat(3000) },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "bash", input: { command: "ls" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+    ] })
+    let prompt: string | undefined
+    try { prompt = renderAgColdTrim(request, [], "", budget) } catch (error) {
+      expect(error).toBeInstanceOf(AntigravityError)
+      expect((error as Error).message).toStartWith("prompt is too long:")
+    }
+    if (prompt !== undefined) expect(prompt).toContain("STEERING_KEEP")
+  })
+
+  it("cold trim treats the typed goal, not a following attachment-only message, as the request it never shrinks", () => {
+    const goal = "GOAL_MARK " + "g".repeat(3000) + " GOAL_TAIL"
+    const request = parseAgRequest({ model: "fixture-model", tools, messages: [
+      { role: "user", content: "OLD" }, { role: "assistant", content: "OLD_ANSWER " + "a".repeat(1500) }, { role: "user", content: goal },
+      { role: "user", content: [{ type: "text", text: "Meridian image attachment (image/png): use view_file to inspect exactly /tmp/a.png" }] },
+    ] })
+    markAgAttachmentText(blocks(request.messages[3]!)[0]!)
+    const budget = { bytes: Buffer.byteLength(renderAgPrompt(request, [])) - 500, tokens: 52_000, estimateTokens: estimateAgTextTokens }
+    const prompt = renderAgColdTrim(request, [], "", budget)
+    expect(prompt).toContain(JSON.stringify(goal))
+    expect(prompt).toContain("Meridian image attachment")
   })
 
   it("shrinks big strings nested in tool_use arguments and keeps keys, shape and other values", () => {

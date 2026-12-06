@@ -486,6 +486,7 @@ export type IndependentRequestCause =
   | "fork-source"
   | "subagent"
   | "headerless-tool-result"
+  | "packed-chat"
   | "no-cache-identity"
 
 /**
@@ -505,6 +506,8 @@ export function independentRequestCause(input: {
   /** The last message carries a tool_result and the request has no session
    *  key, so it is a self-contained round of the client's own tool loop. */
   clientDrivenLoop: boolean
+  /** The authenticated internal hop of an unkeyed Chat Completions request in packed-history mode. */
+  packedChat: boolean
   /** Whether a session key or a conversation fingerprint could be derived.
    *  Image-only and otherwise text-free headerless requests have neither. */
   hasDurableKey: boolean
@@ -516,6 +519,7 @@ export function independentRequestCause(input: {
   if (input.isAuxiliary) return "auxiliary-request"
   if (!input.hasSessionKey && input.forkSource) return "fork-source"
   if (!input.hasSessionKey && input.isSubagent) return "subagent"
+  if (!input.hasSessionKey && input.packedChat) return "packed-chat"
   if (input.clientDrivenLoop) return "headerless-tool-result"
   if (!input.hasDurableKey) return "no-cache-identity"
   return undefined
@@ -963,10 +967,15 @@ function classifyHistory(
   // after a cached message changed, the old SDK session cannot prove it has
   // the intervening history; that case is handled as divergence below.
   if (prefixOverlap > 0 && suffixOverlap === 0 && messages.length <= cached.messageCount) {
-    // Undo delivery sends only the final user message. Everything preceding
-    // it must therefore be covered by the preserved prefix; edited intermediate
-    // turns would otherwise be absent from both the fork and its input (#817).
-    if (prefixOverlap !== messages.length - 1 || messages.at(-1)?.role !== "user") {
+    const replacement = messages.slice(prefixOverlap)
+    // A split turn can be delivered from a positional match. Keep the replay
+    // verdict for split tails after a partial regroup, including the Oh My Pi
+    // background-turn incident covered by lineage-regroup.test.ts.
+    if (
+      replacement.length === 0 ||
+      (!mayRegroup && replacement.length > 1) ||
+      replacement.some(message => message?.role !== "user")
+    ) {
       return {
         type: "diverged", reason: "undo-gap", prefixOverlap,
         mismatch: describeLineageMismatch(cached, messages, incomingHashes),

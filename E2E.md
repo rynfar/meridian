@@ -10,6 +10,18 @@ to finish admitted work while refusing new turns with 503. This qualifies the
 provider/error policy, not Pi's outer automatic retry loop or interactive UI.
 Review all state-root isolation before starting; never target a managed service.
 
+## Zed adapter
+
+Real SDK/model gate for `adapters/zed.ts`: detection by the `Zed/` User-Agent, session identity from `prompt_cache_key`, a streamed tool call forwarded to the client and its `tool` message fed back into the resumed session, the neutral SDK working directory under the config dir, and a title one-shot (same thread id, no agent system prompt) that runs in its own session without disturbing the thread's.
+
+```bash
+npm run build && node scripts/e2e-zed-client.mjs          # dist/, under node
+bun scripts/e2e-zed-client.mjs                             # src/, under bun
+E2E_MODEL=claude-opus-5-5 node scripts/e2e-zed-client.mjs  # a different model
+```
+
+Passes when the final line is `{"pass":true,...}`. Each turn prints its telemetry row: `adapter` must be `zed` throughout; `lineage` is `new` on turn 1, anything but `continuation` on the title one-shot (a different `session`), and `continuation` on turns 2 and 3 (each resumed turn runs as a managed fork with a `session` of its own, so continuity shows as `lineage` plus cache reuse, not as one id); turn 2 must finish with `tool_calls` naming `terminal` with a string `command` and, when present, a numeric `timeout_ms` (the nullable schema is advertised with its type); the continuation reports more than 1000 cached prompt tokens. The proxy instance is isolated (ephemeral port, temp config dir); only the host's Claude credentials are shared.
+
 ## Pi extension (#1408)
 
 Three harnesses use the actual Pi CLI with the extension that
@@ -2194,8 +2206,16 @@ The gate proves ordinary undo uses a real fork, shortened history with edited
 intermediate turns reaches the SDK and the answer in full, and the source stays
 unchanged. A third case removes the adjacent UUID from the stored mapping and
 checks that fresh replay preserves facts after an older known checkpoint.
-It inspects history only through `getSessionMessages()` and isolates
-Meridian configuration/session storage in a temporary directory.
+A Pi arm replaces the turn with a separate reminder and question. It verifies
+both reach the SDK, the revoked suffix stays out, and the answer contains the
+new value. Use `--expect-split-replay` when running this gate on the baseline.
+Set `E2E_OMP_BIN` to the installed Oh My Pi executable and `E2E_OMP_PACKAGE`
+to its package directory for the actual client arm. Run with the Bun version
+required by that client and set `E2E_MODEL=claude-sonnet-5`. The arm branches a
+scratch Oh My Pi session, submits the replacement through its Anthropic
+provider, and checks that its separate reminder and question arrive unchanged.
+Both arms inspect SDK history through `getSessionMessages()` and isolate
+Meridian configuration and session storage in a temporary directory.
 
 **Prerequisite:** Run E4 first (builds a 3+ message session with `e2e-cont-001`).
 
@@ -2221,6 +2241,15 @@ curl -s http://127.0.0.1:3456/v1/messages \
 - Proxy log: `lineage=undo session=<same-id> rollback=<uuid>`
 - `Undo detected` message in proxy stderr
 - Response is valid (not an error)
+
+For an undo immediately after a retained tool result (#1508), run
+`bun scripts/e2e-undo-tool-result.mjs` with Sonnet 5 credentials, then repeat
+with `--stream`. Run the affected-client arm with `E2E_OMP_BIN` and
+`E2E_OMP_PACKAGE` as in the split-turn test and the Bun version required by
+Oh My Pi. The gate uses an actual SDK tool batch and an isolated Oh My Pi
+rewind. It requires exactly one native result for the retained call, the new
+question and answer, and an unchanged source transcript. Add `--expect-replay`
+on the baseline to assert the fresh replay without a native result.
 
 ---
 
@@ -6051,6 +6080,34 @@ leaving 2 requests open 20 s later before the fix and closing 28 ms after it.
 - Live accounts: the gate shows the SDK child's API request closed, not an
   account's usage.
 
+### Native safeguard refusal delivery and explicit model pin
+
+`scripts/e2e-native-refusal.mjs` uses the actual Agent SDK and Claude Code with
+a credential-free loopback Anthropic fixture. On Linux x64 with Claude Code
+2.1.333 and Agent SDK 0.2.141, the fixture's refusal produces the SDK assistant
+row before the result. The three streaming cases verify `refusal` and
+`stop_details` for Messages, `content_filter` for Chat Completions, and an
+incomplete Responses result with `content_filter`. A normal answer still
+finishes with `end_turn`.
+
+The non-streaming `versioned` case verifies that an explicit Opus 5.5 request
+stays on 5.5 through the native retry and surfaces the refusal. The `alias`
+control records the installed CLI's inherited fallback against the local
+fixture. The fixture's alternate-model answer is synthetic; this gate submits
+no requests to Anthropic or to a live coding client.
+
+```sh
+for case in messages chat responses answer versioned alias; do
+  E2E_NATIVE_BIN=/absolute/path/to/claude bun scripts/e2e-native-refusal.mjs --case="$case"
+done
+```
+
+Set `E2E_MERIDIAN_ROOT` to a baseline checkout with its dependencies installed.
+Pass `--expect-legacy` with `--case=messages` before #1513 to require the old
+`max_tokens` ending, or with `--case=versioned` before #1505 to require the
+native model switch. The real-client qualification for #1511 and the original
+macOS case in #1461 remain separate evidence.
+
 ## E45: Codex auto-defer
 
 **What it proves:** a Codex request past the auto-defer threshold keeps its
@@ -7023,6 +7080,42 @@ The control reads nothing back and rewrites essentially its whole prompt every
 turn, which is what the loop arm would cost on the bypass. The script exits 0,
 closes its proxy, removes its scratch state directory and the SDK transcripts it
 created (`~/.claude/projects/<scratch-cwd>`), and leaves the port free.
+
+### Concurrent packed first turns
+
+On a local filesystem or tmpfs, point `MERIDIAN_E2E_SCRATCH` at a private
+scratch directory. Run with the installed Claude Code executable:
+
+```bash
+bun scripts/e2e-wire-matrix.mjs --claude="$claude"
+```
+
+The `unkeyed-chat-parallel` row waits for three overlapping, headerless
+Chat Completions requests at a loopback Anthropic fixture. The three chats
+have different prior history but the same last user message. Each must
+receive its own capped tool handoff without publishing a fingerprint. Each
+second round starts a separate derived tool-loop mapping; each third round
+continues it. R1 compares the bytes of the recorded system, tools and
+message prefix after normalizing only moving `cache_control` markers and
+the CLI's string/single-text-block representation. The report contains byte
+counts and matching digests, not request bodies. The first-to-second-round
+transition is a fresh replay and has no prefix claim. No model is called.
+Pass `--source-root=/absolute/path/to/unchanged-main` to repeat the failure
+control with the same harness and the baseline's locked dependencies.
+
+For live acceptance, build the branch and run the same Chat Completions
+fixture against Claude Max with the same scratch setting and production
+Fable model pin, if set:
+
+```bash
+node scripts/e2e-unkeyed-chat.mjs --claude="$claude" --credentials="$credentials_file"
+```
+
+The driver uses private, read-only credential copies and its own loopback
+listener. All first turns must be independent; all three third rounds must
+continue, read at least 90% of the prior prompt and write no more than 10%.
+Keep only lineage and usage as evidence. Do not retry an account that is out
+of usage credits or substitute another model for the acceptance result.
 
 ## E59: Node socket activation and idle exit
 

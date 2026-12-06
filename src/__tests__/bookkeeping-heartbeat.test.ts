@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test"
-import { assertAdmissionHeartbeat, type AdmissionHeartbeat } from "./fixtures/bookkeeping-heartbeat"
+import { assertAdmissionHeartbeat, assertAdmissionNotEarly, type AdmissionHeartbeat } from "./fixtures/bookkeeping-heartbeat"
 
 const responsive: AdmissionHeartbeat = {
   budgetMs: 80,
@@ -43,6 +43,12 @@ it("rejects a long pause even when its total callback count is high", () => {
 it("retains the early-expiry rejection", () => {
   expect(() => assertAdmissionHeartbeat({ ...responsive, elapsedMs: 79.999,
     ticks: [8, 16, 24, 32, 40, 48, 56, 64, 72] })).toThrow("early expiry")
+})
+
+it("measures early expiry independently of process pauses", () => {
+  expect(() => assertAdmissionNotEarly({ budgetMs: 80, elapsedMs: 79.999 })).toThrow("early expiry")
+  expect(() => assertAdmissionNotEarly({ budgetMs: 80, elapsedMs: 80 })).not.toThrow()
+  expect(() => assertAdmissionNotEarly({ budgetMs: 80, elapsedMs: 180 })).not.toThrow()
 })
 
 it("retains the strict 50 ms expiry allowance", () => {

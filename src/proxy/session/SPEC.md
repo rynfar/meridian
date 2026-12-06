@@ -101,6 +101,25 @@ Management*, *Lineage Verification*, *SQLite bookkeeping boundary*, *Transcript
 publication lifetime*, *Session store write cost*, *Lineage hash encoding* and
 *Appended content and transient hooks*.
 
+## Packed chat identity
+
+The trusted internal Chat Completions hop in unkeyed, packed-history mode
+runs as `independent-request:packed-chat`. It neither looks up nor publishes
+fingerprint mappings, including when it recovers tool calls at the SDK turn
+cap. A later request carrying a derived tool-loop key can start a resumable
+lineage. Mapping generation checks for resumable requests and the direct
+Messages fingerprint fallback are unchanged.
+
+## Undo after a retained tool result
+
+In passthrough, undo normally forks at the adjacent SDK UUID. A saved client
+tool-result message has no SDK UUID of its own. When the preceding assistant
+has a UUID and that one retained user message settles its exact tool batch,
+Meridian may fork at the assistant and send the native tool results followed
+by the replacement user input. This keeps the tool outcome without retaining
+the rewound turns. Use fresh replay for missing UUIDs, unsettled batches,
+additional results or a partially regrouped prefix.
+
 ## Interrupted turns
 
 A client that stops a streaming turn after output reached it (Stop, Esc, a
@@ -311,6 +330,16 @@ Kept fsynced: recovery claims, since an unreadable claim would block recovery
 of its generation even after a reboot; `session-gc.json` and the store files;
 and turn locks, whose ownerless recovery fails closed (#1223), so an owner
 record a power loss tore would wedge its conversation for good.
+
+## Split replacement user turns
+
+When a shortened or same-length history preserves a positional prefix, an
+undo can fork at the SDK UUID covering that prefix and submit an all-user
+replacement suffix as one turn. This retains separate Oh My Pi context
+messages alongside the new user prompt. An assistant edit in the suffix or
+an absent adjacent UUID requires a fresh replay. After a partial regroup,
+keep the existing single-message rollback rule. A split replacement in the
+Oh My Pi background-turn incident still replays.
 
 ## Regrouped user messages
 

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'bun:test'
 import { publicAgAddress, fetchAgImage } from '../proxy/backends/antigravityUrl'
 import { agNativeAllowed, agNativeTools } from '../proxy/backends/antigravityNative'
 import { agHookCommand } from '../proxy/backends/antigravityProcess'
-import { estimateAgTokens } from '../proxy/backends/antigravityTokens'
+import { AG_IMAGE_TOKENS, countAgImages, estimateAgTokens } from '../proxy/backends/antigravityTokens'
 import { parseAgRequest } from '../proxy/backends/antigravityProtocol'
 import { agUpstreamSchema, AgSchemaCompiler, agSchemaError } from '../proxy/backends/antigravitySchema'
 import { execFile } from 'node:child_process'
@@ -50,6 +50,18 @@ describe('Antigravity expanded boundaries', () => {
     const count = estimateAgTokens(request)
     expect(count.estimation.excluded_unprocessed_media).toBe(2)
     expect(count.input_tokens).toBeLessThan(1800)
+  })
+  it('counts client images at top level and inside tool results for the per-image surcharge', () => {
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }
+    const request = parseAgRequest({ model: 'fixture', messages: [
+      { role: 'user', content: [image, { type: 'text', text: 'Look' }, image] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call', name: 'read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call', content: [{ type: 'text', text: 'shot' }, image] }] },
+    ] })
+    expect(countAgImages(request.messages)).toBe(3)
+    expect(countAgImages([{ role: 'user', content: 'no images' }])).toBe(0)
+    const withoutImages = estimateAgTokens({ ...request, messages: [{ role: 'user', content: 'Look' }] }).input_tokens
+    expect(estimateAgTokens(request).input_tokens).toBeGreaterThan(withoutImages + 3 * AG_IMAGE_TOKENS)
   })
   it('relaxes only native enum transport while retaining exact client validation', () => {
     const schema = { type: 'object', properties: { count: { type: 'integer', enum: [1, 2] } }, required: ['count'] }
