@@ -220,7 +220,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_STREAM_HOLD_MS` | `45000` | Milliseconds to hold SSE HTTP `200` before first validated output (max `90000`, `0` disables) |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
-| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. `0` disables it. |
+| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. It does not apply to tool results for a live call, which reach agy as MCP replies (see [Warm context and cold replay](#warm-context-and-cold-replay)). `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
 | `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
@@ -705,10 +705,19 @@ and continues, and the final input tells the model that tools are now available.
 An attempt while old history loads still fails the request. Nothing runs before
 the final input in either case. Tool calls, tool results and
 steering are never split: a newest turn whose tool results alone exceed one
-input, steering too large for the final input, an oversized pending
-tool-result batch, structured output, and native browser/subagent grants still
-fail with 400 `prompt is too long`. The split uses
-the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
+input, steering too large for the final input, structured output, and native
+browser/subagent grants still fail with 400 `prompt is too long`. A
+tool-result batch for a live turn is never written as an input step: each
+result travels as an MCP reply of at most the inline MCP limit or as a file
+pointer, so the batch can be larger than one input within the HTTP request size
+limit, estimated context budget, and 32 MiB conversation attachment cap. Meridian
+stages any spilled result and followup files before resolving pending calls and
+charges the batch at its full text against the context budget, so a batch over
+that budget or the attachment cap fails with 400 or 413 before any result
+reaches the model or is marked consumed. When later cold replay uses multi-step
+history loading, oversized completed historical units from such batches are
+shortened to fit one history step with their tool pairs kept intact.
+The split uses the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
 `MERIDIAN_AGY_HISTORY_MAX_STEPS` and context limits; a plan over any of them
 fails before the model starts, and its error lists the sizes of the tool
 definitions, system text, messages and any steering. A single-input cold trim

@@ -365,18 +365,53 @@ describe("Antigravity context budgeting", () => {
     expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
   })
 
-  it("rejects an oversized client tool result before the CLI can receive it", async () => {
-    const { send } = await fixture()
+  it("delivers a client tool result over the input-step token estimate through its MCP reply", async () => {
+    const { send, steps } = await fixture()
     const messages = [text("Run lookup")]
     const first = await send(messages)
     expect(first.status).toBe(200)
     const reply = await first.json() as { content: { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }[] }
     const call = reply.content.find(block => block.type === "tool_use")!
+    const content = "DENSE_HEAD " + "\u6f22".repeat(60000) + " DENSE_TAIL"
+    expect(estimateAgTextTokens(content)).toBeGreaterThan(52000)
     const result = await send([...messages, { role: "assistant", content: reply.content }, {
-      role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "\u6f22".repeat(20000) }],
+      role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }],
     }])
-    expect(result.status).toBe(400)
-    expect(await result.text()).toContain("estimated")
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ content: [{ type: "text", text: content }] })
+    expect(await steps()).toHaveLength(1)
+  })
+
+  it("refuses an over-context-budget large live tool-result batch before delivering or consuming any call", async () => {
+    const { send, steps, runtime } = await fixture()
+    const mcpPath = join(tmpdir(), `agy-context-mcp-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
+    cleanup.push(() => rm(mcpPath, { force: true }))
+    runtime.childEnv.AGY_FIXTURE_MCP_LOG = mcpPath
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const messages = [text("PARALLEL10")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    const reply = await first.json() as { content: { type: "tool_use"; id: string }[] }
+    const calls = reply.content.filter(block => block.type === "tool_use")
+    expect(calls).toHaveLength(10)
+    const run = [...runtime.runs.values()][0]!
+    const payload = (id: string) => `HEAD_${id}\n` + "result line\n".repeat(1750) + `TAIL_${id}`
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: payload(call.id) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    runtime.historyLimits.contextBudget = () => 30_000
+    const refused = await send([...messages, { role: "assistant", content: reply.content }, { role: "user", content: results }])
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+    await run.settled
+    let resolvedMcp = 0
+    try {
+      resolvedMcp = (await readFile(mcpPath, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { result?: boolean }).filter(entry => entry.result).length
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error
+    }
+    expect(resolvedMcp).toBe(0)
+    for (const call of calls) expect(runtime.hasConsumedTool(call.id)).toBe(false)
+    expect(await steps()).toHaveLength(1)
   })
 
   it("splits an oversized delta for a restored CLI process", async () => {

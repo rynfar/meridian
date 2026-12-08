@@ -49,7 +49,17 @@ belong to [`chatgpt-backend`](../chatgpt/SPEC.md).)
   JSON array. Meridian publishes the allow-list before returning a file pointer.
   Concurrent file publications are serialized per run and identical results
   share one staged file. The existing attachment byte cap includes spilled
-  client result and followup files.
+  client result and followup files. A result that a pending live call accepts
+  reaches agy only as that call's MCP reply, within the inline limit or as a
+  file pointer; a `meridian_parallel` batch returns one combined reply under
+  the same rule. So agy's input-step limit does not apply to a live
+  tool-result batch within the HTTP request size limit, the estimated context
+  budget, and the 32 MiB conversation attachment cap. Meridian stages any
+  spilled result and followup files (including a `meridian_parallel` aggregate
+  file) before resolving any pending call, so context-budget or attachment-cap
+  refusals fail atomically before any call is marked consumed or delivered.
+  Replayed history (a lost owner, a retry, a retired warm process) still renders
+  results into stdin under the step guards in *Input and context budgets*.
 - Client setup writes where the client itself reads: Pi's directory is resolved
   by the shared `piAgentDirectory()` (`PI_CODING_AGENT_DIR` with Pi's own `~`
   expansion), the same as `meridian setup --client pi`.
@@ -161,8 +171,12 @@ warm admission estimate includes this prompt text and the native tool catalog,
 but it renders attachments as placeholders, so it is only a pre-check. The
 rendered continuation is checked again before Meridian writes it. When either
 check finds that a continuation would exceed the budget, retire the cached
-process and start a bounded fresh replay in the same request. Do not partially
-resolve an oversized client tool batch.
+process and start a bounded fresh replay in the same request. A live client
+tool-result batch is charged at its full text, with the image surcharge,
+although agy receives it as bounded MCP replies, because agy reads spilled
+files into its context within the same turn. A batch that would exceed the
+context budget returns 400 `prompt is too long` before any of its results
+resolves a pending call; Meridian never resolves part of a batch.
 
 `gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
 because agy reports a 131,072-token window. Other model IDs retain the
@@ -223,10 +237,16 @@ failure at the 0-character tier is returned (the step-cap error when the cap
 caused it, otherwise the final-step size error). A restored process tries the
 single step first and plans the split when that step or its context check
 fails. Tool calls, tool results and system steering are never split, so a
-newest unit whose results alone exceed a step, steering that alone keeps the
-final step too large, and pending tool-result batches still return 400; the
+newest unit whose results alone exceed a step and steering that alone keeps
+the final step too large still return 400; the
 error's size breakdown adds a steering entry when the final step carries
-steering. Cold trim never starts past a complete unit that carries steering
+steering. When multi-step cold replay (opt-in chunked history or default
+lossless split) packs an older completed historical unit that alone exceeds one
+input step—for example, a large parallel tool-result batch accepted live—it
+shortens oversized historical tool results, arguments and text within that unit
+to fit one history loading step while keeping all tool pairs intact; the step
+count limit and newest-unit limits still apply. Cold trim never starts past a
+complete unit that carries steering
 after the current typed request: when keeping it does not fit, cold trim fails
 with `prompt is too long` and the request goes to the split. Structured output and native capability grants are not
 eligible. The plan checks every serialized step, the existing

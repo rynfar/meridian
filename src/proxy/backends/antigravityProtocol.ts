@@ -512,10 +512,10 @@ function omitDeep(value: unknown, cut: (text: string) => string | undefined): un
   if (value && typeof value === "object") { const entries = Object.entries(value).map(([key, item]) => [key, omitDeep(item, cut)] as const); return entries.some(([key, item]) => item !== (value as Record<string, unknown>)[key]) ? Object.fromEntries(entries) : value }
   return value
 }
-type OmitKind = "result" | "use" | "text"
+export type AgOmitKind = "result" | "use" | "text"
 type Loose = { type?: string; text?: string; content?: unknown; input?: Record<string, unknown> }
 /** One message with one kind of content shrunk (tool results, tool_use arguments or text); the same object when nothing qualified. */
-function omitIn(message: AgMessage, kind: OmitKind, keep: number, min: number, protectSteering = false): AgMessage {
+export function omitAgMessage(message: AgMessage, kind: AgOmitKind, keep: number, min: number, protectSteering = false): AgMessage {
   const cut = (text: string) => omitMiddle(text, keep, min)
   const text = (b: Loose): Loose => { const t = typeof b.text === "string" ? cut(b.text) : undefined; return t === undefined ? b : { ...b, text: t } }
   if (typeof message.content === "string") { const t = kind === "text" ? cut(message.content) : undefined; return t === undefined ? message : { ...message, content: t } }
@@ -555,13 +555,13 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
   let excess = Buffer.byteLength(full) - limit + Buffer.byteLength(AG_OMIT_NOTE) + 2
   const render = () => renderAgPrompt({ ...request, messages }, nativeTools, { omitted: true }) + suffix
   const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i)
-  const phases: Array<{ at: number[]; kinds: readonly OmitKind[]; passes: readonly (readonly [number, number])[] }> = [
+  const phases: Array<{ at: number[]; kinds: readonly AgOmitKind[]; passes: readonly (readonly [number, number])[] }> = [
     { at: range(0, current), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },
     { at: range(current + 1, messages.length).filter(at => !newest.has(at)), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },
     { at: [...newest].sort((a, b) => a - b), kinds: ["result", "use"], passes: [[4000, 10000], [1000, 2500]] },
   ]
   for (const { at, kinds, passes } of phases) for (const [keep, min] of passes) for (const kind of kinds) for (const i of at) {
-    const next = omitIn(messages[i]!, kind, keep, min, i > current)
+    const next = omitAgMessage(messages[i]!, kind, keep, min, i > current)
     if (next === messages[i]) continue
     if (!changed) { messages = [...messages]; changed = true }
     excess -= size(messages[i]!) - size(next)

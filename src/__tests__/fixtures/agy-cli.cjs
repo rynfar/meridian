@@ -115,6 +115,7 @@ async function main(inputPrompt) {
   const rpc = async (method, params, retryId) => {
     const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: retryId ?? ++nextId, method, params }) })
     const value = await response.json()
+    if (process.env.AGY_FIXTURE_MCP_LOG && method === 'tools/call') appendFileSync(process.env.AGY_FIXTURE_MCP_LOG, JSON.stringify(value.error ? { error: value.error.message } : { result: true }) + '\n')
     if (value.error) throw new Error(value.error.message)
     return value.result
   }
@@ -214,6 +215,13 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: JSON.stringify(results) } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
+  const batchCount = prompt.match(/BATCH_TOOL(\d+)/)
+  if (batchCount) {
+    const batch = tools.find(tool => tool.name === 'meridian_parallel')
+    const result = await rpc('tools/call', { name: batch.name, arguments: { calls: Array.from({ length: Number(batchCount[1]) }, (_, n) => ({ name: 'lookup', arguments: { key: `probe${n}` } })) } })
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: mcpValue(result) } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
   if (prompt.includes('DELAYED_DONE')) {
     // The DONE frame of the call that requested a tool arrives only after Meridian accepted its result.
     const logResult = result => appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, result: mcpValue(result).slice(0, 20) }) + '\n')
@@ -251,7 +259,7 @@ async function main(inputPrompt) {
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
     // The live-input-tool case checks a tool response that carries no live usage of its own.
     if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'live-input-tool') report(marked ?? [100, 0, 5])
-    const calls = Array.from({ length: prompt.includes('PARALLEL2') ? 2 : 1 }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
+    const calls = Array.from({ length: Number(prompt.match(/PARALLEL(\d+)/)?.[1] ?? 1) }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
     if (prompt.includes('FAIL_CONTINUATION_504')) { setInterval(() => {}, 1000); return }
@@ -267,6 +275,7 @@ async function main(inputPrompt) {
       const followup = JSON.parse(results[0].content[0].text).meridian_client_followup
       answer = JSON.stringify(followup)
     } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + mcpValue(result)).join('|')
+    if (prompt.includes('FOLLOWUP_FILE')) answer += '\n' + JSON.stringify(results.map(mcpFollowupFile))
   }
   if (prompt.includes('NATIVE_SECOND')) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
@@ -299,17 +308,25 @@ function mcpValue(result) {
   if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
   const envelope = JSON.parse(text)
   if (envelope.meridian_client_result_file) {
-    const path = envelope.meridian_client_result_file
-    for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
-      const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
-      if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
-    }
-    const raw = readFileSync(path, 'utf8')
+    const raw = readAllowed(envelope.meridian_client_result_file)
     if (envelope.meridian_client_result_file_encoding !== 'json') return raw
     return JSON.stringify(JSON.parse(raw))
   }
   const value = envelope.meridian_client_result
   return typeof value === 'string' ? value : value.map(b => b.text).join('')
+}
+// The followup a reply moved to a file: null when absent, 'INLINE' when it stayed in the reply.
+function mcpFollowupFile(result) {
+  const envelope = JSON.parse(result.content[0].text)
+  if (envelope.meridian_client_followup_file) return JSON.parse(readAllowed(envelope.meridian_client_followup_file))
+  return envelope.meridian_client_followup ? 'INLINE' : null
+}
+function readAllowed(path) {
+  for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+    const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+    if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
+  }
+  return readFileSync(path, 'utf8')
 }
 async function run() {
   if (!args.includes('--input-format')) return main()

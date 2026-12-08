@@ -1,6 +1,9 @@
 import { z } from "zod"
 import { afterEach, describe, expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
@@ -28,6 +31,30 @@ function fixture(options = {}) {
 const tool = { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
+/** Records every input step the fixture CLI reads from stdin. */
+async function stepLog(runtime: AntigravityRuntime) {
+  const directory = await mkdtemp(join(tmpdir(), "agy-backend-steps-"))
+  closing.push(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, "steps.jsonl")
+  runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
+  return async () => (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { pid: number; prompt: string })
+}
+/** Records every MCP tools/call resolution observed by the fixture CLI. */
+async function mcpLog(runtime: AntigravityRuntime) {
+  const directory = await mkdtemp(join(tmpdir(), "agy-backend-mcp-"))
+  closing.push(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, "mcp.jsonl")
+  runtime.childEnv.AGY_FIXTURE_MCP_LOG = path
+  return async () => {
+    try { return (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { result?: boolean; error?: string }) }
+    catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return []
+      throw error
+    }
+  }
+}
+// About 21 KB per result: ten of them exceed agy's 190,000-byte input step.
+const largeResult = (id: string) => `HEAD_${id}\n` + "result line\n".repeat(1750) + `TAIL_${id}`
 function usageObserver() {
   const metrics: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number }> = []
   const observed: unknown[] = []
@@ -401,15 +428,26 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("delivers parallel calls together and accepts reverse-order results atomically", async () => {
     const { send, runtime } = fixture()
-    const request = initial("PARALLEL2")
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const steps = await stepLog(runtime)
+    const request = initial("PARALLEL10 FOLLOWUP_FILE")
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
-    expect(calls).toHaveLength(2)
-    const results = calls.map((call, index) => ({ type: "tool_result", tool_use_id: call.id, content: `value${index}` })).reverse()
-    const next = { ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: results }] }
+    expect(calls).toHaveLength(10)
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    // Client instructions of the size OpenCode attached in the reported incident.
+    const instructions = { type: "text", text: "INSTRUCTIONS_HEAD\n" + "Follow the repository rules.\n".repeat(1800) + "INSTRUCTIONS_TAIL" }
+    const next = { ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results.reverse(), instructions] }] }
     const answer = await decode(await send(next))
-    expect(answer.content[0]!.text).toBe("value0|value1")
+    // Each reply fits the 8000-byte inline limit (the fixture spills larger ones) and its files pass the allow-list.
+    const text = answer.content[0]!.text!
+    const byKey = [...calls].sort((a, b) => String(a.input?.key).localeCompare(String(b.input?.key), undefined, { numeric: true }))
+    expect(text.slice(0, text.lastIndexOf("\n"))).toBe(byKey.map(call => largeResult(call.id!)).join("|"))
+    const followups = JSON.parse(text.slice(text.lastIndexOf("\n") + 1)) as unknown[]
+    expect(followups.filter(followup => followup !== null)).toEqual([[{ role: "user", content: [instructions] }]])
     expect(runtime.completed).toBe(1)
+    expect(await steps()).toHaveLength(1) // The batch never became a stdin input step.
     expect(await decode(await send(next))).toEqual(answer)
   })
   for (const mode of ['MCP_BATCH', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
@@ -425,6 +463,123 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(answer.stop_reason).toBe('end_turn')
     expect(answer.content[0]?.text).toContain('RESULT_a')
     expect(answer.content[0]?.text).toContain('RESULT_b')
+  })
+  it("delivers a large meridian_parallel batch as one ordered aggregate file", async () => {
+    const { send, runtime } = fixture()
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const steps = await stepLog(runtime)
+    const request = initial("BATCH_TOOL10")
+    const first = await decode(await send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls.map(call => call.input?.key)).toEqual(Array.from({ length: 10 }, (_, n) => `probe${n}`))
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results].reverse() }] })
+    expect(response.status).toBe(200)
+    const aggregate = JSON.parse((await decode(response)).content[0]!.text!) as { input: { key: string }; result: string }[]
+    expect(aggregate.map(entry => entry.input.key)).toEqual(calls.map(call => String(call.input?.key)))
+    expect(aggregate.map(entry => entry.result)).toEqual(calls.map(call => largeResult(call.id!)))
+    expect(await steps()).toHaveLength(1)
+  })
+  for (const mode of ["PARALLEL10 FOLLOWUP_FILE", "BATCH_TOOL10"] as const) it(`rejects an over-attachment-cap live batch before staging or consuming any call (${mode})`, async () => {
+    const { send, runtime } = fixture()
+    runtime.maxAttachmentBytes = 120_000
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const mcp = await mcpLog(runtime)
+    const request = initial(mode)
+    const first = await decode(await send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls).toHaveLength(10)
+    const run = [...runtime.runs.values()][0]!
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    const extra = mode.startsWith("PARALLEL10") ? [{ type: "text", text: "FOLLOWUP_CAP\n" + "rule\n".repeat(4000) }] : []
+    const refused = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results, ...extra] }] })
+    expect(refused.status).toBe(413)
+    expect(await refused.text()).toContain("Conversation attachments exceed")
+    await run.settled
+    expect((await mcp()).filter(entry => entry.result)).toEqual([])
+    for (const call of calls) expect(runtime.hasConsumedTool(call.id!)).toBe(false)
+    expect(runtime.toolOwners.size).toBe(0)
+  })
+  it("continues a large live-accepted batch across warm reuse, default cold replay, split replay, and chunked history", async () => {
+    const warm = fixture({ reuseConversations: true })
+    warm.runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const warmSteps = await stepLog(warm.runtime)
+    const request = initial("PARALLEL10")
+    const first = await decode(await warm.send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls).toHaveLength(10)
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    const turn1Messages = [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: results }]
+    const answer1 = await decode(await warm.send({ ...request, messages: turn1Messages }))
+    expect(answer1.stop_reason).toBe("end_turn")
+    const completed = [...turn1Messages, { role: "assistant", content: answer1.content }]
+
+    // Warm next turn on the same live process sends only the tiny delta on stdin.
+    const warmTurn2 = await warm.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS WARM_NEXT" }] })
+    expect(warmTurn2.status).toBe(200)
+    expect(warm.runtime.reused).toBe(1)
+    const warmFrames = await warmSteps()
+    expect(warmFrames).toHaveLength(2)
+    expect(warmFrames[1]!.pid).toBe(warmFrames[0]!.pid)
+    expect(warmFrames[1]!.prompt).toContain("WARM_NEXT")
+    expect(Buffer.byteLength(warmFrames[1]!.prompt)).toBeLessThan(20_000)
+
+    const balancedPairs = (messages: Array<{ role: string; content: unknown }>) => {
+      const open = new Set<string>()
+      for (const message of messages) if (Array.isArray(message.content)) for (const block of message.content as Array<{ type: string; id?: string; tool_use_id?: string }>) {
+        if (block.type === "tool_use") open.add(block.id!)
+        if (block.type === "tool_result") expect(open.delete(block.tool_use_id!)).toBe(true)
+      }
+      expect(open.size).toBe(0)
+    }
+
+    // Default cold replay after the warm process is gone fits in one bounded step with intact pairs.
+    const cold = fixture()
+    const coldSteps = await stepLog(cold.runtime)
+    const coldTurn2 = await cold.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS COLD_NEXT" }] })
+    expect(coldTurn2.status).toBe(200)
+    const coldFrames = await coldSteps()
+    expect(coldFrames).toHaveLength(1)
+    expect(Buffer.byteLength(coldFrames[0]!.prompt)).toBeLessThanOrEqual(190000)
+    expect(coldFrames[0]!.prompt).toContain("COLD_NEXT")
+    balancedPairs(JSON.parse(coldFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
+
+    // Opt-in chunked cold replay shortens the oversized completed historical unit instead of rejecting it.
+    const previousChunked = process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    try {
+      const chunked = fixture()
+      const chunkedSteps = await stepLog(chunked.runtime)
+      const chunkedTurn2 = await chunked.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS CHUNKED_NEXT" }] })
+      expect(chunkedTurn2.status).toBe(200)
+      const frames = await chunkedSteps()
+      expect(frames.length).toBeGreaterThanOrEqual(2)
+      for (const loading of frames.slice(0, -1)) {
+        expect(loading.prompt).toStartWith("History loading step.")
+        expect(Buffer.byteLength(loading.prompt)).toBeLessThanOrEqual(180000)
+        balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!))
+      }
+      expect(frames[0]!.prompt).toContain(`HEAD_${calls[0]!.id}`)
+      expect(frames[0]!.prompt).toContain(`TAIL_${calls[0]!.id}`)
+      expect(frames.at(-1)!.prompt).toContain("CHUNKED_NEXT")
+    } finally {
+      if (previousChunked === undefined) delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+      else process.env.MERIDIAN_AGY_CHUNKED_HISTORY = previousChunked
+    }
+
+    // Default lossless split when Turn 2 itself is oversized after the large historical batch.
+    const split = fixture()
+    const splitSteps = await stepLog(split.runtime)
+    const oversizedNext = "SKIP_TOOLS SPLIT_HEAD " + "x".repeat(400_000) + " SPLIT_TAIL"
+    const splitTurn2 = await split.send({ ...request, messages: [...completed, { role: "user", content: oversizedNext }] })
+    expect(splitTurn2.status).toBe(200)
+    const splitFrames = await splitSteps()
+    expect(splitFrames.length).toBeGreaterThanOrEqual(3)
+    expect(splitFrames[0]!.prompt).toStartWith("History loading step.")
+    balancedPairs(JSON.parse(splitFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
+    expect(splitFrames.at(-1)!.prompt).toContain("SPLIT_TAIL")
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()
@@ -488,6 +643,31 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect((await decode(response)).content).toEqual([{ type: "text", text: "FAILED:after-restart" }])
     expect((await replacement.send(continuation)).headers.get("x-meridian-response-replayed")).toBe("true")
     expect((await replacement.send({ ...request, messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "unknown", content: "orphan" }] }] })).status).toBe(400)
+  })
+  it("replays a large completed result batch without its live owner", async () => {
+    const { send, runtime } = fixture()
+    const steps = await stepLog(runtime)
+    const request = initial("PARALLEL10")
+    const calls = Array.from({ length: 10 }, (_, n) => ({ type: "tool_use", id: `toolu_lost_${n}`, name: "lookup", input: { key: `probe${n}` } }))
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id) }))
+    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: calls }, { role: "user", content: results }] })
+    expect(response.status).toBe(200)
+    const answer = await decode(response)
+    expect(answer.stop_reason).toBe("end_turn")
+    expect(answer.content.some(block => block.type === "tool_use")).toBe(false)
+    const frames = await steps()
+    expect(frames).toHaveLength(1)
+    const prompt = frames[0]!.prompt
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(190000)
+    expect(prompt).toContain("PARALLEL10")
+    const history = JSON.parse(prompt.split("Client conversation:\n").at(-1)!) as { role: string; content: { type: string; id?: string; tool_use_id?: string }[] }[]
+    const replayed = (type: string, key: "id" | "tool_use_id") => history.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === type).map(block => block[key]) : [])
+    expect(replayed("tool_use", "id")).toEqual(calls.map(call => call.id))
+    expect(replayed("tool_result", "tool_use_id")).toEqual(calls.map(call => call.id))
+    for (const call of calls) {
+      expect(prompt).toContain(`HEAD_${call.id}`)
+      expect(prompt).toContain(`TAIL_${call.id}`)
+    }
   })
   it("claims a recovered result before preflight and releases the claim on refusal", async () => {
     const { send, runtime } = fixture()
