@@ -1,4 +1,4 @@
-import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, parallelAgTool, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, omitAgMessage, parallelAgTool, renderAgPrompt, type AgMessage, type AgOmitKind, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
@@ -44,6 +44,27 @@ export function assertAgStep(prompt: string, limit: number, tokenLimit = 52_000)
 }
 
 export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n'
+const AG_HISTORY_OMIT_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Some oversized historical tool results or messages in this step were shortened by Meridian to fit the input limit; re-read if needed. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n'
+
+/** Fit an oversized completed historical unit into one history loading step while keeping all tool pairs intact. */
+function fitHistoryUnit(unit: AgMessage[], limit: number, tokenLimit: number): { unit: AgMessage[]; omitted: boolean } {
+  const plain = AG_HISTORY_PREFIX + JSON.stringify(unit)
+  if ((!limit || Buffer.byteLength(plain) <= limit) && estimateAgTextTokens(plain) <= tokenLimit) return { unit, omitted: false }
+  const fits = (candidate: AgMessage[]) => {
+    const prompt = AG_HISTORY_OMIT_PREFIX + JSON.stringify(candidate)
+    return (!limit || Buffer.byteLength(prompt) <= limit) && estimateAgTextTokens(prompt) <= tokenLimit
+  }
+  const messages = [...unit]
+  const passes: readonly (readonly [number, number])[] = [[300, 2000], [0, 200]]
+  const kinds: readonly AgOmitKind[] = ['result', 'use', 'text']
+  for (const [keep, min] of passes) for (const kind of kinds) for (let i = 0; i < messages.length; i++) {
+    const next = omitAgMessage(messages[i]!, kind, keep, min, true)
+    if (next === messages[i]) continue
+    messages[i] = next
+    if (fits(messages)) return { unit: messages, omitted: true }
+  }
+  return { unit: messages, omitted: true }
+}
 
 /** Tool calls and all their results form one indivisible replay unit. */
 function historyUnits(messages: AgMessage[]): AgMessage[][] {
@@ -105,26 +126,36 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
 function packHistory(units: AgMessage[][], limit: number, maxSteps: number, tokenLimit: number): string[] {
   const steps: string[] = []
   let chunk: AgMessage[] = []
-  let bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2
-  let tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5
-  for (const unit of units) {
+  let chunkOmitted = false
+  let prefix = AG_HISTORY_PREFIX
+  let bytes = Buffer.byteLength(prefix) + 2
+  let tokens = agTextTokenWeight(prefix) + 0.5
+  for (const rawUnit of units) {
+    const { unit, omitted } = fitHistoryUnit(rawUnit, limit, tokenLimit)
     const serialized = JSON.stringify(unit)
     const unitBytes = Buffer.byteLength(serialized) - 2
     const unitTokens = agTextTokenWeight(serialized) - 0.5
-    if (bytes + unitBytes + (chunk.length ? 1 : 0) > limit || tokens + unitTokens + (chunk.length ? 0.25 : 0) > tokenLimit) {
-      if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
-      assertAgStep(AG_HISTORY_PREFIX + serialized, limit, tokenLimit)
+    const nextPrefix = chunkOmitted || omitted ? AG_HISTORY_OMIT_PREFIX : AG_HISTORY_PREFIX
+    const prefixByteDelta = Buffer.byteLength(nextPrefix) - Buffer.byteLength(prefix)
+    const prefixTokenDelta = agTextTokenWeight(nextPrefix) - agTextTokenWeight(prefix)
+    if (bytes + prefixByteDelta + unitBytes + (chunk.length ? 1 : 0) > limit || tokens + prefixTokenDelta + unitTokens + (chunk.length ? 0.25 : 0) > tokenLimit) {
+      if (chunk.length) steps.push(prefix + JSON.stringify(chunk))
+      prefix = omitted ? AG_HISTORY_OMIT_PREFIX : AG_HISTORY_PREFIX
+      assertAgStep(prefix + serialized, limit, tokenLimit)
       chunk = unit
-      bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2 + unitBytes
-      tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5 + unitTokens
+      chunkOmitted = omitted
+      bytes = Buffer.byteLength(prefix) + 2 + unitBytes
+      tokens = agTextTokenWeight(prefix) + 0.5 + unitTokens
     } else {
-      bytes += unitBytes + (chunk.length ? 1 : 0)
-      tokens += unitTokens + (chunk.length ? 0.25 : 0)
+      bytes += prefixByteDelta + unitBytes + (chunk.length ? 1 : 0)
+      tokens += prefixTokenDelta + unitTokens + (chunk.length ? 0.25 : 0)
       chunk.push(...unit)
+      chunkOmitted = chunkOmitted || omitted
+      prefix = nextPrefix
     }
     if (steps.length + 1 >= maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps; compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS`)
   }
-  if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
+  if (chunk.length) steps.push(prefix + JSON.stringify(chunk))
   return steps
 }
 

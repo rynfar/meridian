@@ -709,9 +709,14 @@ input, steering too large for the final input, structured output, and native
 browser/subagent grants still fail with 400 `prompt is too long`. A
 tool-result batch for a live turn is never written as an input step: each
 result travels as an MCP reply of at most the inline MCP limit or as a file
-pointer, so the batch can be larger than one input. Meridian charges the batch
-at its full text against the context budget, and a batch over that budget
-returns 400 `prompt is too long` before any of its results reaches the model.
+pointer, so the batch can be larger than one input within the HTTP request size
+limit, estimated context budget, and 32 MiB conversation attachment cap. Meridian
+stages any spilled result and followup files before resolving pending calls and
+charges the batch at its full text against the context budget, so a batch over
+that budget or the attachment cap fails with 400 or 413 before any result
+reaches the model or is marked consumed. When later cold replay uses multi-step
+history loading, oversized completed historical units from such batches are
+shortened to fit one history step with their tool pairs kept intact.
 The split uses the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOKENS`,
 `MERIDIAN_AGY_HISTORY_MAX_STEPS` and context limits; a plan over any of them
 fails before the model starts, and its error lists the sizes of the tool

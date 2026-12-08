@@ -37,7 +37,21 @@ async function stepLog(runtime: AntigravityRuntime) {
   closing.push(() => rm(directory, { recursive: true, force: true }))
   const path = join(directory, "steps.jsonl")
   runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
-  return async () => (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { prompt: string })
+  return async () => (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { pid: number; prompt: string })
+}
+/** Records every MCP tools/call resolution observed by the fixture CLI. */
+async function mcpLog(runtime: AntigravityRuntime) {
+  const directory = await mkdtemp(join(tmpdir(), "agy-backend-mcp-"))
+  closing.push(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, "mcp.jsonl")
+  runtime.childEnv.AGY_FIXTURE_MCP_LOG = path
+  return async () => {
+    try { return (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { result?: boolean; error?: string }) }
+    catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return []
+      throw error
+    }
+  }
 }
 // About 21 KB per result: ten of them exceed agy's 190,000-byte input step.
 const largeResult = (id: string) => `HEAD_${id}\n` + "result line\n".repeat(1750) + `TAIL_${id}`
@@ -466,6 +480,106 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(aggregate.map(entry => entry.input.key)).toEqual(calls.map(call => String(call.input?.key)))
     expect(aggregate.map(entry => entry.result)).toEqual(calls.map(call => largeResult(call.id!)))
     expect(await steps()).toHaveLength(1)
+  })
+  for (const mode of ["PARALLEL10 FOLLOWUP_FILE", "BATCH_TOOL10"] as const) it(`rejects an over-attachment-cap live batch before staging or consuming any call (${mode})`, async () => {
+    const { send, runtime } = fixture()
+    runtime.maxAttachmentBytes = 120_000
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const mcp = await mcpLog(runtime)
+    const request = initial(mode)
+    const first = await decode(await send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls).toHaveLength(10)
+    const run = [...runtime.runs.values()][0]!
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    const extra = mode.startsWith("PARALLEL10") ? [{ type: "text", text: "FOLLOWUP_CAP\n" + "rule\n".repeat(4000) }] : []
+    const refused = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results, ...extra] }] })
+    expect(refused.status).toBe(413)
+    expect(await refused.text()).toContain("Conversation attachments exceed")
+    await run.settled
+    expect((await mcp()).filter(entry => entry.result)).toEqual([])
+    for (const call of calls) expect(runtime.hasConsumedTool(call.id!)).toBe(false)
+    expect(runtime.toolOwners.size).toBe(0)
+  })
+  it("continues a large live-accepted batch across warm reuse, default cold replay, split replay, and chunked history", async () => {
+    const warm = fixture({ reuseConversations: true })
+    warm.runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const warmSteps = await stepLog(warm.runtime)
+    const request = initial("PARALLEL10")
+    const first = await decode(await warm.send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls).toHaveLength(10)
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    const turn1Messages = [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: results }]
+    const answer1 = await decode(await warm.send({ ...request, messages: turn1Messages }))
+    expect(answer1.stop_reason).toBe("end_turn")
+    const completed = [...turn1Messages, { role: "assistant", content: answer1.content }]
+
+    // Warm next turn on the same live process sends only the tiny delta on stdin.
+    const warmTurn2 = await warm.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS WARM_NEXT" }] })
+    expect(warmTurn2.status).toBe(200)
+    expect(warm.runtime.reused).toBe(1)
+    const warmFrames = await warmSteps()
+    expect(warmFrames).toHaveLength(2)
+    expect(warmFrames[1]!.pid).toBe(warmFrames[0]!.pid)
+    expect(warmFrames[1]!.prompt).toContain("WARM_NEXT")
+    expect(Buffer.byteLength(warmFrames[1]!.prompt)).toBeLessThan(20_000)
+
+    const balancedPairs = (messages: Array<{ role: string; content: unknown }>) => {
+      const open = new Set<string>()
+      for (const message of messages) if (Array.isArray(message.content)) for (const block of message.content as Array<{ type: string; id?: string; tool_use_id?: string }>) {
+        if (block.type === "tool_use") open.add(block.id!)
+        if (block.type === "tool_result") expect(open.delete(block.tool_use_id!)).toBe(true)
+      }
+      expect(open.size).toBe(0)
+    }
+
+    // Default cold replay after the warm process is gone fits in one bounded step with intact pairs.
+    const cold = fixture()
+    const coldSteps = await stepLog(cold.runtime)
+    const coldTurn2 = await cold.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS COLD_NEXT" }] })
+    expect(coldTurn2.status).toBe(200)
+    const coldFrames = await coldSteps()
+    expect(coldFrames).toHaveLength(1)
+    expect(Buffer.byteLength(coldFrames[0]!.prompt)).toBeLessThanOrEqual(190000)
+    expect(coldFrames[0]!.prompt).toContain("COLD_NEXT")
+    balancedPairs(JSON.parse(coldFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
+
+    // Opt-in chunked cold replay shortens the oversized completed historical unit instead of rejecting it.
+    const previousChunked = process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    try {
+      const chunked = fixture()
+      const chunkedSteps = await stepLog(chunked.runtime)
+      const chunkedTurn2 = await chunked.send({ ...request, messages: [...completed, { role: "user", content: "SKIP_TOOLS CHUNKED_NEXT" }] })
+      expect(chunkedTurn2.status).toBe(200)
+      const frames = await chunkedSteps()
+      expect(frames.length).toBeGreaterThanOrEqual(2)
+      for (const loading of frames.slice(0, -1)) {
+        expect(loading.prompt).toStartWith("History loading step.")
+        expect(Buffer.byteLength(loading.prompt)).toBeLessThanOrEqual(180000)
+        balancedPairs(JSON.parse(loading.prompt.split("Client conversation:\n").at(-1)!))
+      }
+      expect(frames[0]!.prompt).toContain(`HEAD_${calls[0]!.id}`)
+      expect(frames[0]!.prompt).toContain(`TAIL_${calls[0]!.id}`)
+      expect(frames.at(-1)!.prompt).toContain("CHUNKED_NEXT")
+    } finally {
+      if (previousChunked === undefined) delete process.env.MERIDIAN_AGY_CHUNKED_HISTORY
+      else process.env.MERIDIAN_AGY_CHUNKED_HISTORY = previousChunked
+    }
+
+    // Default lossless split when Turn 2 itself is oversized after the large historical batch.
+    const split = fixture()
+    const splitSteps = await stepLog(split.runtime)
+    const oversizedNext = "SKIP_TOOLS SPLIT_HEAD " + "x".repeat(400_000) + " SPLIT_TAIL"
+    const splitTurn2 = await split.send({ ...request, messages: [...completed, { role: "user", content: oversizedNext }] })
+    expect(splitTurn2.status).toBe(200)
+    const splitFrames = await splitSteps()
+    expect(splitFrames.length).toBeGreaterThanOrEqual(3)
+    expect(splitFrames[0]!.prompt).toStartWith("History loading step.")
+    balancedPairs(JSON.parse(splitFrames[0]!.prompt.split("Client conversation:\n").at(-1)!))
+    expect(splitFrames.at(-1)!.prompt).toContain("SPLIT_TAIL")
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()

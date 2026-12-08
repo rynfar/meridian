@@ -115,6 +115,7 @@ async function main(inputPrompt) {
   const rpc = async (method, params, retryId) => {
     const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: retryId ?? ++nextId, method, params }) })
     const value = await response.json()
+    if (process.env.AGY_FIXTURE_MCP_LOG && method === 'tools/call') appendFileSync(process.env.AGY_FIXTURE_MCP_LOG, JSON.stringify(value.error ? { error: value.error.message } : { result: true }) + '\n')
     if (value.error) throw new Error(value.error.message)
     return value.result
   }
