@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.98.0](https://github.com/rynfar/meridian/compare/meridian-v1.97.0...meridian-v1.98.0) (2026-12-08)
+
+
+### Features
+
+* add a Homebrew formula for Meridian ([#1651](https://github.com/rynfar/meridian/issues/1651)) ([a30e4ac](https://github.com/rynfar/meridian/commit/a30e4ac588b0e0ad3adfeab14ea113c05ce70828))
+
+
+### Bug Fixes
+
+* **antigravity:** accept tool-result batches larger than one input step ([#1656](https://github.com/rynfar/meridian/issues/1656)) ([9b7754a](https://github.com/rynfar/meridian/commit/9b7754a9f8ce72187c76ec04f1466838c7f8a227))
+* **antigravity:** report the latest model call as response usage ([#1653](https://github.com/rynfar/meridian/issues/1653)) ([c5914fa](https://github.com/rynfar/meridian/commit/c5914fad4884a02c96944e9690d0c48884aaba1e))
+* **antigravity:** return a real HTTP status when a stream fails before agy produces anything ([#1654](https://github.com/rynfar/meridian/issues/1654)) ([d4efba1](https://github.com/rynfar/meridian/commit/d4efba19d90a3c4e645a79217691011bf75c706a))
+* **antigravity:** split an oversized newest turn across input steps ([#1649](https://github.com/rynfar/meridian/issues/1649)) ([dae35c3](https://github.com/rynfar/meridian/commit/dae35c3bdf062aec80911aea9ba212521a6f5270))
+
 ## [1.97.0](https://github.com/rynfar/meridian/compare/meridian-v1.96.0...meridian-v1.97.0) (2026-12-03)
 
 
