@@ -1,6 +1,9 @@
 import { z } from "zod"
 import { afterEach, describe, expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
@@ -28,6 +31,16 @@ function fixture(options = {}) {
 const tool = { name: "lookup", input_schema: { type: "object", properties: { key: { type: "string" } } } }
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
+/** Records every input step the fixture CLI reads from stdin. */
+async function stepLog(runtime: AntigravityRuntime) {
+  const directory = await mkdtemp(join(tmpdir(), "agy-backend-steps-"))
+  closing.push(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, "steps.jsonl")
+  runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
+  return async () => (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line) as { prompt: string })
+}
+// About 21 KB per result: ten of them exceed agy's 190,000-byte input step.
+const largeResult = (id: string) => `HEAD_${id}\n` + "result line\n".repeat(1750) + `TAIL_${id}`
 function usageObserver() {
   const metrics: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens: number }> = []
   const observed: unknown[] = []
@@ -401,15 +414,26 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   it("delivers parallel calls together and accepts reverse-order results atomically", async () => {
     const { send, runtime } = fixture()
-    const request = initial("PARALLEL2")
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const steps = await stepLog(runtime)
+    const request = initial("PARALLEL10 FOLLOWUP_FILE")
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
-    expect(calls).toHaveLength(2)
-    const results = calls.map((call, index) => ({ type: "tool_result", tool_use_id: call.id, content: `value${index}` })).reverse()
-    const next = { ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: results }] }
+    expect(calls).toHaveLength(10)
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    // Client instructions of the size OpenCode attached in the reported incident.
+    const instructions = { type: "text", text: "INSTRUCTIONS_HEAD\n" + "Follow the repository rules.\n".repeat(1800) + "INSTRUCTIONS_TAIL" }
+    const next = { ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results.reverse(), instructions] }] }
     const answer = await decode(await send(next))
-    expect(answer.content[0]!.text).toBe("value0|value1")
+    // Each reply fits the 8000-byte inline limit (the fixture spills larger ones) and its files pass the allow-list.
+    const text = answer.content[0]!.text!
+    const byKey = [...calls].sort((a, b) => String(a.input?.key).localeCompare(String(b.input?.key), undefined, { numeric: true }))
+    expect(text.slice(0, text.lastIndexOf("\n"))).toBe(byKey.map(call => largeResult(call.id!)).join("|"))
+    const followups = JSON.parse(text.slice(text.lastIndexOf("\n") + 1)) as unknown[]
+    expect(followups.filter(followup => followup !== null)).toEqual([[{ role: "user", content: [instructions] }]])
     expect(runtime.completed).toBe(1)
+    expect(await steps()).toHaveLength(1) // The batch never became a stdin input step.
     expect(await decode(await send(next))).toEqual(answer)
   })
   for (const mode of ['MCP_BATCH', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
@@ -425,6 +449,23 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(answer.stop_reason).toBe('end_turn')
     expect(answer.content[0]?.text).toContain('RESULT_a')
     expect(answer.content[0]?.text).toContain('RESULT_b')
+  })
+  it("delivers a large meridian_parallel batch as one ordered aggregate file", async () => {
+    const { send, runtime } = fixture()
+    runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    const steps = await stepLog(runtime)
+    const request = initial("BATCH_TOOL10")
+    const first = await decode(await send(request))
+    const calls = first.content.filter(block => block.type === "tool_use")
+    expect(calls.map(call => call.input?.key)).toEqual(Array.from({ length: 10 }, (_, n) => `probe${n}`))
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id!) }))
+    expect(Buffer.byteLength(JSON.stringify(results))).toBeGreaterThan(190000)
+    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: first.content }, { role: "user", content: [...results].reverse() }] })
+    expect(response.status).toBe(200)
+    const aggregate = JSON.parse((await decode(response)).content[0]!.text!) as { input: { key: string }; result: string }[]
+    expect(aggregate.map(entry => entry.input.key)).toEqual(calls.map(call => String(call.input?.key)))
+    expect(aggregate.map(entry => entry.result)).toEqual(calls.map(call => largeResult(call.id!)))
+    expect(await steps()).toHaveLength(1)
   })
   it("emits complete SSE blocks, usage, and stop events", async () => {
     const { send } = fixture()
@@ -488,6 +529,31 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect((await decode(response)).content).toEqual([{ type: "text", text: "FAILED:after-restart" }])
     expect((await replacement.send(continuation)).headers.get("x-meridian-response-replayed")).toBe("true")
     expect((await replacement.send({ ...request, messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "unknown", content: "orphan" }] }] })).status).toBe(400)
+  })
+  it("replays a large completed result batch without its live owner", async () => {
+    const { send, runtime } = fixture()
+    const steps = await stepLog(runtime)
+    const request = initial("PARALLEL10")
+    const calls = Array.from({ length: 10 }, (_, n) => ({ type: "tool_use", id: `toolu_lost_${n}`, name: "lookup", input: { key: `probe${n}` } }))
+    const results = calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: largeResult(call.id) }))
+    const response = await send({ ...request, messages: [...request.messages, { role: "assistant", content: calls }, { role: "user", content: results }] })
+    expect(response.status).toBe(200)
+    const answer = await decode(response)
+    expect(answer.stop_reason).toBe("end_turn")
+    expect(answer.content.some(block => block.type === "tool_use")).toBe(false)
+    const frames = await steps()
+    expect(frames).toHaveLength(1)
+    const prompt = frames[0]!.prompt
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(190000)
+    expect(prompt).toContain("PARALLEL10")
+    const history = JSON.parse(prompt.split("Client conversation:\n").at(-1)!) as { role: string; content: { type: string; id?: string; tool_use_id?: string }[] }[]
+    const replayed = (type: string, key: "id" | "tool_use_id") => history.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === type).map(block => block[key]) : [])
+    expect(replayed("tool_use", "id")).toEqual(calls.map(call => call.id))
+    expect(replayed("tool_result", "tool_use_id")).toEqual(calls.map(call => call.id))
+    for (const call of calls) {
+      expect(prompt).toContain(`HEAD_${call.id}`)
+      expect(prompt).toContain(`TAIL_${call.id}`)
+    }
   })
   it("claims a recovered result before preflight and releases the claim on refusal", async () => {
     const { send, runtime } = fixture()

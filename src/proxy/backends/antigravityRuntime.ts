@@ -561,7 +561,7 @@ export class AntigravityRun {
     for (const result of results) prepared.push(await this.attachments!.toolResult(result))
     const messages = await this.attachments!.messages(clientMessages)
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    const batch = assertAgStep(JSON.stringify({ results: prepared, messages }), this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
+    const batch = JSON.stringify({ results: prepared, messages })
     this.checkContext(batch, this.request.max_tokens, imageTokens)
     this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
     this.activitySinceReport = true
