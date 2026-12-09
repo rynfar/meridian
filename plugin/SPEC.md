@@ -28,6 +28,10 @@ conversation identity and the right request shape:
 - **Never imports server code.** Plugins depend only on their client SDK
   (`@opencode-ai/plugin`, `@earendil-works/pi-*`), Node built-ins and each
   other; everything reaches Meridian over HTTP headers.
+- The OpenCode V2 entry imports the host SDK as types only and exports the
+  structural `id` and `setup` contract. A source installation runs inside the
+  host's Effect runtime, so loading the SDK's runtime schema can fail before
+  the plugin registers any hooks.
 - Header names, the attestation generations (`pi1` accepted only by the Pi
   adapter; OpenCode generations only by OpenCode) and `/health` plugin fields
   are public contract — see [`api-contract`](../.agents/references/api-contract.md).

@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdtempSync, realpathSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -106,9 +106,13 @@ async function chat(label, body, { stream = false } = {}) {
   // carries no cache breakdown.
   const cached = row.cacheReadTokens ?? row.cacheReadInputTokens ?? usage?.prompt_tokens_details?.cached_tokens ?? 0
   console.log(JSON.stringify({ label, adapter: row.adapter, lineage: row.lineageType, session: row.sdkSessionId,
-    passthrough: row.isPassthrough, finish, cached, answer: (message.content ?? "").slice(0, 120),
+    passthrough: row.isPassthrough, finish, cached,
+    withheld: response.headers.get("x-meridian-tool-results-withheld"),
+    withheldLive: response.headers.get("x-meridian-tool-results-withheld-live"),
+    withheldTools: response.headers.get("x-meridian-tool-results-withheld-tools"),
+    answer: (message.content ?? "").slice(0, 120),
     toolCalls: (message.tool_calls ?? []).map(c => ({ name: c.function?.name, args: c.function?.arguments })) }))
-  return { message, finish, cached, row }
+  return { message, finish, cached, row, headers: response.headers }
 }
 
 try {
@@ -190,9 +194,12 @@ try {
   assert(turn3.cached > 1000, "the tool-result continuation did not reuse the prompt cache")
   assert(turn3.message.content.length > 0, "turn 3 gave no answer")
 
-  // Turn 4: another tool round, whose result is far above the per-result
-  // limit (5% of the window: 100 KB on 1M). The proxy must withhold it, say
-  // so at the top of the answer, and still resume the thread.
+  // Turn 4: enable opt-in tool-result limits (5% of context: 100 KB on 1M) and
+  // opt-in inline note, then feed a 300 KB tool result. The proxy must
+  // withhold it, emit x-meridian-tool-results-withheld* headers, prepend the
+  // opt-in note, and still resume the thread.
+  process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "5"
+  process.env.MERIDIAN_TOOL_RESULT_NOTE = "1"
   const history3 = [
     { role: "system", content: agentSystem },
     { role: "user", content: "Reply with exactly ALPHA." },
@@ -229,66 +236,87 @@ try {
   assert.equal(turn4.row.adapter, "zed")
   assert.equal(turn4.row.lineageType, "continuation", "turn 4 did not resume the thread")
   assert(turn4.cached > 1000, "the oversized-result continuation did not reuse the prompt cache")
-  // The limit itself depends on the model's window (100 KB on 1M, 20 KB on 200k).
-  assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
-    `turn 4 did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
-  assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld"), "1")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-live"), "1")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-tools"), "terminal")
   // The model may quote the 2 KB sample the notice carries; the 300 KB result itself must not come back.
   assert(turn4.message.content.length < 20_000, `the oversized result leaked into the answer (${turn4.message.content.length} chars)`)
-
-  // Turn 5: close the round the model opened after the notice (it usually
-  // narrows the call), as Zed would, so the thread is back at a user turn.
-  const history4 = [
-    ...history3,
-    { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
-    { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
-    { role: "tool", tool_call_id: call4.id, content: hugeResult },
-  ]
-  const call5 = turn4.message.tool_calls[0]
-  if (call5) {
-    history4.push(
-      { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: call5.id, type: "function", function: { name: "terminal", arguments: call5.function.arguments } }] },
-      { role: "tool", tool_call_id: call5.id, content: "[build] done\n" },
-    )
+  // Two valid live outcomes when the proxy returns is_error: either a narrowed tool retry
+  // (silent tool-only retry stays prose-free; narrated retry prepends the opt-in note)
+  // or a direct prose answer prepending the opt-in note.
+  if (turn4.message.content.length > 0) {
+    assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
+      `turn 4 prose did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
+    assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
+  }
+  if (turn4.finish === "tool_calls") {
+    const narrowedCall = turn4.message.tool_calls[0]
+    assert(narrowedCall && narrowedCall.function?.name === "terminal", "narrowed retry did not call terminal")
+    const narrowedArgs = JSON.parse(narrowedCall.function.arguments)
+    assert.equal(typeof narrowedArgs.command, "string", "narrowed retry did not supply a command string")
+    assert.notEqual(narrowedArgs.command.trim(), "cat build.log", "retry repeated full cat build.log instead of narrowing")
     await sleep(2000)
-    const turn5 = await chat("turn-5-narrowed-result", { prompt_cache_key: threadId, tools: [terminalTool], messages: history4 }, { stream: true })
-    assert.equal(turn5.row.lineageType, "continuation", "turn 5 did not resume the thread")
-    history4.push({ role: "assistant", content: turn5.message.content })
+    const turn4Narrowed = await chat("turn-4-narrowed-result", {
+      prompt_cache_key: threadId,
+      tools: [terminalTool],
+      messages: [
+        ...history3,
+        { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
+        { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
+        { role: "tool", tool_call_id: call4.id, content: hugeResult },
+        { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
+        { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
+      ],
+    }, { stream: true })
+    assert.equal(turn4Narrowed.row.adapter, "zed")
+    assert.equal(turn4Narrowed.row.lineageType, "continuation", "turn 4 narrowed follow-up did not resume the thread")
+    assert(turn4Narrowed.cached > 1000, "the narrowed continuation did not reuse the prompt cache")
+    assert.equal(turn4Narrowed.finish, "stop", "narrowed follow-up did not finish in prose")
+    assert(turn4Narrowed.message.content.length > 0, "narrowed follow-up returned empty answer")
+    assert.equal(turn4Narrowed.headers.get("x-meridian-tool-results-withheld"), null)
   } else {
-    history4.push({ role: "assistant", content: turn4.message.content })
+    assert(turn4.message.content.length > 0, "turn 4 returned empty prose")
   }
 
-  // Turn 6: `/compact` typed as a message reaches Claude Code as its slash
-  // command. The turn produces no model message, only the compaction: the
-  // answer must be the proxy's note, not an empty bubble.
+  // Turn 5: deterministic prose check with MERIDIAN_TOOL_RESULT_NOTE=1 (no tools advertised
+  // so the model cannot issue a tool-only retry and must answer in prose).
   await sleep(2000)
-  const turn6 = await chat("turn-6-compact", {
-    prompt_cache_key: threadId,
-    tools: [terminalTool],
-    messages: [...history4, { role: "user", content: "/compact" }],
-  }, { stream: true })
-  assert.equal(turn6.row.lineageType, "continuation", "the /compact turn did not resume the thread")
-  assert(turn6.message.content.startsWith("[meridian] Claude Code compacted this conversation's context on request: "),
-    `turn 6 did not start with the compaction note: ${turn6.message.content.slice(0, 200)}`)
-  assert(/ tokens before, [\d,]+ tokens after\. /.test(turn6.message.content), "the note did not carry both token counts")
-  assert.equal(turn6.finish, "stop", "the /compact turn did not end with a finish_reason")
-
-  // Turn 7: the thread goes on after the compaction, and the summary kept the first turn.
-  await sleep(2000)
-  const turn7 = await chat("turn-7-after-compaction", {
-    prompt_cache_key: threadId,
-    tools: [terminalTool],
+  const noteCallId = `call_note_${randomUUID().slice(0, 8)}`
+  const turn5 = await chat("turn-5-opt-in-note", {
+    prompt_cache_key: `note-${randomUUID()}`,
     messages: [
-      ...history4,
-      { role: "user", content: "/compact" },
-      { role: "assistant", content: turn6.message.content },
-      { role: "user", content: "What was the very first thing I asked you to reply with? Answer with that word only." },
+      { role: "system", content: agentSystem },
+      { role: "user", content: "Run `cat report.log`." },
+      { role: "assistant", content: null, tool_calls: [{ id: noteCallId, type: "function", function: { name: "terminal", arguments: "{\"command\":\"cat report.log\",\"cd\":\"C:\\\\workspaces\\\\project\"}" } }] },
+      { role: "tool", tool_call_id: noteCallId, content: hugeResult },
+      { role: "user", content: "In one short sentence, confirm whether the terminal output was withheld." },
     ],
-  })
-  assert.equal(turn7.row.lineageType, "continuation", "turn 7 did not resume the thread")
-  assert(turn7.message.content.includes("ALPHA"), `the compacted thread lost its first turn: ${turn7.message.content.slice(0, 200)}`)
+  }, { stream: true })
+  assert.equal(turn5.row.adapter, "zed")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld"), "1")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld-live"), "1")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld-tools"), "terminal")
+  assert(turn5.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
+    `turn 5 did not start with the opt-in withheld note: ${turn5.message.content.slice(0, 200)}`)
+  assert(turn5.message.content.includes(" per result ("), "turn 5 note did not name the per-result limit")
+  assert(turn5.message.content.length < 20_000, `the oversized result leaked into turn 5 (${turn5.message.content.length} chars)`)
 
-  console.log(JSON.stringify({ pass: true, model, meridianRoot, serverModule, root, threadId, session: turn1.row.sdkSessionId }))
+  const healthRes = await fetch(`${base}/health`)
+  const health = healthRes.ok || healthRes.status === 503 ? await healthRes.json() : {}
+  const pkg = JSON.parse(readFileSync(join(meridianRoot, "package.json"), "utf8"))
+  const sdkVersion = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  console.log(JSON.stringify({
+    pass: true,
+    model,
+    node: process.version,
+    sdk: sdkVersion,
+    build: health.build ?? null,
+    meridianRoot,
+    serverModule,
+    root,
+    threadId,
+    session: turn1.row.sdkSessionId,
+  }))
 } finally {
   await instance.close()
 }

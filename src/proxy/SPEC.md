@@ -38,10 +38,10 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
-- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
+- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
+  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - No `as any`, `@ts-ignore`, `@ts-expect-error` or empty catch blocks.
@@ -308,38 +308,40 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     session it keeps behind the interrupted-turn check (see `session` →
     *Interrupted turns*) stays untracked until a later turn writes the
     one-hour tier.
-- **Client tool results are bounded by a fraction of the context window
-  (`toolResultLimits.ts`).** Clients that run their own tools send results
-  verbatim and some tools have no ceiling (Zed's `grep` paginates by match
-  count, so a few matches on a file with megabyte lines is one multi-megabyte
-  result); one such result overflowed a 1M window on every retry, and the
-  replay budget cannot help because it never drops the live turn. A result
-  above 5% of the window (20% for the live turn's results together, tokens
-  estimated at 2 bytes) becomes an `is_error` notice with size, limit, how to
-  narrow the call and a sample; the person gets a `[meridian] Withheld …` line
-  at the top of that answer, only for cuts in the live turn: the client
-  resends the thread on every request, so a cut in history would repeat the
-  line on every answer. Auxiliary one-shots (Zed's title and summary, Claude
-  Code's session title) carry no proxy note at all, compaction's included:
-  Zed asks for the title right after the first tool round, while the cut
-  result is still in the live turn, and keeps the answer's first line as the
-  thread's title. The cap runs once per request on the messages
-  that become the prompt — before the replay budget estimates them and before
-  lineage-neutral rendering — and again inside `buildFreshPrompt` for the
-  fallback replays. Fractions, not bytes, so the limits follow the window
-  table; the per-turn limit spares replayed history so a fresh replay keeps
-  its newest results. Lineage and the SDK UUID mapping keep the client's
-  original messages.
-- **Compactions are announced (`compactionNote.ts`).** Claude Code compacts a
-  session's context on its own and the SDK only reports it as a
-  `system`/`compact_boundary` message, so from the client the thread looks
-  intact while the model now sees the older turns as a summary. The boundary
-  becomes a `[meridian] Claude Code compacted …` text block of its own with
-  the trigger and the token counts before and after: the first block of the
-  answer when it precedes `message_start`, between blocks when it happens
-  mid-turn, prepended on the non-stream path. `MERIDIAN_NO_COMPACTION_NOTE`
-  keeps only the `context_compacted` log line; structured output never
-  carries a note.
+- **Opt-in client tool result bounds (`toolResultLimits.ts`).** Disabled by
+  default when `MERIDIAN_MAX_TOOL_RESULT_PCT`, `MERIDIAN_MAX_TURN_RESULTS_PCT`,
+  and `MERIDIAN_MAX_TOOL_RESULT_BYTES` are unset (`0` or non-numeric/negative
+  values leave a bound at `Infinity`). When enabled, every turn (partitioned by
+  `assistant` messages so fresh replays enforce the exact same per-result and
+  per-turn allowances on historical turns as on live turns while giving each
+  turn its own full budget) charges UTF-8 bytes of BOTH text and non-text/media
+  blocks (plus emitted notices) against the turn allowance (tokens estimated at
+  2 bytes each). Any result exceeding its per-result limit or remaining turn
+  budget has its entire `tool_result.content` replaced with a code-point/UTF-8-safe
+  bounded `is_error` notice (`sliceUtf8Safe`) sizing at most the remaining
+  budget. Every primary-attempt cut (live or historical) emits out-of-band
+  `x-meridian-tool-results-withheld`, `x-meridian-tool-results-withheld-live`,
+  and `x-meridian-tool-results-withheld-tools` response headers on
+  `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` (JSON and SSE)
+  without mutating assistant prose; fallback-replay cuts are logged as
+  `session.tool_result_withheld`. Inline assistant `[meridian] Withheld …` notes
+  are opt-in (`MERIDIAN_TOOL_RESULT_NOTE=1`, overridden off by
+  `MERIDIAN_NO_TOOL_RESULT_NOTE=1`), emitted only for live-turn cuts by
+  prepending to the first real non-empty assistant text block, and suppressed on
+  structured output (including `/v1/responses` `text.format` and
+  `/v1/chat/completions` `response_format` alongside tools), auxiliary/keyless
+  one-shots (e.g. Zed title/summary via `adapter.isAuxiliaryRequest`),
+  tool-only turns, and silent/empty turns. For every resumed delta (including
+  append-only tool-result continuations, consecutive user messages, single-echo
+  or alternating `[assistant A, user A, assistant B, user B]` checkpoint
+  resumes, and tool-result undos), `capClientToolResults` runs on the
+  uncoalesced delta seeded by `priorSameTurnPrefix` BEFORE
+  `coalesceCompleteToolResultContinuation` collapses tool-call echoes, so every
+  resumed path and fresh/fallback replay apply identical assistant-partition
+  turn budgets. The cap runs once per request on the
+  prompt messages before replay budgeting and lineage-neutral rendering, and
+  inside `buildFreshPrompt` for fallback replays; lineage and SDK UUID mappings
+  retain the client's original messages.
 
 ## Zed Chat Completions
 

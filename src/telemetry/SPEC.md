@@ -17,7 +17,7 @@ Record what Meridian did and show it to the operator:
   API-equivalent cost estimates (static Claude rates, generated OpenAI rates,
   user overrides);
 - the server-rendered HTML pages (except `/plugins`, owned by `plugins`) — landing, `/telemetry`, `/profiles`,
-  `/providers`, `/settings`, login callback, the terminal landing — and the
+  `/providers`, `/settings`, `/login`, login callback, the terminal landing — and the
   shared site header (`profileBar.ts`), which is the single home of the color
   tokens;
 - pure presentation shared with the desktop app (`providerView.ts`,

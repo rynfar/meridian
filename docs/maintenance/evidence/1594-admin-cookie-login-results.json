@@ -1,0 +1,82 @@
+{
+  "passed": true,
+  "browser": "Chrome/159.0.8154.6",
+  "chromeBinary": "chrome",
+  "baseline": {
+    "gitHead": "f5ccb72449f908a8d1abe1bbc98353b1ffe3abb6",
+    "build": {
+      "sha": "f5ccb72449f908a8d1abe1bbc98353b1ffe3abb6",
+      "dirty": true,
+      "sourceHash": "d45d9ea7e4c4158bd54079d8f299cb89d42d9dc6569ece4d0b14601b4bf4b5ac"
+    },
+    "profilesNavigationStatus": 401,
+    "renderedPath": "/profiles",
+    "errorType": "authentication_error"
+  },
+  "candidate": {
+    "gitHead": "70ea695ff7d483bb9e6c2133530e0f8f2746e9dd",
+    "build": {
+      "sha": "70ea695ff7d483bb9e6c2133530e0f8f2746e9dd",
+      "dirty": true,
+      "sourceHash": "61840df317dc627a6536f32a9681a8643dfaeb0669b725fe0119141a7cdd4ce3"
+    },
+    "tlsOrigin": "https://127.0.0.1:39759",
+    "attackerOrigin": "https://127.0.0.1:36751",
+    "loginRedirect": {
+      "path": "/login",
+      "search": "?next=%2Fprofiles",
+      "hasForm": true
+    },
+    "afterSignIn": {
+      "path": "/profiles",
+      "hasHeader": true,
+      "hiddenFromDocumentCookie": true
+    },
+    "cookieFlags": {
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Strict",
+      "containsApiKey": false
+    },
+    "adminStatuses": {
+      "/profiles/list": 200,
+      "/settings/api/features": 200,
+      "/build-status": 200,
+      "/v1/usage/quota/all": 200,
+      "/providers/view?provider=all": 200,
+      "/telemetry/summary": 200
+    },
+    "providersViewRenderedClaude": true,
+    "providersDomRenderedClaude": true,
+    "rejectedApiStatuses": {
+      "GET /v1/models": 401,
+      "POST /v1/messages": 401,
+      "POST /v1/sessions/s1/cancel": 401,
+      "GET /metrics": 401,
+      "POST /drain": 401,
+      "POST /auth/refresh": 401
+    },
+    "sameOriginReloadStatus": 200,
+    "csrfSiblingPort": {
+      "reloadPost": {
+        "path": "/plugins/reload",
+        "origin": "https://127.0.0.1:36751",
+        "secFetchSite": "same-site",
+        "hadSessionCookie": true,
+        "status": 403
+      },
+      "logoutPost": {
+        "path": "/logout",
+        "origin": "https://127.0.0.1:36751",
+        "secFetchSite": "same-site",
+        "hadSessionCookie": true,
+        "status": 403
+      },
+      "sessionSurvivedRejectedLogout": true
+    },
+    "postLogoutPath": "/login",
+    "cookieClearedFromBrowser": true,
+    "replayCopiedCookieAfterLogoutStatus": 401,
+    "apiKeyModelsStatus": 200
+  }
+}

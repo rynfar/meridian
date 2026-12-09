@@ -310,6 +310,21 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   Anthropic call. Forced reads, and profiles the followed instance could not
   read, use this instance's own credentials; a forced read newer than the
   followed copy is not replaced by it.
+- **Usage polling cooldown is per profile.** After the existing token-refresh
+  retry, a final 429 cooldown has an effective floor of
+  `min(15 min, rateLimitBackoffMs)` and an effective cap of
+  `min(15 min, max(staleMaxMs, floor))` (so a configured floor above `staleMaxMs`
+  still prevents poll storms, while 15 minutes bounds both); negative or
+  non-finite `rateLimitBackoffMs` and `staleMaxMs` values fall back to their
+  defaults (`60 s` and `15 min`), and an explicit `rateLimitBackoffMs: 0`
+  disables unhinted backoff while still honoring positive `Retry-After` up to
+  `cap`. A positive `Retry-After` sets the wait within `[floor, cap]` without
+  jitter; without a usable hint, the wait grows exponentially with `+/-20%`
+  jitter clamped to `[floor, cap]`. Escalation persists across hinted 429s and
+  non-429 failures, and a successful read or profile reset clears it. The wait
+  applies to uncached ordinary polls and forced reads (cache hits and followed
+  reads make no upstream call and are not suppressed), even if the display
+  snapshot expires during the wait.
 - **OAuth usage request identity.** Usage, identity and reset requests send
   `User-Agent: claude-cli/<version> (external, cli)`, where `<version>` is the
   `@anthropic-ai/claude-code` package installed with Meridian
@@ -345,6 +360,16 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - `kind: "fable"` identifies the known Fable launch grants (`launch-2610-fable`, `launch-2610-fable-6mo`, `launch-2610-fable-12mo`) when `clears` contains `seven_day_overage_included` and no other window except optional `five_hour`, and `gives_back_weekly` is not explicitly false. Personal grants have been observed clearing only the former; Team grants clear both. The observed grants have `type: "full"` and `gives_back_weekly: true`. Order and repeated window IDs do not affect classification or change the reported `clears`. Other grant IDs do not become Fable grants just because they share these windows and flags.
 - If `clears` is absent or null, those exact IDs are a fallback when `gives_back_weekly` does not contradict the known scope. An explicit empty or different list, or an unreadable list, does not trigger that fallback. If no rule identifies the scope, `kind` is `"unknown"` and the provider's ID, type and label remain available.
 - `providerType`, `clears`, `givesBackWeekly`, `description` and `percentUsed` preserve the corresponding readable provider metadata. `description` is the provider's `label`, not a scope rule. `percentUsed` keeps finite numeric values from 0 through 100 inclusive, including `seven_day_overage_included` and unfamiliar window IDs, without rescaling or coercing them. These fields describe the inventory only; 0% does not override the provider's `usableNow` flag.
+
+## API key & admin browser sessions
+
+When `MERIDIAN_API_KEY` is configured:
+
+- **Strict API boundary (`requireAuth` / `hasValidApiKey`):** `/v1/*` inference and operational routes (except the admin dashboard's `GET /v1/usage/quota/all` and `POST /v1/usage/quota/reset`), `/messages`, `/metrics`, `/design-login`, `/drain`, `/upstream-reachability`, `/auth/*`, `/antigravity/*`, and standalone Antigravity accept only a matching `x-api-key` or `Authorization: Bearer` header. Admin cookies are never accepted on these routes and never redirect to `/login`.
+- **Admin UI & backing API boundary:** `/telemetry*`, `/profiles*`, `/plugins*`, `/settings*`, `/providers*`, `/build-status`, `GET /v1/usage/quota/all`, and `POST /v1/usage/quota/reset` accept either an explicit API-key header or a valid admin session cookie (`meridian_session`). If an explicit key header is supplied, it is authoritative; a wrong header is never rescued by a valid cookie.
+- **Opaque revocable sessions (`createAdminSessionStore`):** Each server instance maintains a bounded (256-entry, oldest-evicted when full) in-memory map of SHA-256-hashed random 256-bit tokens bound with a per-process HMAC salt to the active `MERIDIAN_API_KEY`, with a server-enforced 30-day TTL. `POST /logout` revokes the presented session server-side, rotating `MERIDIAN_API_KEY` invalidates prior sessions, and server restart invalidates all prior sessions.
+- **CSRF & transport security:** Every cookie-authenticated non-safe request (`POST`/`PUT`/`PATCH`/`DELETE`), as well as `POST /login` and `POST /logout`, must pass strict same-origin validation (`Sec-Fetch-Site === "same-origin"` when present, and matching `Origin` or `Referer`, rejecting cross-site, sibling-port/subdomain `same-site`, opaque `"null"`, or headerless requests with `403`). `Secure` is set when Node receives `https:` or when `Origin`/`Referer` shows a same-host `https:` public origin behind a TLS terminator (`Host` preserved); forwarding headers such as `X-Forwarded-Proto` are never consulted.
+- **Safe redirect (`next`):** `/login` restricts `next` to single-leading-slash relative path+query strings, rejecting control characters, backslashes, `//` or dot-normalized protocol-relative paths, non-local origins, and `/login`, `/logout`, and their subpaths, falling back to `/profiles`.
 
 ## Known limitations
 
