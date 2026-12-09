@@ -1,8 +1,8 @@
 class Meridian < Formula
   desc "Local API bridge for Claude and Antigravity subscriptions"
   homepage "https://github.com/rynfar/meridian"
-  url "https://registry.npmjs.org/@rynfar/meridian/-/meridian-1.97.0.tgz"
-  sha256 "a539f4f6ceb1e36f72b6b6caf98f2b1a9b440270520bc4b2e5f96dd04feabaf8"
+  url "https://registry.npmjs.org/@rynfar/meridian/-/meridian-1.98.0.tgz"
+  sha256 "2776d37548cdb7630525c90ed9bcdd7de959edbe0fdb40284b8e8499e8807d22"
   license "MIT"
 
   livecheck do

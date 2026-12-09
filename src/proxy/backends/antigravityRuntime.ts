@@ -24,9 +24,29 @@ import { AgSchemaCompiler, agSchemaError, agUpstreamSchema } from "./antigravity
 import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
 import type { AntigravityOptions } from "../types"
-type AgToolReply = AgResult & { clientMessages?: AgMessage[] }
+export const AG_VALIDATED_CLI_VERSION = "1.5.27"
+
+type AgToolReply = AgResult & { clientMessages?: AgMessage[]; mcpText?: string }
+type AgPendingBatch = {
+  readonly calls: Array<{ id?: string; name: string; arguments: Record<string, unknown> }>
+  readonly replies: Map<string, AgToolReply>
+  mcpText?: string
+}
+function formatAgBatchReply(calls: ReadonlyArray<{ name: string; arguments: Record<string, unknown> }>, results: ReadonlyArray<AgToolReply>): AgToolReply {
+  return {
+    type: "tool_result" as const,
+    tool_use_id: "batch",
+    content: JSON.stringify(results.map((result, index) => ({
+      name: calls[index]!.name,
+      input: calls[index]!.arguments,
+      result: result.content,
+      is_error: result.is_error ?? false,
+      clientMessages: result.clientMessages,
+    }))),
+  }
+}
 /**
- * agy 1.5.17 returns at most ~10 KB of an MCP result to the model inline; anything larger goes
+ * agy 1.5.17+ (including 1.5.27) returns at most ~10 KB of an MCP result to the model inline; anything larger goes
  * to a harness spill file under ~/.gemini that Meridian's tool policy (correctly) forbids, so the
  * model never sees the result. Envelopes above this many bytes are delivered through a file.
  */
@@ -54,7 +74,7 @@ const envelope = z.object({
 const rpcSchema = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.record(z.string(), z.unknown()).optional() })
 const toolParams = z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) })
 
-const isPromptTooLong = (error: unknown) => error instanceof AntigravityError && error.message.startsWith("prompt is too long:")
+const isPromptTooLong = (error: unknown): error is AntigravityError => error instanceof AntigravityError && error.message.startsWith("prompt is too long:")
 const stepsTokens = (steps: string[]) => steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
 
 function reply(res: ServerResponse, status: number, value: unknown) {
@@ -74,6 +94,8 @@ export class AntigravityRun {
   private workspace?: string
   conversationId?: string
   continuation = "new"
+  /** Usage of the latest parent model call in the active turn; see SPEC.md "Response usage". */
+  latestUsage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
   private completedSnapshot = false
   private attachments?: AgAttachments
   private readonly grammars: AgGrammars
@@ -91,8 +113,13 @@ export class AntigravityRun {
   private replaySeenIndex = -1
   private replayFinalText = false
   private writtenTokens = 0
-  private reportedInput = 0
   private outputTokens = 0
+  /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
+  private reportedOffset?: number
+  /** writtenTokens just after the latest stdin prompt. */
+  private promptWrites = 0
+  /** agy received a tool-result batch or produced output after the latest reported call. */
+  private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
   private get replayBlocksTools(): boolean { return this.steps.length > 1 && (this.loadingHistory || this.replayInputIndex === undefined) }
@@ -114,7 +141,7 @@ export class AntigravityRun {
   private absoluteTimer?: ReturnType<typeof setTimeout>
   private pendingTimer?: ReturnType<typeof setTimeout>
   private killTimer?: ReturnType<typeof setTimeout>
-  private readonly pending = new Map<string, { call: AgCall; resolve: (result: AgToolReply) => void; reject: (error: Error) => void }>()
+  private readonly pending = new Map<string, { call: AgCall; resolve: (result: AgToolReply) => void; reject: (error: Error) => void; batch?: AgPendingBatch }>()
   private toolCalls = 0
   private readonly rpcCalls = new Map<string, { identity: string; result: Promise<AgToolReply> }>()
   private settledResolve!: () => void
@@ -122,7 +149,10 @@ export class AntigravityRun {
   constructor(readonly runtime: AntigravityRuntime, readonly request: AgRequest, private readonly restored?: AgNativeSnapshot) {
     this.grammars = new AgGrammars(request, this.attachmentAbort.signal)
     this.continuation = restored ? "restored" : "new"
-    if (restored) this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    if (restored) {
+      this.conversationId = restored.conversationId
+      this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
+    }
     this.reusable = runtime.options.reuseConversations !== false && !request.output_config?.format && !request.stop_sequences?.length
     this.history = request.messages
     this.contract = contractKey(request)
@@ -189,17 +219,20 @@ export class AntigravityRun {
     return !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
   }
   private contextFits(next: number, output?: number): boolean {
-    return Math.max(this.writtenTokens, this.reportedInput) + this.outputTokens + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
+    const local = this.writtenTokens + this.outputTokens
+    const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
+    return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number, imageTokens = 0): void {
     if (!this.contextFits(estimateAgTextTokens(prompt) + imageTokens, output)) throw new AntigravityError("prompt is too long: new input exceeds the estimated Antigravity context budget")
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
-    return this.contextFits(estimateAgTokens(delta, true).input_tokens, request.max_tokens)
+    return this.contextFits(estimateAgTokens(delta, true, agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
+    this.promptWrites = this.writtenTokens
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
@@ -212,7 +245,7 @@ export class AntigravityRun {
   private acceptReplayFrame(event: z.infer<typeof envelope>): boolean {
     const step = event.step_update
     const cid = step?.conversation_id ?? event.result?.conversation_id ?? event.conversation_id
-    if (cid && this.conversationId && cid !== this.conversationId) throw new Error("Antigravity changed conversation during history loading")
+    if (cid !== undefined && this.conversationId && cid !== this.conversationId) throw new Error("Antigravity changed conversation during history loading")
     const index = step?.step_index
     if (step?.step_type === "user_input") {
       if (index === undefined || index <= this.replaySeenIndex) return false
@@ -253,7 +286,7 @@ export class AntigravityRun {
       this.runtime.nativeSessions?.register(this.workspace)
       await mkdir(join(this.workspace, ".agents"), { recursive: true })
       const tools = [...this.request.tools, ...[parallelAgTool({ ...this.request, tool_choice: { type: "auto" } })].filter(tool => tool !== undefined)]
-      this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal)
+      this.attachments = new AgAttachments(this.workspace, this.attachmentAbort.signal, this.runtime.maxAttachmentBytes)
       const planned = this.request.messages.slice(this.restored?.count ?? 0)
       const messages = await this.attachments.messages(planned)
       const images = countAgImages(planned)
@@ -302,16 +335,22 @@ export class AntigravityRun {
           if (event.event === "init" && event.conversation_id && !this.conversationId) this.conversationId = event.conversation_id
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
-          if (step?.state === "DONE" && step.usage) {
-            this.reportedInput = Math.max(this.reportedInput, step.usage.input_tokens ?? 0)
-            this.outputTokens += step.usage.output_tokens ?? 0
+          const usage = step?.state === "DONE" && step.usage ? { input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 } : undefined
+          const cid = step?.conversation_id ?? event.conversation_id
+          const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
+          const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
+          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          if (isParentUsage) {
+            this.outputTokens += usage.output
+            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
+            this.activitySinceReport = false
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
-            if (step?.state === "DONE" && step.usage) {
-              this.primingUsage.input += step.usage.input_tokens ?? 0
-              this.primingUsage.output += step.usage.output_tokens ?? 0
-              this.primingUsage.cache += step.usage.cache_read_tokens ?? 0
+            if (usage) {
+              this.primingUsage.input += usage.input
+              this.primingUsage.output += usage.output
+              this.primingUsage.cache += usage.cache
             }
             if (event.event === "result" && event.result) {
               const deniedEarly = this.loadingLiveInput && this.replayInputIndex !== undefined
@@ -330,7 +369,7 @@ export class AntigravityRun {
             if (step.text_delta.trim()) this.replayFinalText = true
             this.queue.push({ kind: "text", text: step.text_delta })
           }
-          if (step?.state === "DONE" && step.usage) this.queue.push({ kind: "usage", input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 })
+          if (usage) this.queue.push({ kind: "usage", ...usage, parent: isParentUsage })
           if (event.event === "result" && event.result) {
             this.terminal = true
             if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
@@ -345,6 +384,8 @@ export class AntigravityRun {
               if (invalid) throw new Error("CLI structured_output did not satisfy the requested schema: " + invalid)
               this.structuredText = JSON.stringify(event.result.structured_output)
             }
+            // The final reported call has read every accepted tool result.
+            if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
             if (!this.stopped && this.reusable) {
               this.runtime.completed++
               this.pauseModelTimer()
@@ -355,7 +396,7 @@ export class AntigravityRun {
               this.pendingTimer.unref()
             }
           }
-        } catch (error) { this.abort(new AntigravityError(`Invalid Antigravity stream: ${String(error)}`, 502, "api_error")) }
+        } catch (error) { this.abort(isPromptTooLong(error) ? error : new AntigravityError(`Invalid Antigravity stream: ${String(error)}`, 502, "api_error")) }
       })
       child.once("error", error => this.abort(new AntigravityError(`Cannot start agy: ${error.message}`, 503, "api_error")))
       child.once("close", (code, signal) => {
@@ -409,15 +450,16 @@ export class AntigravityRun {
       if (invalid) return Promise.reject(new Error(`Invalid arguments for ${call.name}: ${invalid}`))
     }
     if (this.toolCalls + parsed.calls.length > this.runtime.maxClientToolCalls) return Promise.reject(new Error(`Antigravity conversation exceeded ${this.runtime.maxClientToolCalls} client tool calls`))
+    const batch: AgPendingBatch = { calls: parsed.calls.map(call => ({ name: call.name, arguments: call.arguments })), replies: new Map() }
     const result = (async () => {
       await Promise.all(parsed.calls.map(call => this.grammars.validate(call.name, call.arguments)))
       if (this.pending.size + parsed.calls.length > 32 || this.toolCalls + parsed.calls.length > this.runtime.maxClientToolCalls) throw new Error('Parallel tool capacity changed during validation')
-      return Promise.all(parsed.calls.map(call => this.call(call.name, call.arguments, true)))
-    })().then(results => ({ type: "tool_result" as const, tool_use_id: "batch", content: JSON.stringify(results.map((result, index) => ({ name: parsed.calls[index]!.name, input: parsed.calls[index]!.arguments, result: result.content, is_error: result.is_error ?? false, clientMessages: result.clientMessages }))) }))
+      return Promise.all(batch.calls.map(entry => this.call(entry.name, entry.arguments, true, batch, entry)))
+    })().then(results => ({ ...formatAgBatchReply(batch.calls, results), mcpText: batch.mcpText }))
     this.rpcCalls.set(key, { identity, result })
     return result
   }
-  async call(name: string, input: Record<string, unknown>, grammarChecked = false): Promise<AgToolReply> {
+  async call(name: string, input: Record<string, unknown>, grammarChecked = false, batch?: AgPendingBatch, batchEntry?: { id?: string }): Promise<AgToolReply> {
     if (this.replayBlocksTools) throw new Error("Client tools are disabled during Antigravity history loading")
     if (this.stopped || this.terminal) throw new Error("Turn is closed")
     const validate = this.toolValidators.get(name)
@@ -430,8 +472,9 @@ export class AntigravityRun {
     if (this.toolCalls >= this.runtime.maxClientToolCalls) throw new Error(`Antigravity conversation exceeded ${this.runtime.maxClientToolCalls} client tool calls`)
     this.toolCalls++
     const call: AgCall = { type: "tool_use", id: "toolu_agy_" + randomUUID().replaceAll("-", ""), name, input }
+    if (batchEntry) batchEntry.id = call.id
     return new Promise((resolve, reject) => {
-      this.pending.set(call.id, { call, resolve, reject })
+      this.pending.set(call.id, { call, resolve, reject, ...(batch ? { batch } : {}) })
       this.runtime.toolOwners.set(call.id, this)
       this.queue.push({ kind: "tool", call })
     })
@@ -446,6 +489,7 @@ export class AntigravityRun {
   rememberCompleted(): void { this.completedSnapshot = true }
   async resume(request: AgRequest, signal?: AbortSignal): Promise<void> {
     this.completedSnapshot = false
+    this.latestUsage = undefined
     this.continuation = "live"
     this.busy = true
     this.idle = false
@@ -487,7 +531,8 @@ export class AntigravityRun {
       }
       this.runtime.reused++
     } catch (error) {
-      this.abort(error instanceof Error ? error : new Error(String(error)))
+      // A rendered continuation over the budget retires the process; create() falls back to a fresh replay.
+      this.abort(error instanceof Error ? error : new Error(String(error)), isPromptTooLong(error) ? "reclaimed" : "failed")
       throw error
     } finally { signal?.removeEventListener("abort", cancel) }
   }
@@ -538,18 +583,46 @@ export class AntigravityRun {
     for (const result of results) prepared.push(await this.attachments!.toolResult(result))
     const messages = await this.attachments!.messages(clientMessages)
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    const batch = assertAgStep(JSON.stringify({ results: prepared, messages }), this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
+    const batch = JSON.stringify({ results: prepared, messages })
     this.checkContext(batch, this.request.max_tokens, imageTokens)
+    // Stage every MCP spill file before resolving or consuming any call: if the
+    // conversation attachment cap rejects one reply, nothing is delivered.
+    const replies = new Map<string, AgToolReply>()
+    for (let index = 0; index < results.length; index++) {
+      replies.set(results[index]!.tool_use_id, { ...prepared[index]!, clientMessages: index === 0 ? messages : [] })
+    }
+    const stagedStandalone = new Map<string, string>()
+    const touchedBatches = new Set<AgPendingBatch>()
+    for (const result of results) {
+      const pending = this.pending.get(result.tool_use_id)!
+      if (!pending.batch) stagedStandalone.set(result.tool_use_id, await this.mcpToolText(replies.get(result.tool_use_id)!))
+      else touchedBatches.add(pending.batch)
+    }
+    const stagedBatches = new Map<AgPendingBatch, string>()
+    for (const pendingBatch of touchedBatches) {
+      if (pendingBatch.calls.every(call => call.id !== undefined && (pendingBatch.replies.has(call.id) || replies.has(call.id)))) {
+        const ordered = pendingBatch.calls.map(call => pendingBatch.replies.get(call.id!) ?? replies.get(call.id!)!)
+        stagedBatches.set(pendingBatch, await this.mcpToolText(formatAgBatchReply(pendingBatch.calls, ordered)))
+      }
+    }
+    if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
     this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []
-    for (let index = 0; index < results.length; index++) {
-      const result = results[index]!
+    for (const [pendingBatch, mcpText] of stagedBatches) pendingBatch.mcpText = mcpText
+    for (const result of results) {
       const pending = this.pending.get(result.tool_use_id)!
+      const reply = replies.get(result.tool_use_id)!
       this.pending.delete(result.tool_use_id)
       this.runtime.rememberConsumedTool(result.tool_use_id)
       this.runtime.toolOwners.delete(result.tool_use_id)
-      pending.resolve({ ...prepared[index]!, clientMessages: index === 0 ? messages : [] })
+      if (pending.batch) {
+        pending.batch.replies.set(result.tool_use_id, reply)
+        pending.resolve(reply)
+      } else {
+        pending.resolve({ ...reply, mcpText: stagedStandalone.get(result.tool_use_id) })
+      }
     }
   }
   async stopAtSequence(): Promise<void> {
@@ -708,6 +781,7 @@ export class AntigravityRuntime {
   private checking?: Promise<string[]>
   private closing?: Promise<void>
   readonly maxClientToolCalls = agClientToolCallLimit()
+  maxAttachmentBytes = 32 * 1024 * 1024
   constructor(readonly options: AntigravityOptions = {}) {
     this.plugins = new AgPlugins(options.plugins, options.pluginPaths)
     this.executable = options.executable ?? "agy"
@@ -729,6 +803,7 @@ export class AntigravityRuntime {
     for (const json of this.state?.list('native') ?? []) this.nativeActivity.push(nativeSchema.parse(JSON.parse(json)))
     } catch (error) { this.state?.close(); throw error }
     this.childEnv = { ...process.env }
+    this.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ??= "100%"
     for (const key of Object.keys(this.childEnv)) if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_.*|GOOGLE_GEMINI_BASE_URL|ANTHROPIC_.*|OPENAI_.*|OPENROUTER_.*|AZURE_OPENAI_.*|MERIDIAN_API_KEY)$/.test(key)) delete this.childEnv[key]
   }
   record(exchange: AgExchange, persist = true): void {
@@ -796,9 +871,9 @@ export class AntigravityRuntime {
     const options = { env: this.childEnv, signal: this.shutdown.signal }
     this.cliVersion = (await readAgProbe(this.executable, "version", options)).trim()
     // Validate the binary before asking it to inspect subscription configuration.
-    if (this.cliVersion !== "1.5.13") throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy 1.5.13. Validate a CLI upgrade before updating the compatibility gate.`)
+    if (this.cliVersion !== AG_VALIDATED_CLI_VERSION) throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy ${AG_VALIDATED_CLI_VERSION}. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
-    // agy 1.5.5 and 1.5.13 print the effective settings as a TSV block inside `response`,
+    // agy 1.5.5 through 1.5.27 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
     // row is required: a missing or malformed row is indeterminate, not verified disabled.
     const envelope = z.object({ status: z.string(), response: z.string() }).parse(JSON.parse(config))
@@ -848,7 +923,10 @@ export class AntigravityRuntime {
     if (this.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
     if (((request.tools.length && request.tool_choice?.type !== "none") || hasAgImages(request.messages)) && !this.options.allowToolBridge) throw new AntigravityError("Client tools and images require explicit MERIDIAN_AGY_ALLOW_TOOL_BRIDGE=1; see the Antigravity guide")
     const reusable = [...this.runs.values()].find(run => run.matches(request))
-    if (reusable?.fitsContinuation(request)) { await reusable.resume(request, signal); return reusable }
+    if (reusable?.fitsContinuation(request)) {
+      try { await reusable.resume(request, signal); return reusable }
+      catch (error) { if (!isPromptTooLong(error)) throw error }
+    }
     const reclaim = reusable ?? (this.runs.size + this.preparing >= this.maxConcurrent
       ? [...this.runs.values()].find(run => run.reclaimable) : undefined
     )
@@ -918,7 +996,7 @@ export class AntigravityRuntime {
         const value = await (params.name === parallel?.name ? run.dispatchBatch(scopedId, params.arguments) : run.dispatchCall(scopedId, params.name, params.arguments))
         // CLI adds timing prose around MCP responses. An explicit JSON envelope
         // preserves the boundary between exact client bytes and harness metadata.
-        result = { content: [{ type: "text", text: await run.mcpToolText(value) }], isError: value.is_error ?? false }
+        result = { content: [{ type: "text", text: value.mcpText ?? await run.mcpToolText(value) }], isError: value.is_error ?? false }
       } else return reply(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } })
       reply(res, 200, { jsonrpc: "2.0", id: rpc.id, result })
     } catch (error) { reply(res, 200, { jsonrpc: "2.0", id: rpcId ?? null, error: { code: -32603, message: String(error) } }) }

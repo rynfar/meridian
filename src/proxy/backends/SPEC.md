@@ -49,7 +49,17 @@ belong to [`chatgpt-backend`](../chatgpt/SPEC.md).)
   JSON array. Meridian publishes the allow-list before returning a file pointer.
   Concurrent file publications are serialized per run and identical results
   share one staged file. The existing attachment byte cap includes spilled
-  client result and followup files.
+  client result and followup files. A result that a pending live call accepts
+  reaches agy only as that call's MCP reply, within the inline limit or as a
+  file pointer; a `meridian_parallel` batch returns one combined reply under
+  the same rule. So agy's input-step limit does not apply to a live
+  tool-result batch within the HTTP request size limit, the estimated context
+  budget, and the 32 MiB conversation attachment cap. Meridian stages any
+  spilled result and followup files (including a `meridian_parallel` aggregate
+  file) before resolving any pending call, so context-budget or attachment-cap
+  refusals fail atomically before any call is marked consumed or delivered.
+  Replayed history (a lost owner, a retry, a retired warm process) still renders
+  results into stdin under the step guards in *Input and context budgets*.
 - Client setup writes where the client itself reads: Pi's directory is resolved
   by the shared `piAgentDirectory()` (`PI_CODING_AGENT_DIR` with Pi's own `~`
   expansion), the same as `meridian setup --client pi`.
@@ -112,19 +122,72 @@ submitted inputs. The count endpoint and the guard use a conservative estimate
 that accounts for dense Unicode text. Neither supplies the provider tokenizer.
 This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
-A separate estimated context budget reserves output space and uses submitted
-inputs, observed output and reported input usage. Reused processes take only
-new messages or results. A user message sent to a reused or restored
+A separate estimated context budget reserves output space for the next input.
+It charges the larger of two baselines:
+
+- Local: every input Meridian wrote to the process (prompts, tool-result
+  batches and image charges) plus all parent `agent_response` output `agy`
+  reported for this conversation. This is the only baseline before `agy`
+  reports any parent usage, for example on a fresh or restored process.
+- Observed: the input, cache-read and output tokens of the latest parent
+  `agent_response` model call `agy` reported for this conversation (including
+  history priming calls), plus the writes that call cannot have seen. `agy`'s
+  `input_tokens` excludes cache reads, so the observed baseline adds them. It
+  does not add earlier outputs, because the next call's input already contains
+  them. It also captures `agy`'s own system prompt, tool catalog and native
+  file reads, which the local baseline cannot see. On single-step runs,
+  non-parent child reports (`tool`, `subagent`, or a `conversation_id` that does
+  not match an `init`/restored parent ID; frames omitting `conversation_id`
+  follow `step_type`) do not overwrite `reportedOffset` or inflate local
+  `outputTokens`; frames carrying a non-matching `conversation_id` also do not
+  set `activitySinceReport` or block terminal write credit. Multi-step history
+  loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
+  differing from an established parent ID (native subagents use the
+  single-input policy).
+
+A write counts as seen by a reported call only when the write precedes the
+latest stdin prompt before that report. Tool results travel over MCP and can be
+accepted before the DONE frame of the call that requested them arrives, so
+within a turn a result batch stays charged until agy reports a call after the
+next stdin prompt. This is conservative: in long tool loops a warm process can
+retire earlier, or a result batch can be refused nearer the real limit, than an
+exact per-call ledger would allow.
+
+At a successful terminal result no client tool is pending. When agy reported a
+call after its last activity (an accepted result batch, or any response, tool
+or subagent step, with or without text), that reported call is the final one and has read every
+write, so all writes are credited. When agy produced activity after its latest
+report, for example when the call that requested a batch reports late and the
+final call reports nothing, the writes stay charged.
+
+A priming report that leaves no room for the next history or request part
+stops the load with the 400 `prompt is too long` error before Meridian writes
+that part.
+
+Reused processes take only new messages or results. A user message sent to a reused or restored
 conversation describes the JSON as the new input and directs the backend to
 use earlier answers and completed tool calls from the same conversation. The
-warm admission estimate includes this prompt text. When a continuation would
-exceed the budget, retire the cached process and start a bounded fresh replay. Do not partially
-resolve an oversized client tool batch.
+warm admission estimate includes this prompt text and the native tool catalog,
+but it renders attachments as placeholders, so it is only a pre-check. The
+rendered continuation is checked again before Meridian writes it. When either
+check finds that a continuation would exceed the budget, retire the cached
+process and start a bounded fresh replay in the same request. A live client
+tool-result batch is charged at its full text, with the image surcharge,
+although agy receives it as bounded MCP replies, because agy reads spilled
+files into its context within the same turn. A batch that would exceed the
+context budget returns 400 `prompt is too long` before any of its results
+resolves a pending call; Meridian never resolves part of a batch.
 
-`gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
-because agy reports a 131,072-token window. Other model IDs retain the
-480,000-token default. An explicit startup override applies across model
-IDs.
+Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
+use 1,000,000 estimated tokens against their reported 1,048,576-token
+window. The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
+`claude-opus-4-6-thinking`) use 230,000 against 250,000. The measured
+`gpt-oss-120b-medium` uses 120,000 against 131,072. Claude 5.5, Gemini
+orchestrators, and other model IDs retain the 480,000-token fallback.
+An explicit startup override can be at most 1,048,576 and applies to all IDs.
+By default, Meridian asks agy to delay auto-compaction until the full model
+window so that its warm passthrough history can extend beyond agy's default
+checkpoint. An explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes precedence.
 
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
@@ -180,10 +243,16 @@ failure at the 0-character tier is returned (the step-cap error when the cap
 caused it, otherwise the final-step size error). A restored process tries the
 single step first and plans the split when that step or its context check
 fails. Tool calls, tool results and system steering are never split, so a
-newest unit whose results alone exceed a step, steering that alone keeps the
-final step too large, and pending tool-result batches still return 400; the
+newest unit whose results alone exceed a step and steering that alone keeps
+the final step too large still return 400; the
 error's size breakdown adds a steering entry when the final step carries
-steering. Cold trim never starts past a complete unit that carries steering
+steering. When multi-step cold replay (opt-in chunked history or default
+lossless split) packs an older completed historical unit that alone exceeds one
+input step—for example, a large parallel tool-result batch accepted live—it
+shortens oversized historical tool results, arguments and text within that unit
+to fit one history loading step while keeping all tool pairs intact; the step
+count limit and newest-unit limits still apply. Cold trim never starts past a
+complete unit that carries steering
 after the current typed request: when keeping it does not fit, cold trim fails
 with `prompt is too long` and the request goes to the split. Structured output and native capability grants are not
 eligible. The plan checks every serialized step, the existing
@@ -239,6 +308,44 @@ Successful completion clears both clocks; a warm user turn starts fresh clocks.
 Timer replacement clears the prior handle first, and the phase deadline is
 validated before the absolute cap so invalid phase settings name the right option.
 
+## Response usage
+
+`agy` reports usage once for each model call it finishes, and one HTTP response
+can contain several model calls. For example, a client tool result larger than
+the inline MCP limit makes the model spend an extra `read_file` call before it
+answers. The top-level `usage` of a Messages response (JSON body, streamed
+`message_delta`, `onResponse`, the saved answer, and OpenAI Chat Completions /
+Responses translations) is the
+`input_tokens`/`cache_read_input_tokens`/`output_tokens` tuple of the latest
+parent `agent_response` model call that response consumed. All three fields come
+from that one call, so they describe the context size of the latest prompt.
+Child `tool` or `subagent` usage frames—and any frame carrying a
+`conversation_id` when no matching `init` or restored parent ID is established—do
+not overwrite response `usage` (frames omitting `conversation_id` count as
+parent when `step_type` is `agent_response`).
+
+When a response consumes no parent model call, for example a second queued tool
+call delivered on its own or a stop sequence reached before `agy` reports usage,
+it repeats the latest parent call observed in the current turn. A new warm turn
+clears that state before running, so a turn (or fresh run) that has observed no
+parent call reports zeros. `cache_creation_input_tokens` is always 0.
+
+Anthropic's convention sums all model calls (iterations) at the top level.
+Meridian departs from it because clients such as OpenCode read top-level usage
+as the current context size; summing doubled the reported context whenever
+`agy` made an extra call. For the same reason the response carries no
+per-iteration array, which those clients would sum again.
+
+Telemetry keeps spend: each request's record (`/telemetry`, `onTelemetry`,
+totals) sums every emitted model-call usage frame that response consumed
+(including `tool`, `subagent`, and single-step child `conversation_id`
+frames) plus the emitted usage of history priming steps. Multi-step history
+loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
+differing from an established parent ID rather than accumulating it. Any call
+whose usage `agy` never emitted or that was not consumed before termination is
+outside that sum.
+Saved-answer replay returns the stored usage unchanged and records no new spend.
+
 ## Client-tool allowance
 
 The live conversation's cumulative client-tool count and MCP request replay
@@ -255,14 +362,35 @@ A restored live process starts a fresh counter; this is not a persistent native
 conversation lifetime ledger. Model/turn and pending-tool deadlines remain
 independent of the allowance.
 
+## Streaming response hold
+
+Streaming Messages responses hold committing HTTP `200 text/event-stream` until
+the first validated deliverable output arrives (`text` chunk after stop-sequence
+buffering, validated `tool_use` batch after `tool_choice` checks, or valid empty
+completion after `forcedAgTool` validation) or `MERIDIAN_AGY_STREAM_HOLD_MS`
+elapses. Usage events, discarded forced-tool text, and pre-validation errors
+(such as 401/429/502/503 or 422 structured-output stop collisions) never commit
+the stream; failures before commitment return their real HTTP status and
+`Retry-After` as JSON so upstream gateways can fail over.
+
+`MERIDIAN_AGY_STREAM_HOLD_MS` defaults to `45000`, caps at `90000`, and treats
+`0` as disabled (immediate commit); trimmed strings that are empty or not
+non-negative base-10 integer literals fall back to `45000`. No SSE `ping`
+heartbeats emit during the hold; once `200` commits (on validated output or
+timeout), `message_start` and 10-second `ping` heartbeats begin and any later
+failure is delivered inside SSE `event: error`. Foreground OpenAI streaming
+routes (`/v1/chat/completions`, `/v1/responses`) propagate pre-commit statuses,
+while already-queued background Responses jobs record failures in the job object.
+
 ## Known limitations
 
 - **Platform verification.** Authenticated acceptance exists on macOS arm64
   (agy 1.2.7, Pi 0.72.1, OpenCode V1 1.18.31) and, for the core, Pi-client and
   account-settings gates, on Linux x64 (agy 1.5.5, Pi 1.5.2, 2026-11-12; agy
-  1.5.13, Pi 1.3.0, 2026-11-22); the compatibility gate now pins agy 1.5.13, so
-  the frozen macOS gates pinning the 1.2.7 binary hash await a 1.5.13 re-run on
-  that platform. Windows remains
+  1.5.13, Pi 1.3.0, 2026-11-22; agy 1.5.27, 2026-12-09). The compatibility
+  gate pins agy 1.5.27, with Linux x64 evidence (and earlier 1.5.17 Linux
+  arm64 verification). The frozen macOS gates pinning the 1.2.7 binary hash
+  await a 1.5.27 re-run on that platform. Windows remains
   unverified.
 - **Active-task reattachment** after a restart and **automatic reconciliation of
   uncertain tool outcomes** are unfinished; an unclean restart returns 409 with

@@ -17,10 +17,10 @@ export class AgAttachments {
   private writeTail = Promise.resolve()
   private bytes = 0
   private fetches = 0
-  constructor(private readonly workspace: string, private readonly signal?: AbortSignal) {}
+  constructor(private readonly workspace: string, private readonly signal?: AbortSignal, private readonly maxBytes = 32 * 1024 * 1024) {}
   private reserve(bytes: number): void {
     this.bytes += bytes
-    if (this.bytes > 32 * 1024 * 1024 || this.paths.size >= 64) throw new AntigravityError("Conversation attachments exceed 32 MiB or 64 rendered images", 413)
+    if (this.bytes > this.maxBytes || this.paths.size >= 64) throw new AntigravityError("Conversation attachments exceed 32 MiB or 64 rendered images", 413)
     if (this.signal?.aborted) throw new AntigravityError("Attachment processing cancelled", 499)
   }
   get present(): boolean { return this.paths.size > 0 }
@@ -122,7 +122,7 @@ export class AgAttachments {
     return this.writeInOrder(async () => {
       if (this.signal?.aborted) throw new AntigravityError("Attachment processing cancelled", 499)
       if (!this.texts.has(path)) {
-        if (this.bytes + bytes.length > 32 * 1024 * 1024) throw new AntigravityError("Conversation attachments exceed 32 MiB", 413)
+        if (this.bytes + bytes.length > this.maxBytes) throw new AntigravityError("Conversation attachments exceed 32 MiB", 413)
         this.bytes += bytes.length
         await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
         this.texts.add(path)
