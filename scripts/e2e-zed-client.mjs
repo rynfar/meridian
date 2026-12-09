@@ -242,9 +242,14 @@ try {
   // The model may quote the 2 KB sample the notice carries; the 300 KB result itself must not come back.
   assert(turn4.message.content.length < 20_000, `the oversized result leaked into the answer (${turn4.message.content.length} chars)`)
   // Two valid live outcomes when the proxy returns is_error: either a narrowed tool retry
-  // (tool-only turn, where opt-in inline notes stay suppressed) or a direct prose answer.
+  // (silent tool-only retry stays prose-free; narrated retry prepends the opt-in note)
+  // or a direct prose answer prepending the opt-in note.
+  if (turn4.message.content.length > 0) {
+    assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
+      `turn 4 prose did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
+    assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
+  }
   if (turn4.finish === "tool_calls") {
-    assert.equal(turn4.message.content, "", "tool-only retry must not carry synthetic proxy prose")
     const narrowedCall = turn4.message.tool_calls[0]
     assert(narrowedCall && narrowedCall.function?.name === "terminal", "narrowed retry did not call terminal")
     await sleep(2000)
@@ -256,7 +261,7 @@ try {
         { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
         { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
         { role: "tool", tool_call_id: call4.id, content: hugeResult },
-        { role: "assistant", content: null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
+        { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
         { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
       ],
     }, { stream: true })
@@ -267,9 +272,7 @@ try {
     assert(turn4Narrowed.message.content.length > 0, "narrowed follow-up returned empty answer")
     assert.equal(turn4Narrowed.headers.get("x-meridian-tool-results-withheld"), null)
   } else {
-    assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
-      `turn 4 did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
-    assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
+    assert(turn4.message.content.length > 0, "turn 4 returned empty prose")
   }
 
   // Turn 5: deterministic prose check with MERIDIAN_TOOL_RESULT_NOTE=1 (no tools advertised
