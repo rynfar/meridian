@@ -223,10 +223,11 @@ describe("auth audit: every registered prefix is protected when MERIDIAN_API_KEY
   // `/drain` mutates admission, so #1282 requires the configured API key in
   // addition to the actual loopback/no-Origin/no-forwarding checks.
   //
-  // `/login` and `/logout` are the browser's way to present and drop the
-  // configured key (admin-cookie-login.test.ts): a sign-in page that required
-  // being signed in would be unreachable. They mint a cookie only for the
-  // correct key and disclose nothing.
+  // `/login` and `/logout` are the admin browser's way to exchange the configured
+  // key for an opaque revocable session cookie and clear it (admin-cookie-login.test.ts):
+  // a sign-in page that required being signed in would be unreachable. Both require
+  // same-origin headers on POST, mint/clear cookies only for admin routes, and
+  // disclose nothing.
   const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/login", "/logout"])
 
   it("rejects unauthenticated requests to every non-public route prefix", async () => {

@@ -248,6 +248,13 @@ Active+priority shows the mode beside the preferred Claude profile. The active
 ChatGPT seat keeps its own profile display. After a profile or routing change,
 call `window.meridianHeaderRefresh()` so the header updates immediately.
 
+**Unauthenticated exception pages.** `/callback` (`src/telemetry/loginCallbackPage.ts`)
+and `/login` (`src/telemetry/loginPage.ts`) omit `profileBarCss/Html/Js` because
+they render before or outside admin session authentication, while the header
+polls gated admin endpoints. Both pages still prepend `themeCss`, avoid page-level
+body backgrounds, use tokens only, and follow §6 component rules (outlined accent
+buttons on `--surface2` and `--accent2` inline code chips).
+
 ## 5. Typography & numbers
 
 - **UI stack:** `-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif`
