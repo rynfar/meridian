@@ -11,6 +11,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -110,6 +111,8 @@ async function chat(label, body, { stream = false } = {}) {
     withheld: response.headers.get("x-meridian-tool-results-withheld"),
     withheldLive: response.headers.get("x-meridian-tool-results-withheld-live"),
     withheldTools: response.headers.get("x-meridian-tool-results-withheld-tools"),
+    compacted: response.headers.get("x-meridian-context-compacted"),
+    compactedTrigger: response.headers.get("x-meridian-context-compacted-trigger"),
     answer: (message.content ?? "").slice(0, 120),
     toolCalls: (message.tool_calls ?? []).map(c => ({ name: c.function?.name, args: c.function?.arguments })) }))
   return { message, finish, cached, row, headers: response.headers }
@@ -249,6 +252,12 @@ try {
       `turn 4 prose did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
     assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
   }
+  const historyAfterTurn4 = [
+    ...history3,
+    { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
+    { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
+    { role: "tool", tool_call_id: call4.id, content: hugeResult },
+  ]
   if (turn4.finish === "tool_calls") {
     const narrowedCall = turn4.message.tool_calls[0]
     assert(narrowedCall && narrowedCall.function?.name === "terminal", "narrowed retry did not call terminal")
@@ -256,17 +265,15 @@ try {
     assert.equal(typeof narrowedArgs.command, "string", "narrowed retry did not supply a command string")
     assert.notEqual(narrowedArgs.command.trim(), "cat build.log", "retry repeated full cat build.log instead of narrowing")
     await sleep(2000)
+    const narrowedMessages = [
+      ...historyAfterTurn4,
+      { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
+      { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
+    ]
     const turn4Narrowed = await chat("turn-4-narrowed-result", {
       prompt_cache_key: threadId,
       tools: [terminalTool],
-      messages: [
-        ...history3,
-        { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
-        { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
-        { role: "tool", tool_call_id: call4.id, content: hugeResult },
-        { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
-        { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
-      ],
+      messages: narrowedMessages,
     }, { stream: true })
     assert.equal(turn4Narrowed.row.adapter, "zed")
     assert.equal(turn4Narrowed.row.lineageType, "continuation", "turn 4 narrowed follow-up did not resume the thread")
@@ -274,8 +281,14 @@ try {
     assert.equal(turn4Narrowed.finish, "stop", "narrowed follow-up did not finish in prose")
     assert(turn4Narrowed.message.content.length > 0, "narrowed follow-up returned empty answer")
     assert.equal(turn4Narrowed.headers.get("x-meridian-tool-results-withheld"), null)
+    historyAfterTurn4.push(
+      { role: "assistant", content: turn4.message.content || null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
+      { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
+      { role: "assistant", content: turn4Narrowed.message.content },
+    )
   } else {
     assert(turn4.message.content.length > 0, "turn 4 returned empty prose")
+    historyAfterTurn4.push({ role: "assistant", content: turn4.message.content })
   }
 
   // Turn 5: deterministic prose check with MERIDIAN_TOOL_RESULT_NOTE=1 (no tools advertised
@@ -301,15 +314,94 @@ try {
   assert(turn5.message.content.includes(" per result ("), "turn 5 note did not name the per-result limit")
   assert(turn5.message.content.length < 20_000, `the oversized result leaked into turn 5 (${turn5.message.content.length} chars)`)
 
+  // Turn 6: opt-in MERIDIAN_COMPACTION_NOTE=1 on `/compact` typed as a message.
+  // Claude Code runs its slash command and compacts without emitting an assistant
+  // message; the streamed answer must be the proxy's opt-in note ending cleanly.
+  process.env.MERIDIAN_COMPACTION_NOTE ??= "1"
+  await sleep(2000)
+  const turn6 = await chat("turn-6-compact", {
+    prompt_cache_key: threadId,
+    tools: [terminalTool],
+    messages: [...historyAfterTurn4, { role: "user", content: "/compact" }],
+  }, { stream: true })
+  assert.equal(turn6.row.adapter, "zed")
+  assert.equal(turn6.row.lineageType, "continuation", "the /compact turn did not resume the thread")
+  assert(turn6.message.content.startsWith("[meridian] Claude Code compacted this conversation's context on request: "),
+    `turn 6 did not start with the compaction note: ${turn6.message.content.slice(0, 200)}`)
+  assert(/ tokens before, [\d,]+ tokens after\. /.test(turn6.message.content), "the note did not carry both token counts")
+  assert.equal(turn6.finish, "stop", "the /compact turn did not end with a finish_reason")
+
+  // Turn 7: continuation after compaction still knows the first turn (`ALPHA`).
+  await sleep(2000)
+  const turn7 = await chat("turn-7-after-compaction", {
+    prompt_cache_key: threadId,
+    tools: [terminalTool],
+    messages: [
+      ...historyAfterTurn4,
+      { role: "user", content: "/compact" },
+      { role: "assistant", content: turn6.message.content },
+      { role: "user", content: "What was the very first thing I asked you to reply with? Answer with that word only." },
+    ],
+  })
+  assert.equal(turn7.row.adapter, "zed")
+  assert.equal(turn7.row.lineageType, "continuation", "turn 7 did not resume the thread")
+  assert(turn7.message.content.includes("ALPHA"), `the compacted thread lost its first turn: ${turn7.message.content.slice(0, 200)}`)
+
+  // Turn 8: default-OFF `/compact` non-stream check on a fresh thread: no `[meridian]`
+  // prose in the body, while out-of-band `x-meridian-context-compacted*` headers arrive.
+  const prevCompactionNote = process.env.MERIDIAN_COMPACTION_NOTE
+  delete process.env.MERIDIAN_COMPACTION_NOTE
+  try {
+    const offThreadId = `compact-off-${randomUUID()}`
+    await sleep(2000)
+    const seedOff = await chat("turn-8-seed", {
+      prompt_cache_key: offThreadId,
+      messages: [
+        { role: "system", content: agentSystem },
+        { role: "user", content: "Reply with exactly BETA." },
+      ],
+    })
+    assert(seedOff.message.content.includes("BETA"), "turn 8 seed gave the wrong answer")
+    await sleep(2000)
+    const turn8 = await chat("turn-8-compact-default-off", {
+      prompt_cache_key: offThreadId,
+      messages: [
+        { role: "system", content: agentSystem },
+        { role: "user", content: "Reply with exactly BETA." },
+        { role: "assistant", content: seedOff.message.content },
+        { role: "user", content: "/compact" },
+      ],
+    })
+    assert.equal(turn8.row.adapter, "zed")
+    assert.equal(turn8.row.lineageType, "continuation", "turn 8 /compact did not resume the off thread")
+    assert.equal(turn8.headers.get("x-meridian-context-compacted"), "1", "missing x-meridian-context-compacted header")
+    assert.equal(turn8.headers.get("x-meridian-context-compacted-trigger"), "manual", "wrong x-meridian-context-compacted-trigger header")
+    assert(!turn8.message.content.includes("[meridian]"), `default-off /compact leaked proxy prose: ${turn8.message.content.slice(0, 200)}`)
+  } finally {
+    if (prevCompactionNote !== undefined) process.env.MERIDIAN_COMPACTION_NOTE = prevCompactionNote
+  }
+
   const healthRes = await fetch(`${base}/health`)
   const health = healthRes.ok || healthRes.status === 503 ? await healthRes.json() : {}
   const pkg = JSON.parse(readFileSync(join(meridianRoot, "package.json"), "utf8"))
-  const sdkVersion = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  const sdkDeclared = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  let sdkInstalled = null
+  try {
+    const req = createRequire(join(meridianRoot, "package.json"))
+    const sdkPkgPath = req.resolve("@anthropic-ai/claude-agent-sdk/package.json")
+    sdkInstalled = JSON.parse(readFileSync(sdkPkgPath, "utf8"))?.version ?? null
+  } catch {
+    const directPkg = join(meridianRoot, "node_modules/@anthropic-ai/claude-agent-sdk/package.json")
+    if (existsSync(directPkg)) {
+      sdkInstalled = JSON.parse(readFileSync(directPkg, "utf8"))?.version ?? null
+    }
+  }
   console.log(JSON.stringify({
     pass: true,
     model,
     node: process.version,
-    sdk: sdkVersion,
+    sdk: sdkInstalled ?? sdkDeclared,
+    sdkDeclared,
     build: health.build ?? null,
     meridianRoot,
     serverModule,

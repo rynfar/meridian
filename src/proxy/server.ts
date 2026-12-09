@@ -110,6 +110,16 @@ import {
   type ToolResultCut,
   type ToolResultLimits,
 } from "./toolResultLimits"
+import {
+  COMPACTION_HEADER,
+  COMPACTION_TRIGGER_HEADER,
+  describeCompaction,
+  extractCompaction,
+  formatCompactionHeaders,
+  formatCompactionNote,
+  isCompactionNoteEnabled,
+  type Compaction,
+} from "./compactionNote"
 import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
@@ -776,17 +786,35 @@ function logToolResultCuts(cuts: readonly ToolResultCut[], limits: ToolResultLim
   }
 }
 
-function copyWithheldHeaders(from: Headers): Record<string, string> {
+function copyHeaders(from: Headers, names: readonly string[]): Record<string, string> {
   const headers: Record<string, string> = {}
-  for (const name of [
-    TOOL_RESULTS_WITHHELD_HEADER,
-    TOOL_RESULTS_WITHHELD_LIVE_HEADER,
-    TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
-  ]) {
+  for (const name of names) {
     const value = from.get(name)
     if (value !== null) headers[name] = value
   }
   return headers
+}
+
+function copyWithheldHeaders(from: Headers): Record<string, string> {
+  return copyHeaders(from, [
+    TOOL_RESULTS_WITHHELD_HEADER,
+    TOOL_RESULTS_WITHHELD_LIVE_HEADER,
+    TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
+  ])
+}
+
+function copyCompactionHeaders(from: Headers): Record<string, string> {
+  return copyHeaders(from, [
+    COMPACTION_HEADER,
+    COMPACTION_TRIGGER_HEADER,
+  ])
+}
+
+/** Log a compaction Claude Code ran inside this request's session. */
+function logCompaction(compaction: Compaction, requestId: string): void {
+  const message = `${requestId} ${describeCompaction(compaction)}`
+  plog(`[PROXY] ${message}`)
+  diagnosticLog.log({ level: "info", category: "token", message, requestId })
 }
 
 function logLateIdleDeadline(mode: string): (late: LateIdleDeadline) => void {
@@ -4693,6 +4721,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const withheldNote = !isToolResultNoteEnabled() || proxyNotesOff
         ? ""
         : formatWithheldNote(cappedToolResults.liveCuts, toolResultLimits)
+      const compactionNoteEnabled = isCompactionNoteEnabled() && !proxyNotesOff && !outputFormat
 
       // Budget only the replay payload, never the lineage or SDK UUID mapping.
       const replaySource = messagesToConvert
@@ -5527,6 +5556,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         if (!stream) {
           const contentBlocks: Array<Record<string, unknown>> = []
+          const compactions: Compaction[] = []
+          const compactionNotes: string[] = []
           let assistantMessages = 0
           let hasStructuredOutput = false
           let structuredOutput: unknown
@@ -5565,6 +5596,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           let nextPassthroughToolCallAssistantUuid: string | undefined
           let nextPassthroughToolCallIds: string[] | undefined
           let sawCanonicalResult = false
+          let sawResultError = false
+          let assistantRefusal: AssistantRefusal | null = null
           let mappingInvalidated = false
           const invalidateNonStreamMapping = async (): Promise<boolean> => {
             if (isIndependentSession || mappingInvalidated) return true
@@ -5619,6 +5652,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               let managedCreationAttemptStarted = false
               let singleTurnCapLifted = false
               while (true) {
+                compactions.length = 0
+                compactionNotes.length = 0
+                sawResultError = false
+                assistantRefusal = null
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
                     await rotateManagedCreationTarget("non_stream_retry")
@@ -5803,6 +5840,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                    compactions.length = 0
+                    compactionNotes.length = 0
+                    sawResultError = false
+                    assistantRefusal = null
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -5923,6 +5964,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   : returnedSessionId
                 validateManagedForkResult(returnedSessionId)
               }
+              const compaction = extractCompaction(message)
+              if (compaction) {
+                logCompaction(compaction, requestMeta.requestId)
+                claudeLog("session.context_compacted", {
+                  mode: "non_stream",
+                  trigger: compaction.trigger,
+                  preTokens: compaction.preTokens,
+                  postTokens: compaction.postTokens,
+                  durationMs: compaction.durationMs,
+                })
+                if (!earlyStopFired) {
+                  compactions.push(compaction)
+                  if (compactionNoteEnabled) compactionNotes.push(formatCompactionNote(compaction))
+                }
+              }
               // Passthrough single-turn guard: once the model re-emits a call it
               // already made (detected in the PreToolUse hook between turns), it
               // has stopped making progress and is looping against the blocked
@@ -6011,6 +6067,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }
               }
               if (message.type === "assistant") {
+                assistantRefusal = assistantRefusalOf(message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
                 // One Anthropic assistant response may combine several SDK
@@ -6110,6 +6167,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // Prefer the result usage when present. See issue #449.
               if (message.type === "result") {
                 sawCanonicalResult = true
+                if ((message as { is_error?: unknown }).is_error === true) sawResultError = true
                 const resultUsage = (message as { usage?: unknown }).usage as TokenUsage | undefined
                 if (resultUsage) {
                   lastUsage = { ...lastUsage, ...resultUsage }
@@ -6355,24 +6413,39 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
           }
 
-          // Opt-in tool-result note (`MERIDIAN_TOOL_RESULT_NOTE=1`): prepend to
-          // the first real assistant text block only, so tool-only turns,
-          // empty-response fallbacks, and structured outputs never receive prose.
+          // Opt-in tool-result and compaction notes: prepend to the first real
+          // assistant text block only, so tool-only turns, empty-response
+          // fallbacks, auxiliary/keyless requests, and structured outputs never
+          // receive proxy prose. A compaction-only turn (e.g. manual `/compact`)
+          // answers with its note when opted in instead of a generic fallback.
           const firstModelTextBlock = contentBlocks.find(
             (b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string" && b.text.length > 0,
           )
-          if (withheldNote && !outputFormat && firstModelTextBlock) {
-            firstModelTextBlock.text = withheldNote + firstModelTextBlock.text
-            claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
+          if (!outputFormat && firstModelTextBlock) {
+            let leadingPrefix = ""
+            if (withheldNote) {
+              leadingPrefix += withheldNote
+              claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
+            }
+            if (compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+              leadingPrefix += compactionNotes.join("")
+              claudeLog("response.context_compacted", { mode: "non_stream", placement: "leading", count: compactionNotes.length })
+            }
+            if (leadingPrefix) firstModelTextBlock.text = leadingPrefix + firstModelTextBlock.text
           }
 
-          // If no content at all, add a fallback text block
+          // If no content at all, emit opt-in compaction note (when present) or fallback text block.
           if (contentBlocks.length === 0) {
-            contentBlocks.push({
-              type: "text",
-              text: "I can help with that. Could you provide more details about what you'd like me to do?"
-            })
-            claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
+            if (!outputFormat && compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+              contentBlocks.push({ type: "text", text: compactionNotes.join("") })
+              claudeLog("response.context_compacted", { mode: "non_stream", placement: "compaction_only", count: compactionNotes.length })
+            } else {
+              contentBlocks.push({
+                type: "text",
+                text: "I can help with that. Could you provide more details about what you'd like me to do?"
+              })
+              claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
+            }
           }
 
           const totalDurationMs = Date.now() - requestStartAt
@@ -6582,6 +6655,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               "Content-Type": "application/json",
               "X-Claude-Session-ID": responseSessionId,
               ...withheldHeaders,
+              ...formatCompactionHeaders(compactions),
             }
           })
         }
@@ -6726,6 +6800,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
             let messageStartEmitted = false
             let withheldNoteEmitted = false
+            // Opt-in compaction notes waiting for the next real non-empty text
+            // delta or clean turn-end closure (never emitted on open blocks or
+            // tool-only turns).
+            const pendingCompactionNotes: string[] = []
             // Claude Code re-sends a turn without streaming when its stream fails
             // before message_start (a burst rate_limit_error does this). Such a
             // turn arrives only as assistant messages, never as stream events, so
@@ -6744,6 +6822,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             let nextPassthroughToolCallAssistantUuid: string | undefined
             let nextPassthroughToolCallIds: string[] | undefined
             let sawCanonicalResult = false
+            let sawResultError = false
             let assistantRefusal: AssistantRefusal | null = null
             // The CLI sometimes refuses a client call before the PreToolUse
             // hook runs: a bare tool name, or arguments it cannot parse. A
@@ -6969,16 +7048,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     ? block as { type?: unknown; text?: unknown }
                     : undefined
                   if (
-                    withheldNote &&
-                    !withheldNoteEmitted &&
-                    !outputFormat &&
                     rawBlock?.type === "text" &&
                     typeof rawBlock.text === "string" &&
-                    rawBlock.text.length > 0
+                    rawBlock.text.length > 0 &&
+                    !outputFormat
                   ) {
-                    withheldNoteEmitted = true
-                    blockToForward = { ...rawBlock, text: withheldNote + rawBlock.text }
-                    claudeLog("response.tool_results_withheld", { mode: "stream", source: "unstreamed_envelope", count: cappedToolResults.liveCuts.length })
+                    let notePrefix = ""
+                    if (withheldNote && !withheldNoteEmitted) {
+                      withheldNoteEmitted = true
+                      notePrefix += withheldNote
+                      claudeLog("response.tool_results_withheld", { mode: "stream", source: "unstreamed_envelope", count: cappedToolResults.liveCuts.length })
+                    }
+                    if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+                      const count = pendingCompactionNotes.length
+                      notePrefix += pendingCompactionNotes.splice(0).join("")
+                      claudeLog("response.context_compacted", { mode: "stream", source: "unstreamed_envelope", placement: "leading", count })
+                    }
+                    if (notePrefix) blockToForward = { ...rawBlock, text: notePrefix + rawBlock.text }
                   }
                   const frames = unstreamedAssistantBlockFrames(blockToForward, nextClientBlockIndex, allowUnstreamedThinking)
                   if (frames.length === 0) continue
@@ -7090,6 +7176,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 let singleTurnCapLifted = false
 
                 while (true) {
+                  pendingCompactionNotes.length = 0
+                  sawResultError = false
+                  assistantRefusal = null
                   if (managedForkTarget) {
                     if (managedCreationAttemptStarted) {
                       await rotateManagedCreationTarget("stream_retry")
@@ -7243,6 +7332,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                      pendingCompactionNotes.length = 0
+                      sawResultError = false
+                      assistantRefusal = null
                       yield* runSdkQueryAttempt(buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -7419,6 +7511,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       : returnedSessionId
                     validateManagedForkResult(returnedSessionId)
                   }
+                  const compaction = extractCompaction(message)
+                  if (compaction) {
+                    logCompaction(compaction, requestMeta.requestId)
+                    claudeLog("session.context_compacted", {
+                      mode: "stream",
+                      trigger: compaction.trigger,
+                      preTokens: compaction.preTokens,
+                      postTokens: compaction.postTokens,
+                      durationMs: compaction.durationMs,
+                    })
+                    if (compactionNoteEnabled && !awaitingEarlyStopDrain && !earlyStopFired && !streamClosed) {
+                      pendingCompactionNotes.push(formatCompactionNote(compaction))
+                    }
+                  }
                   let assistantAddedForwardedCall = false
                   if (earlyStopEnabled && message.type === "assistant" && !earlyStopFired) {
                     const expectedBefore = earlyStop.expected.size
@@ -7468,6 +7574,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (message.type === "result") {
                     sawCanonicalResult = true
+                    if ((message as { is_error?: unknown }).is_error === true) sawResultError = true
                     const resultUsage = (message as { usage?: unknown }).usage as TokenUsage | undefined
                     if (resultUsage) lastUsage = { ...lastUsage, ...resultUsage }
                     if (outputFormat && "structured_output" in message) {
@@ -7727,27 +7834,45 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       pendingTerminalDelta = payload
                     } else {
                       if (
-                        withheldNote &&
-                        !withheldNoteEmitted &&
-                        !outputFormat &&
                         eventType === "content_block_delta" &&
                         (event as { delta?: { type?: unknown; text?: unknown } }).delta?.type === "text_delta" &&
                         typeof (event as { delta?: { text?: unknown } }).delta?.text === "string" &&
-                        (event as { delta: { text: string } }).delta.text.length > 0
+                        (event as { delta: { text: string } }).delta.text.length > 0 &&
+                        !outputFormat
                       ) {
-                        withheldNoteEmitted = true
-                        const noteEvent = {
-                          type: "content_block_delta",
-                          index: (event as { index?: number }).index,
-                          delta: { type: "text_delta", text: withheldNote },
+                        const hadTextBeforeNotes = textEventsForwarded > 0
+                        if (withheldNote && !withheldNoteEmitted) {
+                          withheldNoteEmitted = true
+                          const noteEvent = {
+                            type: "content_block_delta",
+                            index: (event as { index?: number }).index,
+                            delta: { type: "text_delta", text: withheldNote },
+                          }
+                          if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "withheld_note_delta")) {
+                            break
+                          }
+                          eventsForwarded += 1
+                          textEventsForwarded += 1
+                          textCharsForwarded += withheldNote.length
+                          claudeLog("response.tool_results_withheld", { mode: "stream", source: "stream_event", count: cappedToolResults.liveCuts.length })
                         }
-                        if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "withheld_note_delta")) {
-                          break
+                        if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+                          const placement = hadTextBeforeNotes ? "mid_turn" : "leading"
+                          const count = pendingCompactionNotes.length
+                          const compactionText = pendingCompactionNotes.splice(0).join("")
+                          const noteEvent = {
+                            type: "content_block_delta",
+                            index: (event as { index?: number }).index,
+                            delta: { type: "text_delta", text: compactionText },
+                          }
+                          if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "compaction_note_delta")) {
+                            break
+                          }
+                          eventsForwarded += 1
+                          textEventsForwarded += 1
+                          textCharsForwarded += compactionText.length
+                          claudeLog("response.context_compacted", { mode: "stream", source: "stream_event", placement, count })
                         }
-                        eventsForwarded += 1
-                        textEventsForwarded += 1
-                        textCharsForwarded += withheldNote.length
-                        claudeLog("response.tool_results_withheld", { mode: "stream", source: "stream_event", count: cappedToolResults.liveCuts.length })
                       }
                       if (!safeEnqueue(payload, `stream_event:${eventType}`)) {
                         break
@@ -8493,6 +8618,63 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
               if (!streamClosed) {
                 const unstreamedStopReason = openUnstreamedEnvelope()
+                const emitClosedCompactionBlock = (
+                  noteText: string,
+                  source: string,
+                  placement: string,
+                  count: number,
+                ): boolean => {
+                  const noteIndex = nextClientBlockIndex++
+                  const frames: Array<[string, Record<string, unknown>]> = [
+                    ["content_block_start", { type: "content_block_start", index: noteIndex, content_block: { type: "text", text: "" } }],
+                    ["content_block_delta", { type: "content_block_delta", index: noteIndex, delta: { type: "text_delta", text: noteText } }],
+                    ["content_block_stop", { type: "content_block_stop", index: noteIndex }],
+                  ]
+                  for (const [frameType, data] of frames) {
+                    if (!safeEnqueue(encoder.encode(`event: ${frameType}\ndata: ${JSON.stringify(data)}\n\n`), `${source}_${frameType}`)) {
+                      return false
+                    }
+                    eventsForwarded += 1
+                    if (frameType === "content_block_start") contentBlocksForwarded += 1
+                    if (frameType === "content_block_delta") {
+                      textEventsForwarded += 1
+                      textCharsForwarded += noteText.length
+                    }
+                  }
+                  claudeLog("response.context_compacted", { mode: "stream", source, placement, count })
+                  return true
+                }
+                let noteOnlyStopReason: string | undefined
+                if (!messageStartEmitted && pendingCompactionNotes.length > 0 && !outputFormat && capturedToolUses.length === 0 && !assistantRefusal && !sawResultError) {
+                  if (safeEnqueue(encoder.encode(
+                    `event: message_start\ndata: ${JSON.stringify({
+                      type: "message_start",
+                      message: {
+                        id: `msg_${Date.now()}`, type: "message", role: "assistant", model,
+                        content: [], stop_reason: null, stop_sequence: null, usage: lastUsage ?? {},
+                      },
+                    })}\n\n`
+                  ), "compaction_only_message_start")) {
+                    messageStartEmitted = true
+                    eventsForwarded += 1
+                    noteOnlyStopReason = "end_turn"
+                    const count = pendingCompactionNotes.length
+                    emitClosedCompactionBlock(pendingCompactionNotes.splice(0).join(""), "compaction_only_turn", "compaction_only", count)
+                  }
+                } else if (
+                  messageStartEmitted &&
+                  pendingCompactionNotes.length > 0 &&
+                  !outputFormat &&
+                  textEventsForwarded > 0 &&
+                  streamedToolUseIds.size === 0 &&
+                  capturedToolUses.length === 0 &&
+                  openClientBlocks.size === 0 &&
+                  !assistantRefusal &&
+                  !sawResultError
+                ) {
+                  const count = pendingCompactionNotes.length
+                  emitClosedCompactionBlock(pendingCompactionNotes.splice(0).join(""), "trailing_compaction", "trailing", count)
+                }
                 const unseenToolUses = capturedToolUses.filter(tu => !streamedToolUseIds.has(tu.id))
 
                 // In passthrough mode, emit captured tool_use blocks as stream events
@@ -8582,7 +8764,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 assertPriorityPublicationReady()
                 await finalizePriorityPublication()
                 if (messageStartEmitted) {
-                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason)
+                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason ?? noteOnlyStopReason)
                   sendTerminalStop("final_message_stop")
                 }
 
@@ -12457,6 +12639,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
       for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
+      for (const [k, v] of Object.entries(copyCompactionHeaders(internalRes.headers))) c.header(k, v)
       return c.json(translateAnthropicToOpenAi(anthropicRes, completionId, model, created, {
         thinkingPassthrough: sdkFeatures.thinkingPassthrough
       }))
@@ -12664,6 +12847,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
       for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
+      for (const [k, v] of Object.entries(copyCompactionHeaders(internalRes.headers))) c.header(k, v)
       return c.json(translateAnthropicToResponses(anthropicRes, ctx))
     }
 

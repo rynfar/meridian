@@ -38,10 +38,10 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
-- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `models`, `tools`,
+- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits` are additionally pure.
+  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - No `as any`, `@ts-ignore`, `@ts-expect-error` or empty catch blocks.
@@ -342,6 +342,28 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   prompt messages before replay budgeting and lineage-neutral rendering, and
   inside `buildFreshPrompt` for fallback replays; lineage and SDK UUID mappings
   retain the client's original messages.
+- **Compaction observability and opt-in notes (`compactionNote.ts`).** Every
+  SDK `system`/`compact_boundary` message is logged (`context_compacted` in
+  `/telemetry/logs`, `session.context_compacted` in structured logs) and exposed
+  on non-stream JSON responses (`/v1/messages`, `/v1/chat/completions`, and
+  `/v1/responses`) via out-of-band `x-meridian-context-compacted` and
+  `x-meridian-context-compacted-trigger` headers (SSE HTTP headers flush before
+  in-turn compaction arrives). Inline `[meridian] Claude Code compacted …`
+  assistant notes are **opt-in and disabled by default** (`MERIDIAN_COMPACTION_NOTE=1`,
+  overridden off by `MERIDIAN_NO_COMPACTION_NOTE=1`). When opted in, notes
+  inject cleanly before the first real non-empty `text_delta` (or first real
+  text block non-stream), inside a clean closed trailing text block on a
+  pure-prose stream (`openClientBlocks.size === 0`), or as the turn's answer on
+  a compaction-only turn (such as manual `/compact`) — never nested inside open
+  SSE blocks and suppressed on tool-only turns, auxiliary/keyless requests (e.g.
+  Zed title/summary via `adapter.isAuxiliaryRequest`), and structured outputs
+  (including `/v1/responses` `text.format` and `/v1/chat/completions`
+  `response_format` alongside tools). Non-stream and unstreamed-envelope
+  responses observe the full turn before writing, so `result.is_error` and
+  `stop_reason: "refusal"` suppress all compaction notes even when assistant text
+  is present; on live SSE streams, `result.is_error` and `stop_reason: "refusal"`
+  suppress unemitted, compaction-only, trailing, and subsequent notes (a note
+  already flushed before streamed `text_delta` cannot be retracted retroactively).
 
 ## Zed Chat Completions
 
