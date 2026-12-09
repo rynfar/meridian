@@ -281,7 +281,12 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
   modelFamily: ClaudeModelFamily
 }
 
-type Mark = { until: number; reason: string }
+export interface ExhaustionMarkOptions {
+  weeklyUsageAt?: number
+  confirmedWeekly?: boolean
+}
+
+type Mark = { until: number; reason: string; weeklyUsageAt?: number; confirmedWeekly?: boolean }
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -299,10 +304,21 @@ export class ProfileExhaustion {
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
   constructor(private readonly now: () => number = Date.now) {}
 
-  mark(id: string, until: number, reason: string): void {
+  mark(id: string, until: number, reason: string, options?: ExhaustionMarkOptions): void {
     const existing = this.marks.get(id)
-    if (existing && existing.until >= until) return
-    this.marks.set(id, { until, reason })
+    const keepExisting = existing !== undefined && existing.until >= until
+    const mark = keepExisting ? existing : { until, reason }
+    const sameMark = !keepExisting || (existing.until === until && existing.reason === reason)
+    this.marks.set(id, {
+      until: mark.until,
+      reason: mark.reason,
+      weeklyUsageAt: sameMark ? options?.weeklyUsageAt : undefined,
+      confirmedWeekly: sameMark ? (options?.confirmedWeekly || undefined) : undefined,
+    })
+  }
+
+  get(id: string): Readonly<Mark> | undefined {
+    return this.live(this.marks, id) ? this.marks.get(id) : undefined
   }
 
   markModel(id: string, family: ClaudeModelFamily, until: number, reason: string): void {
@@ -330,6 +346,18 @@ export class ProfileExhaustion {
   forget(id: string): void {
     this.marks.delete(id)
     this.modelMarks.delete(id)
+  }
+
+  /** Clear only the profile-wide exhaustion mark, leaving per-model benches intact. */
+  forgetProfile(id: string): void {
+    this.marks.delete(id)
+  }
+
+  /** Drop weekly-recovery provenance from a live profile-wide mark without lifting the bench. */
+  clearWeeklyProvenance(id: string): void {
+    const existing = this.get(id)
+    if (!existing || (!existing.confirmedWeekly && existing.weeklyUsageAt === undefined)) return
+    this.marks.set(id, { until: existing.until, reason: existing.reason })
   }
 
   forgetModel(id: string, family: ClaudeModelFamily): void {

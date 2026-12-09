@@ -288,14 +288,35 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   a second grant. Failures before dispatch (no token, unreadable organization)
   are not remembered, since nothing was sent. A restart forgets the ledger.
 - **A confirmed reset is an explicit exception to "refinement may only extend
-  a cooldown" and "a profile switch clears nothing".** Only a fresh (not
-  replayed) `result: "reset"` may clear local state, and only the SDK buckets
-  the provider lists in `cleared`, plus spent/exhaustion marks for that same
-  profile whose reported bucket was cleared and that are quota refusals within
+  a cooldown" and "a profile switch clears nothing".** The redemption route
+  clears state only on a fresh (not replayed) `result: "reset"` and only for
+  the SDK buckets the provider lists in `cleared` and spent/exhaustion marks
+  for that same profile whose reported bucket was cleared and that are quota refusals within
   the expected window. Uncleared weekly/model buckets, independent overage
   state, unknown-bucket and non-quota refusals, and other profiles are
   untouched; `already_used`, other results and uncertain outcomes clear
   nothing.
+- **A weekly quota reading can lift a bench after an external reset.** An
+  account-wide bench confirmed by the current refusal itself (explicit
+  included `seven_day` refusal wording or a `seven_day` SDK `rate_limit_event`
+  rejection on that same attempt, with no contradicting non-weekly wording or
+  SDK rejection) and an exhausted weekly OAuth window records weekly-recovery
+  provenance and can be lifted when a newer local quota read (ordered by when
+  the upstream read started, `fetchedAt` captured before dispatch) shows that same
+  window below 100%, even if its reset time stays the same, so an in-flight read
+  cannot clear a newer rejection. Independent SDK
+  `overageStatus: "rejected"` does not block recovery of that confirmed
+  included-weekly bench, while SDK overage metadata and per-model benches
+  (such as `seven_day_fable`) are preserved. Ambiguous, non-weekly, or overage
+  refusals never establish or recreate weekly-recovery provenance (even if an
+  older `seven_day` SDK rejection sits in the rate-limit store or OAuth still
+  shows `seven_day` at 100%), and drop any prior weekly provenance on that
+  profile; model-only refinement never creates a weekly-reconcilable
+  account-wide mark. A stale or followed (`MERIDIAN_FOLLOW_ACTIVE`) reading
+  cannot lift it, and active `five_hour`, non-weekly included bucket
+  rejections, a newer weekly SDK rejection, and benches on other profiles
+  retain their effect. Both quota routes use their existing reads, without
+  adding a poll or redeeming a grant.
 - **Usage reads resolve the profile type first.** `/v1/usage/quota`,
   `/v1/usage/quota/all`, cooldown refinement and redemption run
   `resolveProfile` before touching credentials, so a profile whose type is

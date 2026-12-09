@@ -379,7 +379,7 @@ function modelScopedWindowType(limit: RawOAuthLimit): string | null {
   return slug ? `seven_day_${slug}` : null
 }
 
-function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
+function buildSnapshot(raw: RawOAuthUsageResponse, fetchedAt = Date.now()): OAuthUsageSnapshot {
   const windows: OAuthUsageWindow[] = []
   for (const key of WINDOW_TYPES) {
     const w = raw[key] as RawOAuthWindow | null | undefined
@@ -416,7 +416,7 @@ function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
       }
     : null
 
-  return { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt: Date.now() }
+  return { windows, extraUsage, bankedResets: parseBankedResets(raw.cedar_ember), fetchedAt }
 }
 
 async function readAccessToken(store: CredentialStore): Promise<string | null> {
@@ -481,7 +481,8 @@ async function callAnthropic(
   token: string,
   fetchImpl: FetchLike,
   signal?: AbortSignal,
-): Promise<RawOAuthUsageResponse | { __status: number; retryAfterMs: number | null }> {
+): Promise<{ data: RawOAuthUsageResponse; startedAt: number } | { __status: number; retryAfterMs: number | null }> {
+  const startedAt = Date.now()
   const res = await fetchImpl(OAUTH_USAGE_URL, {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -497,7 +498,7 @@ async function callAnthropic(
       retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
     }
   }
-  return (await res.json()) as RawOAuthUsageResponse
+  return { data: (await res.json()) as RawOAuthUsageResponse, startedAt }
 }
 
 type UsageCallResult = Awaited<ReturnType<typeof callAnthropic>>
@@ -936,7 +937,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 
       rateLimitedUntilByProfile.delete(cacheKey)
       failureByProfile.delete(cacheKey)
-      const snapshot = buildSnapshot(result)
+      const snapshot = buildSnapshot(result.data, result.startedAt)
       cacheByProfile.set(cacheKey, snapshot)
       return { snapshot, error: null }
     } catch (err) {

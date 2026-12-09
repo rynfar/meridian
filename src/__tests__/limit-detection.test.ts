@@ -7,7 +7,7 @@
  * the weekly/short variants are the ones errors.ts already carries fixtures for.
  */
 import { describe, it, expect } from "bun:test"
-import { parseLimitWording, resolveResetClock, diagnoseLimit } from "../proxy/limitDetection"
+import { parseLimitWording, resolveResetClock, diagnoseLimit, isConfirmedWeeklyRefusal } from "../proxy/limitDetection"
 
 const LIVE_SESSION_LIMIT = "Claude Code returned an error result: You've hit your session limit \u00b7 resets 12:30am (America/Chicago)"
 const WEEKLY_LIMIT = "Claude Code returned an error result: You've hit your weekly limit \u00b7 resets 2pm (Asia/Jerusalem)"
@@ -216,5 +216,92 @@ describe("diagnoseLimit", () => {
     expect(d.reported).toBe(false)
     expect(d.source).toBe("unknown")
     expect(d.rationale).toContain("without naming a window")
+  })
+})
+
+describe("isConfirmedWeeklyRefusal", () => {
+  it("confirms explicit weekly wording without contradicting current-attempt SDK rejections", () => {
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("You've hit your weekly limit", [
+      { status: "allowed", rateLimitType: "five_hour", utilization: 0.2 },
+    ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("You've hit your weekly limit · resets Apr 20, 2pm (America/New_York)", [])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("Claude Code process exited with code 1\nSubprocess stderr: You've hit your weekly limit · resets 2pm (UTC)", [])).toBe(true)
+  })
+
+  it("confirms unqualified wording from a current-attempt seven_day SDK rejection even when overageStatus is rejected", () => {
+    expect(isConfirmedWeeklyRefusal(BARE_LIMIT, [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal(NAMELESS, [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
+    expect(isConfirmedWeeklyRefusal("usage limit reached", [
+      { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    ])).toBe(true)
+  })
+
+  it("rejects unqualified wording with no current-attempt seven_day rejection or allowed overage-only event", () => {
+    expect(isConfirmedWeeklyRefusal(BARE_LIMIT, [])).toBe(false)
+    expect(isConfirmedWeeklyRefusal("usage limit reached", [])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(NAMELESS, [
+      { status: "allowed", rateLimitType: "seven_day", utilization: 0.9 },
+    ])).toBe(false)
+  })
+
+  it("rejects contradicting wording even when the attempt emitted a seven_day SDK rejection", () => {
+    const weeklySdk = [{ status: "rejected", rateLimitType: "seven_day", utilization: 1 }]
+    expect(isConfirmedWeeklyRefusal(LIVE_SESSION_LIMIT, weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your Fable limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your monthly limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You\u2019re out of extra usage.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("Third-party apps now draw from your extra usage, not your plan limits.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your org's monthly spend limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You're out of usage credits. /model to switch models.", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your organization's monthly usage limit", weeklySdk)).toBe(false)
+    expect(isConfirmedWeeklyRefusal("You've hit your limit for claude-fable-5-1", weeklySdk)).toBe(false)
+    for (const mixed of [
+      "You've hit your weekly limit; you've hit your session limit",
+      "You've hit your session limit; you've hit your weekly limit",
+      "You've hit your weekly limit; you've hit your monthly limit",
+      "You've hit your weekly limit; you've reached your Claude Opus 4.6 limit",
+      "You've hit your weekly limit; you've hit your organization's monthly usage limit",
+      "You've hit your weekly limit; You're out of usage credits. /model to switch models.",
+      "You've hit your weekly opus limit",
+      "You've hit your weekly limit; payment method declined",
+      "You've hit your weekly limit; billing error",
+      "You've hit your weekly limit; credit balance is too low",
+      "You've hit your weekly limit; 402 payment required",
+      "You've hit your weekly limit; your organization has disabled claude subscription access",
+      "429 subscription expired",
+      "429 monthly usage limit reached",
+      "429 daily limit reached",
+      "429 5-hour limit reached",
+      "429 per-minute rate limit",
+      "429 tokens per minute exceeded",
+      "429 RPM exceeded",
+      "429 limit reached for claude-3-opus",
+      "You have hit your weekly limit; 429 RPM exceeded",
+      "You've hit your weekly limit · resets 2pm (UTC) · payment method declined",
+      "You've hit your weekly limit · resets 2pm (payment method declined)",
+      "API Error: 402 You've hit your weekly limit",
+      "429 concurrency limit exceeded",
+    ]) {
+      expect(isConfirmedWeeklyRefusal(mixed, [])).toBe(false)
+      expect(isConfirmedWeeklyRefusal(mixed, weeklySdk)).toBe(false)
+    }
+  })
+
+  it("rejects contradicting current-attempt SDK rejections even when wording says weekly", () => {
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected", rateLimitType: "five_hour", utilization: 1 },
+    ])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected", rateLimitType: "overage" },
+    ])).toBe(false)
+    expect(isConfirmedWeeklyRefusal(WEEKLY_LIMIT, [
+      { status: "rejected" },
+    ])).toBe(false)
   })
 })

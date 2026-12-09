@@ -330,3 +330,50 @@ export function diagnoseLimit(input: DiagnoseLimitInput): LimitDiagnosis {
       : `Anthropic refused without naming a window`,
   }
 }
+
+export interface AttemptRateLimitSignal {
+  status?: string
+  rateLimitType?: string
+  utilization?: number
+}
+
+const REFUSAL_WRAPPER_PREFIX =
+  /^\s*(?:claude code process exited with code \d+\s*\r?\n\s*)?(?:(?:error|api[ _]error|claude code returned an error result|subprocess stderr):\s*)*(?:429\s+)?/i
+
+const RESET_SUFFIX =
+  /(?:\s*[·•,-]\s*resets\s+(?:(?:[a-z]{3,9}\s+\d{1,2}(?:,|\s+at)?\s+|[a-z]{3,9}\s+)?(?:[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm)?|midnight|noon)(?:\s*\([A-Za-z0-9_/+:-]+\))?))?/i
+
+const CANONICAL_WEEKLY_REFUSAL = new RegExp(
+  `${REFUSAL_WRAPPER_PREFIX.source}you(?:'ve|’ve| have) hit your (?:weekly|week) limit${RESET_SUFFIX.source}[.!\\s]*$`,
+  "i",
+)
+
+const CANONICAL_UNQUALIFIED_REFUSAL = new RegExp(
+  `${REFUSAL_WRAPPER_PREFIX.source}(?:you(?:'ve|’ve| have) hit your limit${RESET_SUFFIX.source}|(?:api\\s+)?rate[_ ]limit(?:_error| reached(?: for this account)?| exceeded)?|usage limit reached|too many requests)[.!\\s]*$`,
+  "i",
+)
+
+/**
+ * Whether the current refusal itself directly confirms an included account-wide
+ * `seven_day` limit, using only this attempt's canonical error wording and SDK
+ * `rate_limit_event` frames (never an older entry retained in rateLimitStore).
+ *
+ * Uses a strict whole-message allowlist rather than a blocklist so any extra
+ * clause, billing/credit/overage refusal, RPM/TPM/concurrency message, or
+ * model-specific limit can never falsely establish weekly-recovery provenance.
+ */
+export function isConfirmedWeeklyRefusal(
+  message: string,
+  attemptSdkEvents: readonly AttemptRateLimitSignal[] = [],
+): boolean {
+  let sawWeeklyRejected = false
+  for (const entry of attemptSdkEvents) {
+    const rejected = entry.status === "rejected" || (entry.utilization ?? 0) >= 1
+    if (!rejected) continue
+    if (entry.rateLimitType === "seven_day") sawWeeklyRejected = true
+    else return false
+  }
+  if (CANONICAL_WEEKLY_REFUSAL.test(message)) return true
+  if (sawWeeklyRejected && CANONICAL_UNQUALIFIED_REFUSAL.test(message)) return true
+  return false
+}

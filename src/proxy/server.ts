@@ -64,7 +64,7 @@ import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./a
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -223,7 +223,7 @@ import {
   type WeeklyReserveHold,
   type WeeklyUsageReading,
 } from "./routing"
-import { diagnoseLimit, type LimitDiagnosis } from "./limitDetection"
+import { diagnoseLimit, isConfirmedWeeklyRefusal, type AttemptRateLimitSignal, type LimitDiagnosis } from "./limitDetection"
 import { SpentStore, FailoverEventLog } from "./profileHealth"
 import {
   retryAfterSeconds,
@@ -481,6 +481,8 @@ interface PriorityAttemptExposure {
   reason?: string
   /** Explicit local validation refusal before this hop reaches the SDK. */
   rejectedBeforeSdk?: boolean
+  /** Whether this attempt's refusal directly confirmed an included `seven_day` limit. */
+  confirmedWeeklyRefusal?: boolean
 }
 
 interface HandleMessagesOptions {
@@ -1936,7 +1938,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  it's skipped too — the conservative default is the safer thing to
    *  leave standing. `sharedWith` are the profiles the refusal also benched
    *  (`quotaSharedWith`): one account, so the refined reset is theirs too. */
-  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }): void {
+  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }, confirmedWeekly = false): void {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const target = profiles.find(p => p.id === profileId)
     // Only `claude-max` profiles have credentials this can consult. `api`
@@ -1952,6 +1954,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const resolved = target ? resolveProfile([target], target.id, target.id) : undefined
     if (resolved && resolved.type !== "claude-max") return
     if (!resolved && profiles.length > 0) return
+    const markAtStart = priorityExhaustion.get(profileId)
+    const twinMarks = sharedWith.map(id => ({ id, mark: priorityExhaustion.get(id) }))
     void fetchOAuthUsage({ profileId, claudeConfigDir: resolved?.env.CLAUDE_CONFIG_DIR, force: true })
       .then(usage => {
         if (!usage || usage.stale) return
@@ -1975,9 +1979,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // conservative default stands — the same early-return the five-hour-only
         // version did with its `utilization < 1` guard.
         const until = resolveCooldownUntil(windows, now, 0)
-        if (until <= now) return
-        priorityExhaustion.mark(profileId, until, "rate_limit_error")
-        for (const twin of sharedWith) priorityExhaustion.mark(twin, until, "rate_limit_error")
+        if (until <= now || priorityExhaustion.get(profileId) !== markAtStart) return
+        const weeklyUntil = findCooldownReset(windows.filter(w => w.type === WEEKLY_RESERVE_WINDOW), now)
+        const isConfirmedWeekly = Boolean(!model && confirmedWeekly && markAtStart?.confirmedWeekly && weeklyUntil === until)
+        priorityExhaustion.mark(
+          profileId,
+          until,
+          "rate_limit_error",
+          isConfirmedWeekly ? { weeklyUsageAt: usage.fetchedAt, confirmedWeekly: true } : undefined,
+        )
+        for (const { id, mark } of twinMarks) {
+          if (priorityExhaustion.get(id) === mark) priorityExhaustion.mark(id, until, "rate_limit_error")
+        }
         claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
       })
       .catch(err => {
@@ -2093,7 +2106,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** `sharedQuota` collects the profiles this refusal also spoke for, so the
    *  request's remaining candidates can skip them. */
-  async function markPriorityFailure(candidate: string, reason: string, sharedQuota: Set<string>, requestFamily: ClaudeModelFamily): Promise<number> {
+  async function markPriorityFailure(candidate: string, reason: string, sharedQuota: Set<string>, requestFamily: ClaudeModelFamily, confirmedWeeklyRefusal = false): Promise<number> {
     const quotaRefusal = isQuotaRefusal(reason)
     const now = Date.now()
     const spent = quotaRefusal ? spentProfiles.get(candidate) : undefined
@@ -2105,6 +2118,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const until = findModelCooldownReset(bucket, spent.diagnosis.resetsAt, profileCooldownWindows(candidate), now)
         ?? now + PRIORITY_DEFAULT_COOLDOWN_MS
       priorityExhaustion.markModel(candidate, modelFamily, until, reason)
+      priorityExhaustion.clearWeeklyProvenance(candidate)
       // Clients read this to tell a model-only bench from a profile-wide one;
       // the diagnosis alone can name a bucket this refusal was not benched for.
       spent.modelFamily = modelFamily
@@ -2112,6 +2126,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const twins = await sharedQuotaTwins(candidate)
       for (const twin of twins) {
         priorityExhaustion.markModel(twin, modelFamily, until, reason)
+        priorityExhaustion.clearWeeklyProvenance(twin)
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }
@@ -2121,7 +2136,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const until = quotaRefusal
       ? priorityCooldownUntil(candidate, now)
       : now + PRIORITY_DEFAULT_COOLDOWN_MS
-    priorityExhaustion.mark(candidate, until, reason)
+    const confirmedWeekly = Boolean(quotaRefusal && confirmedWeeklyRefusal)
+    priorityExhaustion.mark(candidate, until, reason, confirmedWeekly ? { confirmedWeekly: true } : undefined)
     claudeLog("priority.exhausted", { profile: candidate, until, reason })
     if (!quotaRefusal) return until
     const twins = await sharedQuotaTwins(candidate)
@@ -2130,7 +2146,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sharedQuota.add(twin)
       claudeLog("priority.exhausted", { profile: twin, until, reason, sharedWith: candidate })
     }
-    refinePriorityCooldown(candidate, twins)
+    refinePriorityCooldown(candidate, twins, undefined, confirmedWeekly)
     return until
   }
 
@@ -2216,7 +2232,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await verdict.discard()
               await responseCompletions.get(inner)?.catch(() => {})
               const reason = verdict.errorType
-              const cooldownUntil = await markPriorityFailure(candidate, reason, start.sharedQuota, options.modelFamily)
+              const cooldownUntil = await markPriorityFailure(candidate, reason, start.sharedQuota, options.modelFamily, exposure.confirmedWeeklyRefusal === true)
               if (isCancelled()) break
               earliestPoolReset = Math.min(earliestPoolReset ?? cooldownUntil, cooldownUntil)
               lastError = verdict.errorPayload
@@ -2462,7 +2478,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const reason = sniffed.errorType
       // Only a quota refusal has a reset to look up. Both cooldown tiers read
       // the account's five-hour window, which says nothing about entitlement.
-      const cooldownUntil = await markPriorityFailure(candidate, reason, sharedQuota, options.modelFamily)
+      const cooldownUntil = await markPriorityFailure(candidate, reason, sharedQuota, options.modelFamily, exposure.confirmedWeeklyRefusal === true)
       if (earliestPoolReset === null || cooldownUntil < earliestPoolReset) {
         earliestPoolReset = cooldownUntil
       }
@@ -2816,6 +2832,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // observed reset beats a constant (#901). Stays undefined when the
       // failure fired before the profile resolved.
       let resolvedProfileId: string | undefined
+      let attemptRateLimits: AttemptRateLimitSignal[] = []
 
       // Hoisted for the same reason: the outer catch records a telemetry row,
       // but `profile`/`model` are block-scoped inside the try. Without these,
@@ -5490,12 +5507,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     advisorModel,
                   }, requestAbort.controller)
                   attemptMaxTurns = attemptQuery.options.maxTurns
+                  attemptRateLimits = []
                   for await (const event of runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream", managedSdkAttemptLocators())) {
                     // Capture Claude Max subscription quota updates emitted by
                     // the SDK as rate_limit_event. We snapshot them in this
                     // profile's slot of the (per-profile-scoped) rate limit
                     // store so /v1/usage/quota can return the latest live state.
                     if ((event as any).type === "rate_limit_event") {
+                      const rateLimitInfo = (event as { rate_limit_info?: AttemptRateLimitSignal }).rate_limit_info
+                      if (rateLimitInfo) attemptRateLimits.push(rateLimitInfo)
                       rateLimitStore.record(profile.id, (event as any).rate_limit_info)
                     }
                     // Only count real assistant content — not SDK error messages
@@ -6926,9 +6946,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }, requestAbort.controller)
                     attemptMaxTurns = attemptQuery.options.maxTurns
                     lastAttemptMaxTurns = attemptMaxTurns
+                    attemptRateLimits = []
                     for await (const event of runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream", managedSdkAttemptLocators())) {
                       // Same SDK rate-limit capture as the non-stream path.
                       if ((event as any).type === "rate_limit_event") {
+                        const rateLimitInfo = (event as { rate_limit_info?: AttemptRateLimitSignal }).rate_limit_info
+                        if (rateLimitInfo) attemptRateLimits.push(rateLimitInfo)
                         rateLimitStore.record(profile.id, (event as any).rate_limit_info)
                       }
                       if ((event as any).type === "stream_event") {
@@ -8570,6 +8593,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sessionKey: adapter.getSessionId(c, body),
                   })
                 : null
+              if (options.priorityAttemptExposure) {
+                options.priorityAttemptExposure.confirmedWeeklyRefusal = streamErr.type === "rate_limit_error"
+                  && isConfirmedWeeklyRefusal(errMsg, attemptRateLimits)
+              }
 
               // How long the client should wait before retrying. A streaming
               // turn's response headers went out with `message_start`, long
@@ -9396,6 +9423,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               internalHop: Boolean(options.forcedProfileId),
             })
           : null
+        if (options.priorityAttemptExposure) {
+          options.priorityAttemptExposure.confirmedWeeklyRefusal = classified.type === "rate_limit_error"
+            && isConfirmedWeeklyRefusal(errMsg, attemptRateLimits)
+        }
 
         // Surface the SDK termination reason. Outer-catch context is limited —
         // model/isResume/etc. may not be assigned yet if the error fired early —
@@ -11783,6 +11814,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  function reconcileWeeklyQuota(profileId: string, usage: OAuthUsageSnapshot | null): void {
+    if (!usage || usage.stale || isFollowEnabled()) return
+    const mark = priorityExhaustion.get(profileId)
+    if (!mark?.confirmedWeekly || mark.weeklyUsageAt === undefined || usage.fetchedAt <= mark.weeklyUsageAt) return
+    const weekly = usage.windows.find(window => window.type === WEEKLY_RESERVE_WINDOW)
+    if (weekly?.utilization == null || weekly.utilization >= 1) return
+
+    const now = Date.now()
+    if (usage.windows.some(window => window.type === "five_hour" &&
+      (window.utilization ?? 0) >= 1 && (window.resetsAt === null || window.resetsAt > now))) return
+
+    const entries = rateLimitStore.getAll(profileId)
+    if (entries.some(entry => {
+      const rejected = (entry.status === "rejected" || (entry.utilization ?? 0) >= 1)
+        && (entry.resetsAt === undefined || entry.resetsAt > now)
+      return rejected && (entry.rateLimitType !== WEEKLY_RESERVE_WINDOW || entry.observedAt >= usage.fetchedAt)
+    })) return
+
+    priorityExhaustion.forgetProfile(profileId)
+    rateLimitStore.clearBuckets(profileId, [WEEKLY_RESERVE_WINDOW])
+    const spent = spentProfiles.get(profileId)
+    if (spent?.diagnosis.bucket === WEEKLY_RESERVE_WINDOW && spent.at < usage.fetchedAt) spentProfiles.forget(profileId)
+    claudeLog("priority.weekly_quota_reopened", { profile: profileId, observedAt: usage.fetchedAt })
+  }
+
   // A finished sign-in changes who the profile is (email, organization,
   // account), its plan and its usage, and each is its own read. Re-read them
   // now and say so on /profiles/list meanwhile, so the card shows it is
@@ -12596,9 +12652,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Entries are read for the resolved target profile only — a multi-account
     // setup must never render one account's SDK buckets under another's
     // identity.
-    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
-      .filter(entry => entry.rateLimitType !== undefined)
-
     const oauth = (resolvedTarget?.type === "claude-max"
       || (profilesList.length === 0 && (!targetProfileId || targetProfileId === "default")))
       ? await fetchOAuthUsage({
@@ -12606,6 +12659,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeConfigDir: resolvedTarget?.env.CLAUDE_CONFIG_DIR,
       })
       : null
+    reconcileWeeklyQuota(targetProfileId ?? "default", oauth)
+    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
+      .filter(entry => entry.rateLimitType !== undefined)
 
     type Bucket = {
       type: string
@@ -12721,6 +12777,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // left out - whatever its error says, since a usage cooldown turns the
       // missing token into `rate_limited`.
       const [defaultUsage, chatgpt] = await Promise.all([fetchOAuthUsageResult({}), chatGptEntries()])
+      reconcileWeeklyQuota("default", defaultUsage.snapshot)
       const claude = chatGptProfiles && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
         id: "default",
         isActive: true,
@@ -12754,14 +12811,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           spent: spentProfiles.get(p.id) ?? null,
         }
       }
+      const usage = await fetchOAuthUsageResult({
+        profileId: p.id,
+        claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
+      })
+      reconcileWeeklyQuota(p.id, usage.snapshot)
       return {
         id: p.id,
         isActive: p.id === activeId,
         type,
-        ...toUsageEntry(await fetchOAuthUsageResult({
-          profileId: p.id,
-          claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
-        })),
+        ...toUsageEntry(usage),
         // Separate from `windows` on purpose: those are what we last READ, this
         // is what the API is doing right now. An account can be refusing while
         // its last read still says 67%, so one must never overwrite the other.

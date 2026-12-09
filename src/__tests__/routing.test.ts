@@ -227,6 +227,21 @@ describe("ProfileExhaustion tracker", () => {
     ex.mark("work", T0 + 30_000, "rate_limit_error")
     expect(ex.snapshot()[0]!.until).toBe(T0 + 120_000)
   })
+
+  it("clearWeeklyProvenance strips weekly recovery metadata without removing the bench or model marks", () => {
+    let now = T0
+    const ex = new ProfileExhaustion(() => now)
+    ex.mark("work", T0 + 120_000, "rate_limit_error", { confirmedWeekly: true, weeklyUsageAt: T0 - 500 })
+    ex.markModel("work", "fable", T0 + 240_000, "rate_limit_error")
+    ex.clearWeeklyProvenance("work")
+    expect(ex.isExhausted("work")).toBe(true)
+    expect(ex.get("work")).toEqual({ until: T0 + 120_000, reason: "rate_limit_error" })
+    expect(ex.modelSnapshot()).toEqual([{ id: "work", modelFamily: "fable", until: T0 + 240_000, reason: "rate_limit_error" }])
+    ex.clearWeeklyProvenance("missing")
+    now = T0 + 120_001
+    ex.clearWeeklyProvenance("work")
+    expect(ex.get("work")).toBeUndefined()
+  })
 })
 
 describe("ProfileExhaustion model marks", () => {
