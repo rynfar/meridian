@@ -11,6 +11,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -383,12 +384,24 @@ try {
   const healthRes = await fetch(`${base}/health`)
   const health = healthRes.ok || healthRes.status === 503 ? await healthRes.json() : {}
   const pkg = JSON.parse(readFileSync(join(meridianRoot, "package.json"), "utf8"))
-  const sdkVersion = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  const sdkDeclared = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  let sdkInstalled = null
+  try {
+    const req = createRequire(join(meridianRoot, "package.json"))
+    const sdkPkgPath = req.resolve("@anthropic-ai/claude-agent-sdk/package.json")
+    sdkInstalled = JSON.parse(readFileSync(sdkPkgPath, "utf8"))?.version ?? null
+  } catch {
+    const directPkg = join(meridianRoot, "node_modules/@anthropic-ai/claude-agent-sdk/package.json")
+    if (existsSync(directPkg)) {
+      sdkInstalled = JSON.parse(readFileSync(directPkg, "utf8"))?.version ?? null
+    }
+  }
   console.log(JSON.stringify({
     pass: true,
     model,
     node: process.version,
-    sdk: sdkVersion,
+    sdk: sdkInstalled ?? sdkDeclared,
+    sdkDeclared,
     build: health.build ?? null,
     meridianRoot,
     serverModule,

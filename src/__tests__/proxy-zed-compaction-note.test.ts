@@ -651,17 +651,48 @@ describe("compaction observability & opt-in notice", () => {
       expect(JSON.parse(msgBody.content[0]!.text!)).toEqual({ ok: true })
     })
 
-    it("never fabricates a compaction-only success answer when result.is_error is true", async () => {
+    it("never fabricates or prepends compaction notes when result.is_error is true or assistant stop_reason is refusal", async () => {
+      // 1) Compaction-only failed result (no assistant text)
       mockMessages = [compactBoundary(1_757, 903, "manual"), resultMessage({ is_error: true })]
+      const streamErr = await zedRequest(app, [...CONVERSATION.slice(0, 2), { role: "user", content: "/compact" }], true)
+      expect(streamErr.status).toBe(200)
+      expect(streamedText(await readAll(streamErr))).toBe("")
 
-      const streamRes = await zedRequest(app, [...CONVERSATION.slice(0, 2), { role: "user", content: "/compact" }], true)
-      expect(streamRes.status).toBe(200)
-      expect(streamedText(await readAll(streamRes))).toBe("")
+      const jsonErr = await zedRequest(app, [...CONVERSATION.slice(0, 2), { role: "user", content: "/compact" }], false)
+      expect(jsonErr.status).toBe(200)
+      const jsonErrBody = await jsonErr.json() as { choices: Array<{ message: { content: string } }> }
+      expect(jsonErrBody.choices[0]!.message.content).not.toContain("[meridian]")
 
-      const jsonRes = await zedRequest(app, [...CONVERSATION.slice(0, 2), { role: "user", content: "/compact" }], false)
-      expect(jsonRes.status).toBe(200)
-      const jsonBody = await jsonRes.json() as { choices: Array<{ message: { content: string } }> }
-      expect(jsonBody.choices[0]!.message.content).not.toContain("[meridian]")
+      // 2) Failed result WITH assistant text: non-stream and unstreamed SSE fallback must suppress note
+      mockMessages = [
+        compactBoundary(180_000, 42_000),
+        assistantMessage([{ type: "text", text: "partial answer" }]),
+        resultMessage({ is_error: true }),
+      ]
+      const jsonTextErr = await zedRequest(app, CONVERSATION, false)
+      expect(jsonTextErr.status).toBe(200)
+      const jsonTextErrBody = await jsonTextErr.json() as { choices: Array<{ message: { content: string } }> }
+      expect(jsonTextErrBody.choices[0]!.message.content).toBe("partial answer")
+
+      const unstreamedTextErr = await zedRequest(app, CONVERSATION, true)
+      expect(unstreamedTextErr.status).toBe(200)
+      expect(streamedText(await readAll(unstreamedTextErr))).toBe("partial answer")
+
+      // 3) Refusal assistant turn (stop_reason === "refusal") WITH assistant text: non-stream and unstreamed SSE fallback
+      const refusedAssistant = assistantMessage([{ type: "text", text: "refused" }])
+      mockMessages = [
+        compactBoundary(180_000, 42_000),
+        { ...refusedAssistant, message: { ...refusedAssistant.message, stop_reason: "refusal" } },
+        resultMessage(),
+      ]
+      const jsonRefusal = await zedRequest(app, CONVERSATION, false)
+      expect(jsonRefusal.status).toBe(200)
+      const jsonRefusalBody = await jsonRefusal.json() as { choices: Array<{ message: { content: string } }> }
+      expect(jsonRefusalBody.choices[0]!.message.content).toBe("refused")
+
+      const unstreamedRefusal = await zedRequest(app, CONVERSATION, true)
+      expect(unstreamedRefusal.status).toBe(200)
+      expect(streamedText(await readAll(unstreamedRefusal))).toBe("refused")
     })
   })
 })

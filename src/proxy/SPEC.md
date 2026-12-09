@@ -355,11 +355,15 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   text block non-stream), inside a clean closed trailing text block on a
   pure-prose stream (`openClientBlocks.size === 0`), or as the turn's answer on
   a compaction-only turn (such as manual `/compact`) — never nested inside open
-  SSE blocks and suppressed on tool-only turns, empty/error turns,
-  auxiliary/keyless requests (e.g. Zed title/summary via
-  `adapter.isAuxiliaryRequest`), and structured outputs (including
-  `/v1/responses` `text.format` and `/v1/chat/completions` `response_format`
-  alongside tools).
+  SSE blocks and suppressed on tool-only turns, auxiliary/keyless requests (e.g.
+  Zed title/summary via `adapter.isAuxiliaryRequest`), and structured outputs
+  (including `/v1/responses` `text.format` and `/v1/chat/completions`
+  `response_format` alongside tools). Non-stream and unstreamed-envelope
+  responses observe the full turn before writing, so `result.is_error` and
+  `stop_reason: "refusal"` suppress all compaction notes even when assistant text
+  is present; on live SSE streams, `result.is_error` and `stop_reason: "refusal"`
+  suppress unemitted, compaction-only, trailing, and subsequent notes (a note
+  already flushed before streamed `text_delta` cannot be retracted retroactively).
 
 ## Zed Chat Completions
 

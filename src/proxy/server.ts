@@ -5597,6 +5597,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           let nextPassthroughToolCallIds: string[] | undefined
           let sawCanonicalResult = false
           let sawResultError = false
+          let assistantRefusal: AssistantRefusal | null = null
           let mappingInvalidated = false
           const invalidateNonStreamMapping = async (): Promise<boolean> => {
             if (isIndependentSession || mappingInvalidated) return true
@@ -5654,6 +5655,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 compactions.length = 0
                 compactionNotes.length = 0
                 sawResultError = false
+                assistantRefusal = null
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
                     await rotateManagedCreationTarget("non_stream_retry")
@@ -5841,6 +5843,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     compactions.length = 0
                     compactionNotes.length = 0
                     sawResultError = false
+                    assistantRefusal = null
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -6064,6 +6067,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }
               }
               if (message.type === "assistant") {
+                assistantRefusal = assistantRefusalOf(message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
                 // One Anthropic assistant response may combine several SDK
@@ -6423,7 +6427,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               leadingPrefix += withheldNote
               claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
             }
-            if (compactionNotes.length > 0) {
+            if (compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
               leadingPrefix += compactionNotes.join("")
               claudeLog("response.context_compacted", { mode: "non_stream", placement: "leading", count: compactionNotes.length })
             }
@@ -6432,7 +6436,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
           // If no content at all, emit opt-in compaction note (when present) or fallback text block.
           if (contentBlocks.length === 0) {
-            if (!outputFormat && compactionNotes.length > 0 && !sawResultError) {
+            if (!outputFormat && compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
               contentBlocks.push({ type: "text", text: compactionNotes.join("") })
               claudeLog("response.context_compacted", { mode: "non_stream", placement: "compaction_only", count: compactionNotes.length })
             } else {
@@ -7055,7 +7059,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       notePrefix += withheldNote
                       claudeLog("response.tool_results_withheld", { mode: "stream", source: "unstreamed_envelope", count: cappedToolResults.liveCuts.length })
                     }
-                    if (pendingCompactionNotes.length > 0) {
+                    if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
                       const count = pendingCompactionNotes.length
                       notePrefix += pendingCompactionNotes.splice(0).join("")
                       claudeLog("response.context_compacted", { mode: "stream", source: "unstreamed_envelope", placement: "leading", count })
@@ -7174,6 +7178,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 while (true) {
                   pendingCompactionNotes.length = 0
                   sawResultError = false
+                  assistantRefusal = null
                   if (managedForkTarget) {
                     if (managedCreationAttemptStarted) {
                       await rotateManagedCreationTarget("stream_retry")
@@ -7329,6 +7334,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       pendingCompactionNotes.length = 0
                       sawResultError = false
+                      assistantRefusal = null
                       yield* runSdkQueryAttempt(buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -7850,7 +7856,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           textCharsForwarded += withheldNote.length
                           claudeLog("response.tool_results_withheld", { mode: "stream", source: "stream_event", count: cappedToolResults.liveCuts.length })
                         }
-                        if (pendingCompactionNotes.length > 0) {
+                        if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
                           const placement = hadTextBeforeNotes ? "mid_turn" : "leading"
                           const count = pendingCompactionNotes.length
                           const compactionText = pendingCompactionNotes.splice(0).join("")
