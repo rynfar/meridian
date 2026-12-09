@@ -5,7 +5,12 @@ import { z } from 'zod'
 import type { AntigravityOptions } from '../types'
 import { contractKey, exactHistoryKey, historyKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
 import type { AgState } from './antigravityState'
-const snapshot = z.object({ conversationId: z.string().uuid(), workspace: z.string(), count: z.number().int().positive() })
+/**
+ * `deliveredTools` names every client tool whose definition the conversation has received. `contextRead` is the input
+ * plus cache reads of its latest parent report, the baseline for the compaction check after a restore. Older snapshots
+ * have neither.
+ */
+const snapshot = z.object({ conversationId: z.string().uuid(), workspace: z.string(), count: z.number().int().positive(), deliveredTools: z.array(z.string()).optional(), contextRead: z.number().nonnegative().optional() })
 export type AgNativeSnapshot = z.infer<typeof snapshot>
 
 /** Only completed, joined CLI processes enter this cache; claiming consumes the mapping. */
