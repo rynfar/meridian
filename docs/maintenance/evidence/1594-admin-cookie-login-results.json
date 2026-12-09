@@ -14,14 +14,14 @@
     "errorType": "authentication_error"
   },
   "candidate": {
-    "gitHead": "4cd2ee7fd630d83c120a490fcabe6a32e62c5433",
+    "gitHead": "70ea695ff7d483bb9e6c2133530e0f8f2746e9dd",
     "build": {
-      "sha": "4cd2ee7fd630d83c120a490fcabe6a32e62c5433",
+      "sha": "70ea695ff7d483bb9e6c2133530e0f8f2746e9dd",
       "dirty": true,
-      "sourceHash": "1e823adb34f25fb02e4a2322ab5c6c177e3e669c2adbbe8af9ed3c1d9ebb0c8e"
+      "sourceHash": "61840df317dc627a6536f32a9681a8643dfaeb0669b725fe0119141a7cdd4ce3"
     },
-    "tlsOrigin": "https://127.0.0.1:35491",
-    "attackerOrigin": "https://127.0.0.1:40505",
+    "tlsOrigin": "https://127.0.0.1:39759",
+    "attackerOrigin": "https://127.0.0.1:36751",
     "loginRedirect": {
       "path": "/login",
       "search": "?next=%2Fprofiles",
@@ -60,14 +60,14 @@
     "csrfSiblingPort": {
       "reloadPost": {
         "path": "/plugins/reload",
-        "origin": "https://127.0.0.1:40505",
+        "origin": "https://127.0.0.1:36751",
         "secFetchSite": "same-site",
         "hadSessionCookie": true,
         "status": 403
       },
       "logoutPost": {
         "path": "/logout",
-        "origin": "https://127.0.0.1:40505",
+        "origin": "https://127.0.0.1:36751",
         "secFetchSite": "same-site",
         "hadSessionCookie": true,
         "status": 403
