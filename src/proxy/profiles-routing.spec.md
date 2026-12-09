@@ -311,12 +311,15 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   read, use this instance's own credentials; a forced read newer than the
   followed copy is not replaced by it.
 - **Usage polling cooldown is per profile.** After the existing token-refresh
-  retry, a final 429 with a positive `Retry-After` sets the wait between the
-  configured minimum and the stale snapshot lifetime, with a 15-minute cap.
-  Without a usable hint, the wait grows exponentially with jitter and has the
-  same cap. A successful read or profile reset clears escalation. The wait
-  applies to ordinary polls and forced reads, even if the display snapshot
-  expires during the wait.
+  retry, a final 429 cooldown has an effective floor of
+  `min(15 min, max(0, rateLimitBackoffMs))` and an effective cap of
+  `min(15 min, max(staleMaxMs, floor))` (so a configured floor above `staleMaxMs`
+  still prevents poll storms, while 15 minutes bounds both). A positive
+  `Retry-After` sets the wait within `[floor, cap]` without jitter; without a
+  usable hint, the wait grows exponentially with `+/-20%` jitter clamped to
+  `[floor, cap]`. Escalation persists across hinted 429s and non-429 failures,
+  and a successful read or profile reset clears it. The wait applies to ordinary
+  polls and forced reads, even if the display snapshot expires during the wait.
 - **OAuth usage request identity.** Usage, identity and reset requests send
   `User-Agent: claude-cli/<version> (external, cli)`, where `<version>` is the
   `@anthropic-ai/claude-code` package installed with Meridian

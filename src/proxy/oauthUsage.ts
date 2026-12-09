@@ -915,25 +915,25 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result) {
         if (result.__status === 429) {
+          const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(0, rateLimitBackoffMs))
+          // Respect the configured stale window (still bounded below by the
+          // effective floor and above by the 15-minute hard cap) in both branches
+          // so retries cannot starve a refreshing snapshot beyond staleMaxMs.
+          const capMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(staleMaxMs, floorMs))
           let retryAfterMs: number
           if (result.retryAfterMs !== null && Number.isFinite(result.retryAfterMs) && result.retryAfterMs > 0) {
-            retryAfterMs = Math.min(
-              RATE_LIMIT_BACKOFF_MAX_MS,
-              Math.max(staleMaxMs, rateLimitBackoffMs),
-              Math.max(rateLimitBackoffMs, result.retryAfterMs),
-            )
+            retryAfterMs = Math.min(capMs, Math.max(floorMs, result.retryAfterMs))
           } else {
-            const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(0, rateLimitBackoffMs))
             const previous = rateLimitBackoffByProfile.get(cacheKey)
             const backoffMs = Math.min(
-              RATE_LIMIT_BACKOFF_MAX_MS,
+              capMs,
               Math.max(floorMs, previous === undefined ? floorMs : previous * 2),
             )
             rateLimitBackoffByProfile.set(cacheKey, backoffMs)
             // Keep the nominal delay separate: jitter must not compound across
             // attempts. Clamp +/-20% jitter to the configured floor and cap.
             retryAfterMs = Math.min(
-              RATE_LIMIT_BACKOFF_MAX_MS,
+              capMs,
               Math.max(floorMs, Math.round(backoffMs * (0.8 + Math.random() * 0.4))),
             )
           }

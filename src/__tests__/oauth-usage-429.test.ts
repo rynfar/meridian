@@ -165,4 +165,88 @@ describe("OAuth usage 429 cooldown", () => {
     await fetchOAuthUsageResult(opts)
     expect(calls).toBe(4)
   })
+
+  test("caps no-hint exponential backoff at configured staleMaxMs while preserving a cached snapshot", async () => {
+    // Given a last-good snapshot and a 90s stale window with 60s floor.
+    respond = () => Response.json(usage)
+    const seeded = await fetchOAuthUsageResult(opts)
+    expect(seeded.snapshot?.windows[0]?.utilization).toBe(0.12)
+
+    // Even at maximum positive jitter (+20%), no-hint escalation must stay <= 90s.
+    random.mockReturnValue(1)
+    respond = () => new Response("rate limited", { status: 429 })
+    const shortOpts = { ...opts, staleMaxMs: 90_000, rateLimitBackoffMs: 60_000 }
+
+    // 1st 429: 60s nominal * 1.2 = 72s (< 90s)
+    const r1 = await fetchOAuthUsageResult(shortOpts)
+    expect(r1.snapshot?.windows[0]?.utilization).toBe(0.12)
+    now += 72_000 - 1
+    await fetchOAuthUsageResult(shortOpts)
+    expect(calls).toBe(2)
+
+    // 2nd 429: min(90s, 144s) = 90s, not 144s; forced refresh succeeds right at 90s before stale expiry.
+    now += 1
+    await fetchOAuthUsageResult(shortOpts)
+    expect(calls).toBe(3)
+    now += 90_000 - 1
+    await fetchOAuthUsageResult(shortOpts)
+    expect(calls).toBe(3)
+
+    now += 1
+    respond = () => Response.json({ seven_day: { utilization: 25, resets_at: null } })
+    const recovered = await fetchOAuthUsageResult(shortOpts)
+    expect(recovered.snapshot?.windows[0]?.utilization).toBe(0.25)
+    expect(calls).toBe(4)
+  })
+
+  test("prefers configured floor above staleMaxMs and caps floors above 15 minutes", async () => {
+    random.mockReturnValue(1)
+
+    // Floor > staleMaxMs: both hinted and unhinted 429s wait at least the floor (60s).
+    const floorWins = { ...opts, profileId: "floor-wins", staleMaxMs: 30_000, rateLimitBackoffMs: 60_000 }
+    await fetchOAuthUsageResult(floorWins)
+    now += 60_000 - 1
+    await fetchOAuthUsageResult(floorWins)
+    expect(calls).toBe(1)
+    now += 1
+    respond = () => new Response("rate limited", { status: 429, headers: { "Retry-After": "120" } })
+    await fetchOAuthUsageResult(floorWins)
+    expect(calls).toBe(2)
+    now += 60_000 - 1
+    await fetchOAuthUsageResult(floorWins)
+    expect(calls).toBe(2)
+    now += 1
+    await fetchOAuthUsageResult(floorWins)
+    expect(calls).toBe(3)
+
+    // Floor > 15m: both hinted and unhinted 429s clamp at 15 minutes.
+    const capWins = { ...opts, profileId: "cap-wins", rateLimitBackoffMs: 3_600_000 }
+    respond = () => new Response("rate limited", { status: 429 })
+    await fetchOAuthUsageResult(capWins)
+    now += 15 * 60_000 - 1
+    await fetchOAuthUsageResult(capWins)
+    expect(calls).toBe(4)
+    now += 1
+    await fetchOAuthUsageResult(capWins)
+    expect(calls).toBe(5)
+  })
+
+  test("preserves no-hint escalation across hinted 429s and non-429 errors until 200", async () => {
+    await fetchOAuthUsageResult(opts) // backoff becomes 60s
+    now += 60_000
+    respond = () => new Response("rate limited", { status: 429, headers: { "Retry-After": "90" } })
+    await fetchOAuthUsageResult(opts) // hinted wait 90s; escalation stays at 60s
+    now += 90_000
+    respond = () => new Response("server error", { status: 500 })
+    expect((await fetchOAuthUsageResult(opts)).error).toBe("upstream_error") // non-429 does not reset 429 escalation
+    respond = () => new Response("rate limited", { status: 429 })
+    await fetchOAuthUsageResult(opts) // resumes at 120s, not 60s
+    now += 120_000 - 1
+    await fetchOAuthUsageResult(opts)
+    expect(calls).toBe(4)
+    now += 1
+    respond = () => Response.json(usage)
+    expect((await fetchOAuthUsageResult(opts)).failure).toBeNull()
+    expect(calls).toBe(5)
+  })
 })
