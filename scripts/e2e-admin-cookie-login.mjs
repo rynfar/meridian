@@ -468,13 +468,15 @@ try {
   const providersDomRenderedClaude = await browser.evaluate(`(async () => {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      const container = document.getElementById("providers-content") || document.body;
-      if (container && container.innerText.includes("Claude")) return true;
+      const container = document.getElementById("provider-content");
+      const errEl = document.getElementById("provider-error");
+      const card = container && container.querySelector('[data-provider-card="claude"]');
+      if (card && card.innerText.includes("Claude") && (!errEl || errEl.textContent.trim() === "")) return true;
       await new Promise((r) => setTimeout(r, 50));
     }
     return false;
   })()`)
-  assert.equal(providersDomRenderedClaude, true, "Rendered /providers DOM did not contain Claude")
+  assert.equal(providersDomRenderedClaude, true, "Rendered /providers #provider-content DOM did not render [data-provider-card='claude']")
 
   // 4. Sibling-port CSRF <form method="post"> against /plugins/reload & /logout from attackerOrigin.
   const csrfReloadNet = browser.waitForEvent(
