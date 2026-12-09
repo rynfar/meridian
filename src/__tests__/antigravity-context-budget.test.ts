@@ -226,7 +226,7 @@ describe("Antigravity context budgeting", () => {
     const raw = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
     const firstPrompt = (await steps())[0]!.prompt
     const priorInput = Math.max(120, estimateAgTextTokens(firstPrompt) + 32)
-    const roughDelta = estimateAgTokens(raw, true).input_tokens
+    const roughDelta = estimateAgTokens(raw, "earlier").input_tokens
     runtime.historyLimits.contextBudget = () => priorInput + 10 + roughDelta + 128 + 32
 
     // The placeholder estimate fits; the rendered attachment paths do not.
@@ -448,7 +448,7 @@ describe("Antigravity context budgeting", () => {
       messages.push(assistant((await response.json() as { content: { text: string }[] }).content[0]!.text))
     }
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
     expect((await send([...messages, next])).status).toBe(200)
     const frames = await steps()
@@ -559,7 +559,7 @@ describe("Antigravity context budgeting", () => {
     expect(first.status).toBe(200)
     messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     // The newest call reported 40,600 tokens; the older call's 1,105-token report arrives after it.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - extraTokens
     expect((await send([...messages, next])).status).toBe(200)
@@ -608,7 +608,7 @@ describe("Antigravity context budgeting", () => {
       slack = 2000
     }
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     // Calls report 40,600 tokens. Only a call after the ~10,000-token result has read it; otherwise it stays charged.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 + slack
     expect((await send([...messages, next])).status).toBe(200)
@@ -624,8 +624,8 @@ describe("Antigravity context budgeting", () => {
     messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
     const next = text("SKIP_TOOLS NEXT")
     const request = parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] })
-    const rendered = estimateAgTokens(request, true, agNativeTools(runtime.options)).input_tokens
-    expect(rendered).toBeGreaterThan(estimateAgTokens(request, true).input_tokens)
+    const rendered = estimateAgTokens(request, "earlier", agNativeTools(runtime.options)).input_tokens
+    expect(rendered).toBeGreaterThan(estimateAgTokens(request, "earlier").input_tokens)
     // One token short for the continuation as rendered with native tools.
     runtime.historyLimits.contextBudget = () => 40600 + rendered + 32 + 128 - 1
     expect((await send([...messages, next])).status).toBe(200)
@@ -642,7 +642,7 @@ describe("Antigravity context budgeting", () => {
     expect(first.status).toBe(200)
     messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     // Parent baseline is 40,600 tokens; smaller tool/subagent/child usage must not relax admission below it.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
     expect((await send([...messages, next])).status).toBe(200)
@@ -667,7 +667,7 @@ describe("Antigravity context budgeting", () => {
     expect(second.status).toBe(200)
     messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     // Foreign child reports 50,000 output tokens after parent report: must neither block terminal credit nor inflate local outputTokens.
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
     expect((await send([...messages, next])).status).toBe(200)
@@ -691,7 +691,7 @@ describe("Antigravity context budgeting", () => {
     expect(body.usage).toEqual({ input_tokens: 100, output_tokens: 500, cache_read_input_tokens: 40000, cache_creation_input_tokens: 0 })
     const messages = [...history, restoredTurn, assistant(body.content[0]!.text)]
     const next = text("SKIP_TOOLS NEXT")
-    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), "earlier").input_tokens
     runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - 1
     expect((await send([...messages, next])).status).toBe(200)
     const frames = await steps()

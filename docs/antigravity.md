@@ -674,8 +674,20 @@ and a multi-megabyte image request through production Node and live CLI vision.
 
 ## Warm context and cold replay
 
-Matching live conversations already submit only the new input. The per-step
-and context budgets bound how far that reuse can grow. The context budget uses
+Matching live and restored conversations submit only the new input. The
+client's system instructions and tool definitions are not sent again, because
+the agy conversation already holds them. When the new request permits a tool
+the conversation has not seen yet, for example after a turn with
+`tool_choice: none`, Meridian sends the current tool definitions on the next
+input. A tool-choice change inside a pending tool call may also carry them, and
+the next continuation then sends them again. By default
+`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` keeps agy from compacting before the full
+model window. If agy still compacts the conversation on its own, for example
+under a lower operator value, Meridian detects it when a later model
+call reports clearly fewer context tokens than the call before it (including
+the last call before a restore), and the next turn then starts a fresh
+conversation with the full client contract. The per-step and context budgets bound how far
+reuse can grow. The context budget uses
 the larger of Meridian's own input estimate and the latest model call agy
 reported, including its cache reads, so agy's system prompt and native file
 reads count too. Within a tool loop, the newest round of tool results stays
@@ -693,7 +705,10 @@ across several inputs in the same agy process instead of failing. This applies
 to new, restored and warm conversations. Completed history goes in its own
 inputs, as with optional chunking. Then, only as far as needed, the client's
 tool definitions, its system text and the largest text blocks of the current
-user message move verbatim into labeled earlier inputs. Each such input asks the
+user message move verbatim into labeled earlier inputs. A restored or warm
+conversation already holds the system text, so only text of the current user
+message moves, plus the tool definitions when the conversation has not received
+them yet. Each such input asks the
 model to store the text and reply ACK. The final input keeps the start and end
 of each moved text beside a marker that names its parts (shorter, or the marker
 alone, when the final input is still too large; each shorter size replans from
