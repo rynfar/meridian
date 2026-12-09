@@ -106,7 +106,11 @@ async function chat(label, body, { stream = false } = {}) {
   // carries no cache breakdown.
   const cached = row.cacheReadTokens ?? row.cacheReadInputTokens ?? usage?.prompt_tokens_details?.cached_tokens ?? 0
   console.log(JSON.stringify({ label, adapter: row.adapter, lineage: row.lineageType, session: row.sdkSessionId,
-    passthrough: row.isPassthrough, finish, cached, answer: (message.content ?? "").slice(0, 120),
+    passthrough: row.isPassthrough, finish, cached,
+    withheld: response.headers.get("x-meridian-tool-results-withheld"),
+    withheldLive: response.headers.get("x-meridian-tool-results-withheld-live"),
+    withheldTools: response.headers.get("x-meridian-tool-results-withheld-tools"),
+    answer: (message.content ?? "").slice(0, 120),
     toolCalls: (message.tool_calls ?? []).map(c => ({ name: c.function?.name, args: c.function?.arguments })) }))
   return { message, finish, cached, row, headers: response.headers }
 }
@@ -235,12 +239,61 @@ try {
   assert.equal(turn4.headers.get("x-meridian-tool-results-withheld"), "1")
   assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-live"), "1")
   assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-tools"), "terminal")
-  // The limit itself depends on the model's window (100 KB on 1M, 20 KB on 200k).
-  assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
-    `turn 4 did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
-  assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
   // The model may quote the 2 KB sample the notice carries; the 300 KB result itself must not come back.
   assert(turn4.message.content.length < 20_000, `the oversized result leaked into the answer (${turn4.message.content.length} chars)`)
+  // Two valid live outcomes when the proxy returns is_error: either a narrowed tool retry
+  // (tool-only turn, where opt-in inline notes stay suppressed) or a direct prose answer.
+  if (turn4.finish === "tool_calls") {
+    assert.equal(turn4.message.content, "", "tool-only retry must not carry synthetic proxy prose")
+    const narrowedCall = turn4.message.tool_calls[0]
+    assert(narrowedCall && narrowedCall.function?.name === "terminal", "narrowed retry did not call terminal")
+    await sleep(2000)
+    const turn4Narrowed = await chat("turn-4-narrowed-result", {
+      prompt_cache_key: threadId,
+      tools: [terminalTool],
+      messages: [
+        ...history3,
+        { role: "user", content: "Now run `cat build.log` in the project root with the terminal tool. Call the tool now; do not answer in prose." },
+        { role: "assistant", content: null, tool_calls: [{ id: call4.id, type: "function", function: { name: "terminal", arguments: call4.function.arguments } }] },
+        { role: "tool", tool_call_id: call4.id, content: hugeResult },
+        { role: "assistant", content: null, tool_calls: [{ id: narrowedCall.id, type: "function", function: { name: narrowedCall.function.name, arguments: narrowedCall.function.arguments } }] },
+        { role: "tool", tool_call_id: narrowedCall.id, content: "last line: build ok\n" },
+      ],
+    }, { stream: true })
+    assert.equal(turn4Narrowed.row.adapter, "zed")
+    assert.equal(turn4Narrowed.row.lineageType, "continuation", "turn 4 narrowed follow-up did not resume the thread")
+    assert(turn4Narrowed.cached > 1000, "the narrowed continuation did not reuse the prompt cache")
+    assert.equal(turn4Narrowed.finish, "stop", "narrowed follow-up did not finish in prose")
+    assert(turn4Narrowed.message.content.length > 0, "narrowed follow-up returned empty answer")
+    assert.equal(turn4Narrowed.headers.get("x-meridian-tool-results-withheld"), null)
+  } else {
+    assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
+      `turn 4 did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)
+    assert(turn4.message.content.includes(" per result ("), "the note did not name the per-result limit")
+  }
+
+  // Turn 5: deterministic prose check with MERIDIAN_TOOL_RESULT_NOTE=1 (no tools advertised
+  // so the model cannot issue a tool-only retry and must answer in prose).
+  await sleep(2000)
+  const noteCallId = `call_note_${randomUUID().slice(0, 8)}`
+  const turn5 = await chat("turn-5-opt-in-note", {
+    prompt_cache_key: `note-${randomUUID()}`,
+    messages: [
+      { role: "system", content: agentSystem },
+      { role: "user", content: "Run `cat report.log`." },
+      { role: "assistant", content: null, tool_calls: [{ id: noteCallId, type: "function", function: { name: "terminal", arguments: "{\"command\":\"cat report.log\",\"cd\":\"C:\\\\workspaces\\\\project\"}" } }] },
+      { role: "tool", tool_call_id: noteCallId, content: hugeResult },
+      { role: "user", content: "In one short sentence, confirm whether the terminal output was withheld." },
+    ],
+  }, { stream: true })
+  assert.equal(turn5.row.adapter, "zed")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld"), "1")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld-live"), "1")
+  assert.equal(turn5.headers.get("x-meridian-tool-results-withheld-tools"), "terminal")
+  assert(turn5.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
+    `turn 5 did not start with the opt-in withheld note: ${turn5.message.content.slice(0, 200)}`)
+  assert(turn5.message.content.includes(" per result ("), "turn 5 note did not name the per-result limit")
+  assert(turn5.message.content.length < 20_000, `the oversized result leaked into turn 5 (${turn5.message.content.length} chars)`)
 
   console.log(JSON.stringify({ pass: true, model, meridianRoot, serverModule, root, threadId, session: turn1.row.sdkSessionId }))
 } finally {
