@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgContinuation, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { AG_CONTRACT_PREFIX, AG_REQUEST_PREFIX, agHistoryLimits, assertAgStep, planAgHistory, planAgSplit } from "./antigravityHistory"
 import { AG_IMAGE_TOKENS, countAgImages, estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
@@ -97,6 +97,10 @@ export class AntigravityRun {
   /** Usage of the latest parent model call in the active turn; see SPEC.md "Response usage". */
   latestUsage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
   private completedSnapshot = false
+  /** Client tools whose definitions this native conversation has received; see SPEC.md "Continuation contract". */
+  private readonly deliveredTools: Set<string>
+  /** agy compacted this conversation's context, so it may no longer hold the client contract. */
+  private compacted = false
   private attachments?: AgAttachments
   private readonly grammars: AgGrammars
   private readonly attachmentAbort = new AbortController()
@@ -114,11 +118,13 @@ export class AntigravityRun {
   private replayFinalText = false
   private writtenTokens = 0
   private outputTokens = 0
-  /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
-  private reportedOffset?: number
-  /** writtenTokens just after the latest stdin prompt. */
-  private promptWrites = 0
-  /** agy received a tool-result batch or produced output after the latest reported call. */
+  /** Latest applied parent report: its call's total tokens, input plus cache reads, writtenTokens when it arrived, and the held round it may not have read; see SPEC.md "Input and context budgets". */
+  private report?: { total: number; read: number; writes: number; unread: number }
+  /** Result tokens accepted since the latest applied report or stdin prompt. */
+  private resultsSinceReport = 0
+  private lastUsageIndex?: number
+  private lastActivityIndex?: number
+  /** agy received an input or tool-result batch, or produced output, after the latest reported call. */
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
@@ -149,6 +155,7 @@ export class AntigravityRun {
   constructor(readonly runtime: AntigravityRuntime, readonly request: AgRequest, private readonly restored?: AgNativeSnapshot) {
     this.grammars = new AgGrammars(request, this.attachmentAbort.signal)
     this.continuation = restored ? "restored" : "new"
+    this.deliveredTools = new Set(restored?.deliveredTools)
     if (restored) {
       this.conversationId = restored.conversationId
       this.writtenTokens = estimateAgTokens({ ...request, messages: request.messages.slice(0, restored.count) }).input_tokens
@@ -172,7 +179,8 @@ export class AntigravityRun {
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
     // Images are read later with view_file, so they consume context but not the step's own text limit.
     const singleTokens = Math.min(maxTokens, contextTokens - (request.max_tokens ?? 8192) - 32 - images * AG_IMAGE_TOKENS)
-    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
+    const continuation = this.restored ? this.continuationFor(request) : undefined
+    const full = renderAgPrompt(request, native, { continuation }) + this.promptSuffix
     const eligible = this.splitEligible(request)
     if (this.restored) {
       try {
@@ -181,7 +189,7 @@ export class AntigravityRun {
         return [full]
       } catch (error) {
         if (!eligible || !isPromptTooLong(error)) throw error
-        return this.admitSplit(request, maxTokens, images, true)
+        return this.admitSplit(request, maxTokens, images, continuation)
       }
     }
     if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= singleTokens) return [full]
@@ -209,7 +217,7 @@ export class AntigravityRun {
     return Math.min(promptBytes || limits.stepBytes, limits.stepBytes)
   }
   /** Split steps for a prepared request, admitted only when they and their images fit the remaining context budget. */
-  private admitSplit(request: AgRequest, tokenLimit: number, images: number, continuation = false): string[] {
+  private admitSplit(request: AgRequest, tokenLimit: number, images: number, continuation?: AgContinuation): string[] {
     const steps = planAgSplit(request, agNativeTools(this.runtime.options), this.promptSuffix, this.stepBytes, this.runtime.historyLimits.maxSteps, tokenLimit, continuation)
     if (!this.contextFits(stepsTokens(steps) + images * AG_IMAGE_TOKENS, request.max_tokens)) throw new AntigravityError("prompt is too long: split input exceeds the estimated Antigravity context budget")
     return steps
@@ -220,7 +228,7 @@ export class AntigravityRun {
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens
-    const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
+    const observed = this.report ? this.report.total + this.writtenTokens - this.report.writes + this.report.unread : 0
     return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number, imageTokens = 0): void {
@@ -228,11 +236,22 @@ export class AntigravityRun {
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
-    return this.contextFits(estimateAgTokens(delta, true, agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
+    return this.contextFits(estimateAgTokens(delta, this.continuationFor(request), agNativeTools(this.runtime.options), this.promptSuffix).input_tokens, request.max_tokens)
+  }
+  /** The contract is unchanged (contractKey); the tool definitions are resent unless agy holds every permitted one. */
+  continuationFor(request: AgRequest): AgContinuation {
+    return !this.compacted && availableAgTools(request).every(tool => this.deliveredTools.has(tool.name)) ? "earlier" : "inline"
+  }
+  /** Only input steps count as delivery: a tool-choice follow-up can reach agy as a file it may not read. */
+  private recordDeliveredTools(request: AgRequest): void {
+    for (const tool of availableAgTools(request)) this.deliveredTools.add(tool.name)
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
-    this.promptWrites = this.writtenTokens
+    this.resultsSinceReport = 0
+    this.activitySinceReport = true
+    this.lastUsageIndex = undefined
+    this.lastActivityIndex = undefined
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
@@ -291,6 +310,7 @@ export class AntigravityRun {
       const messages = await this.attachments.messages(planned)
       const images = countAgImages(planned)
       this.steps = this.plan({ ...this.request, messages }, images)
+      this.recordDeliveredTools(this.request)
       this.finalStepImageTokens = images * AG_IMAGE_TOKENS
       if (this.loadingHistory) await writeFile(join(this.workspace, "history-loading"), "", { mode: 0o600 })
       await writeFile(join(this.workspace, "policy-audit.jsonl"), "", { mode: 0o600 })
@@ -339,11 +359,27 @@ export class AntigravityRun {
           const cid = step?.conversation_id ?? event.conversation_id
           const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
-          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          const index = step?.step_index
+          const isParentStep = isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")
+          if (isParentStep && !isParentUsage) {
+            this.activitySinceReport = true
+            if (index !== undefined) this.lastActivityIndex = Math.max(this.lastActivityIndex ?? index, index)
+          }
           if (isParentUsage) {
             this.outputTokens += usage.output
-            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-            this.activitySinceReport = false
+            const applied = index === undefined ? this.lastUsageIndex === undefined : this.lastUsageIndex === undefined || index > this.lastUsageIndex
+            if (applied) {
+              // Any write since the previous report opens a new round; a report without new writes keeps the previous round held.
+              const unread = this.writtenTokens > (this.report?.writes ?? 0) ? this.resultsSinceReport : this.report?.unread ?? 0
+              // Within one conversation each call reads everything before it, so a clear drop means agy compacted.
+              const read = usage.input + usage.cache
+              const previous = this.report?.read ?? this.restored?.contextRead
+              if (previous !== undefined && previous - read > Math.max(10_000, previous / 10)) this.compacted = true
+              this.report = { total: usage.input + usage.cache + usage.output, read, writes: this.writtenTokens, unread }
+              this.resultsSinceReport = 0
+              if (index !== undefined) this.lastUsageIndex = index
+              this.activitySinceReport = false
+            }
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
@@ -385,7 +421,8 @@ export class AntigravityRun {
               this.structuredText = JSON.stringify(event.result.structured_output)
             }
             // The final reported call has read every accepted tool result.
-            if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
+            const reportedLast = this.lastActivityIndex === undefined || (this.lastUsageIndex !== undefined && this.lastUsageIndex >= this.lastActivityIndex)
+            if (!this.stopped && !this.activitySinceReport && reportedLast && this.report) this.report.unread = 0
             if (!this.stopped && this.reusable) {
               this.runtime.completed++
               this.pauseModelTimer()
@@ -482,7 +519,7 @@ export class AntigravityRun {
   get active(): boolean { return !this.idle && !this.stopped }
   get reclaimable(): boolean { return !this.busy && (this.delivered.length > 0 || this.idle) && !this.stopped }
   matches(request: AgRequest): boolean {
-    return this.reusable && this.toolCalls < 128 && this.idle && !this.stopped && !this.busy && request.messages.length > this.history.length &&
+    return this.reusable && !this.compacted && this.toolCalls < 128 && this.idle && !this.stopped && !this.busy && request.messages.length > this.history.length &&
       this.contract === contractKey(request) && historyKey(this.history) === historyKey(request.messages.slice(0, this.history.length)) &&
       request.messages.slice(this.history.length).every(message => message.role === "user")
   }
@@ -501,6 +538,7 @@ export class AntigravityRun {
     try {
       await this.runtime.verifyAccount()
       const newMessages = request.messages.slice(this.history.length)
+      const continuation = this.continuationFor(request)
       const images = countAgImages(newMessages)
       const imageTokens = images * AG_IMAGE_TOKENS
       const delta = await this.attachments!.messages(newMessages)
@@ -512,11 +550,12 @@ export class AntigravityRun {
       const { historyLimits: limits, promptBytes } = this.runtime
       let steps: string[]
       try {
-        steps = [assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation: true }) + this.promptSuffix, promptBytes, limits.stepTokens)]
+        steps = [assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation }) + this.promptSuffix, promptBytes, limits.stepTokens)]
       } catch (error) {
         if (!this.splitEligible(request) || !isPromptTooLong(error)) throw error
-        steps = this.admitSplit({ ...request, messages: delta }, limits.stepTokens, images, true)
+        steps = this.admitSplit({ ...request, messages: delta }, limits.stepTokens, images, continuation)
       }
+      this.recordDeliveredTools(request)
       if (steps.length === 1) {
         this.checkContext(steps[0]!, request.max_tokens, imageTokens)
         this.writeInput(steps[0]!, imageTokens)
@@ -606,7 +645,9 @@ export class AntigravityRun {
       }
     }
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    const batchTokens = estimateAgTextTokens(batch) + 32 + imageTokens
+    this.writtenTokens += batchTokens
+    this.resultsSinceReport += batchTokens
     this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []
@@ -669,8 +710,8 @@ export class AntigravityRun {
       } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) console.error('[antigravity] Policy audit read failed:', String(error)) }
     }
     let retained = false
-    if (this.completedSnapshot && this.workspace && this.conversationId && this.runtime.nativeSessions?.eligible({ ...this.request, messages: this.history })) {
-      try { this.runtime.nativeSessions.save(this.request, this.history, { conversationId: this.conversationId, workspace: this.workspace, count: this.history.length }); retained = true }
+    if (this.completedSnapshot && !this.compacted && this.workspace && this.conversationId && this.runtime.nativeSessions?.eligible({ ...this.request, messages: this.history })) {
+      try { this.runtime.nativeSessions.save(this.request, this.history, { conversationId: this.conversationId, workspace: this.workspace, count: this.history.length, deliveredTools: [...this.deliveredTools], contextRead: this.report?.read ?? this.restored?.contextRead }); retained = true }
       catch (error) { console.error('[antigravity] Native resume snapshot failed:', String(error)) }
     }
     try { if (this.workspace && !retained) await rm(this.workspace, { recursive: true, force: true }) }

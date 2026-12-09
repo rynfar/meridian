@@ -1,4 +1,4 @@
-import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { blocks, renderAgPrompt, type AgBlock, type AgContinuation, type AgMessage, type AgRequest } from './antigravityProtocol'
 
 /** Non-ASCII uses a UTF-8 byte-fallback upper bound; ASCII retains the existing byte/4 estimate. */
 export function agTextTokenWeight(text: string): number {
@@ -20,7 +20,7 @@ export function countAgImages(messages: AgMessage[]): number {
 }
 
 /** Planning estimate only: agy exposes neither its tokenizer nor hidden harness context. */
-export function estimateAgTokens(request: AgRequest, continuation = false, nativeTools: string[] = [], suffix = "") {
+export function estimateAgTokens(request: AgRequest, continuation?: AgContinuation, nativeTools: string[] = [], suffix = "") {
   let unprocessedMedia = 0
   function attachment(block: Exclude<AgBlock, { type: 'tool_use' | 'tool_result' }>): { type: 'text'; text: string } {
     if (block.type === 'text') return block

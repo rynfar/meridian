@@ -138,27 +138,66 @@ It charges the larger of two baselines:
   file reads, which the local baseline cannot see. On single-step runs,
   non-parent child reports (`tool`, `subagent`, or a `conversation_id` that does
   not match an `init`/restored parent ID; frames omitting `conversation_id`
-  follow `step_type`) do not overwrite `reportedOffset` or inflate local
+  follow `step_type`) do not replace the applied report or inflate local
   `outputTokens`; frames carrying a non-matching `conversation_id` also do not
   set `activitySinceReport` or block terminal write credit. Multi-step history
   loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
   differing from an established parent ID (native subagents use the
   single-input policy).
 
-A write counts as seen by a reported call only when the write precedes the
-latest stdin prompt before that report. Tool results travel over MCP and can be
-accepted before the DONE frame of the call that requested them arrives, so
-within a turn a result batch stays charged until agy reports a call after the
-next stdin prompt. This is conservative: in long tool loops a warm process can
-retire earlier, or a result batch can be refused nearer the real limit, than an
-exact per-call ledger would allow.
+Within a turn, Meridian holds the newest round of tool results on top of the
+latest applied report. A round is the tool-result batches accepted between two
+applied reports. When a report arrives after new writes, its round becomes the
+held round. A report with no new writes keeps the round that was already held. The observed baseline is the reported
+call's total, plus every write after that report, plus the held round. A stdin
+prompt drops results that are not yet held from the count, because every call
+after the prompt reads them.
+
+A reported call cannot be credited with everything written before it, for
+three reasons seen in live agy 1.5.13 traces:
+
+- A large result is spilled to a file. The call after the tool step sees only
+  the file pointer and reads the file in later steps, sometimes after it has
+  reported.
+- A report can arrive before the read it covers. In one live loop the order
+  was: requesting call's report, client tool DONE, reading call's report,
+  `read_file` DONE, then the report of the call after the read. That last
+  report brings no new writes, so it keeps the round held.
+- agy can split one model call's tool calls into several client round trips,
+  so one call's results arrive as several batches. Holding only the newest
+  batch undercharged a replayed live loop by a whole spilled result.
+
+The rule does not track reads, so these gaps are accepted:
+
+- A spilled result that agy reads only after a later round arrives, or a paged
+  read of an older spill interleaved with client tool calls, is charged only
+  through the local baseline once its round is replaced.
+- A spill read that runs in parallel with the next client call is charged only
+  through the local baseline when that call reports after its own result
+  arrives. Late reports of this kind were not observed live (0 of 29 spills).
+- After the last client round, that round stays held through native-only steps
+  until another round arrives or the terminal-result credit below applies.
+
+A report is applied only when its index is above the latest applied report's
+index. A late report from an older call must not lower the charge, so a report
+that is not applied changes neither the observed baseline, the held round nor
+the record of activity since the report. Once an indexed report has been
+applied, a report without `step_index` is not applied either. When no report
+carries an index, every report is applied. Every report of an input arrives
+before that input's terminal result, so this comparison, and the activity
+indexes used by the terminal-result credit, restart with each stdin input.
 
 At a successful terminal result no client tool is pending. When agy reported a
-call after its last activity (an accepted result batch, or any response, tool
-or subagent step, with or without text), that reported call is the final one and has read every
-write, so all writes are credited. When agy produced activity after its latest
-report, for example when the call that requested a batch reports late and the
-final call reports nothing, the writes stay charged.
+call after its last activity (a stdin input, an accepted result batch, or any
+response, tool or subagent step, with or without text), that reported call is
+the final one and has read every write, so the held round is released. When
+agy produced activity after its latest report, the round stays held. An input
+that ends without an applied report, such as an empty result, therefore leaves
+the previous input's round held. Indexed frames
+decide this by index: the latest applied report's index must be at least the
+highest index of any parent activity frame. A requesting call's late report
+that arrives after the final call's text therefore does not release the round,
+even though it is the last frame before the result.
 
 A priming report that leaves no room for the next history or request part
 stops the load with the 400 `prompt is too long` error before Meridian writes
@@ -212,7 +251,10 @@ request uses a default lossless split (`planAgSplit`). With opt-in chunking, a
 chunked plan that fails tries the split next; if the split also fails, the
 chunked error is returned and cold trim does not run. New
 conversations plan the full request, restored processes and warm resumes plan
-only their delta with continuation wording, in the same live process. Steps run
+only their delta with continuation wording, in the same live process. A
+continuation already holds the client system text (*Continuation contract*
+below), so its split moves only current request text and, when the
+continuation must resend them, the permitted tool definitions. Steps run
 in the order contract, history, current-request parts, final. Complete
 historical units are primed as in opt-in chunking. Then, only until the final
 step fits, the largest remaining component moves into labeled earlier steps:
@@ -265,6 +307,71 @@ per-step text limit, because agy reads images later through `view_file`. Single-
 requests render byte-identically.
 The final rendered step and client tool-result batch both retain this surcharge
 in the running context estimate, including for later turns on the same process.
+
+### Continuation contract
+
+A warm resume or a restored native snapshot continues an agy conversation that
+already received this client's system instructions and tool definitions. Both
+reuse paths require an identical `contractKey` (system, tools, grammars, model,
+session and output controls), and a restored agy conversation keeps its earlier
+steps. So a continuation input refers to that contract instead of resending it.
+Before this rule, each continuation resent the system text and the full tool
+JSON, byte-identical to the copies already in the conversation. For a client
+with 53 tools, each continuation of a 1,000 to 5,000-token message added about
+66,000 to 72,000 tokens (issue #1659, measured with agy 1.5.13).
+
+- `renderAgPrompt` with `continuation` set replaces the "Client system
+  instructions" block with a sentence saying the instructions given earlier
+  still apply. `continuation` is the tool delivery for that input: `earlier`
+  references the definitions, `inline` sends the permitted definitions. One
+  decision (`continuationFor`) feeds the written input, the warm admission
+  estimate (`fitsContinuation`) and a pending turn's tool-choice follow-up, so
+  the estimate and the written input make the same contract-delivery decision.
+  The estimate still renders attachments as placeholders.
+- Everything that varies per turn stays inline: the tool-choice instruction,
+  the `max_tokens` line, native-tool text, the prompt suffix and the
+  `meridian_parallel` definition. `tool_choice` and
+  `disable_parallel_tool_use` are outside `contractKey`, and they decide
+  whether the batch tool exists and which names its enum lists.
+- agy lists MCP tools to the model by name only, so the model sees a schema
+  only in Meridian's input. A run records the names of the client tools whose
+  definitions an input step delivered (`deliveredTools`; `availableAgTools`
+  applies `tool_choice`). A continuation that permits a tool outside that set
+  uses `inline`: the input carries the current permitted definitions and the
+  set grows. When they do not fit the final step, the split moves them into
+  contract loading steps as on a cold split; the system text never moves on a
+  continuation. A `tool_choice` change inside a pending turn reaches agy as a
+  `meridian_client_followup`, which may be a file pointer that agy never reads,
+  so it uses the same decision but does not grow the set; the next continuation
+  sends the definitions again. The completed native snapshot stores the set. A
+  snapshot without it, written by an earlier version, sends the definitions on
+  its first restored input.
+- agy can compact a long conversation on its own: the agy 1.5.13 binary
+  contains compaction and trajectory-trim step types. Meridian sets
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` to `100%` by default (*Input and context
+  budgets* above), so agy should not auto-compact before its full reported model
+  window, which the context budget normally stays below. The guard remains a
+  precaution: an operator value for that variable passes through unchanged
+  and can bring compaction back, and agy context that Meridian cannot see can
+  still reach the window. No observed agy 1.5.13 transcript, up to 461,000
+  tokens, showed a context drop. A compacted conversation may no longer hold
+  the contract. Within one
+  conversation each parent model call reads everything before it, so its input
+  plus cache reads does not shrink in normal use. The applied parent report
+  keeps that read (`report.read`). A run is marked compacted when an applied
+  parent report's read is lower than the previous one by more than 10,000
+  tokens and by more than 10%. The completed native snapshot stores the latest read
+  (`contextRead`), so the first report after a restore is compared with the
+  read before it; a snapshot without the field cannot detect a compaction
+  before that first report. A compacted run no longer matches a warm
+  continuation and saves no native snapshot, so the next turn replays cold with
+  the full contract. In a pending turn's follow-up, a compacted run inlines the
+  permitted tool definitions instead of referring to earlier ones. Both floors ignore ordinary variation between calls, such as an
+  earlier call of the same input that read a few thousand tokens more than the
+  final call. The mark does not change the context-budget admission above.
+
+New conversations, cold replays (single input, cold trim, chunked history and
+the cold split) and a changed contract render the full contract as before.
 
 ## Request normalization
 

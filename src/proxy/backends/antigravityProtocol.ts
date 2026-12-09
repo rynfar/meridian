@@ -408,29 +408,44 @@ export function parallelAgTool(request: AgRequest): AgRequest["tools"][number] |
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
-/** With contractPrimed, the tool definitions were delivered in earlier contract loading steps and are referenced, not inlined. */
-export function toolChoiceInstruction(request: AgRequest, contractPrimed = false): string {
+/**
+ * Where the tool definitions for this response are: `inline` in this prompt, `primed` in earlier contract loading
+ * steps of a cold split, or given `earlier` in the same Antigravity conversation (a continuation).
+ */
+export type AgToolDelivery = "inline" | "primed" | "earlier"
+export function toolChoiceInstruction(request: AgRequest, delivery: AgToolDelivery = "inline"): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
   const parallel = parallelAgTool(request)
-  if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
+  const batch = parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.` : ""
+  if (delivery === "primed") return instruction + (parallel ? batch + " Its definition is among the contract tool definitions." : "") +
     "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
-  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
+  // The batch tool's enum and presence follow tool_choice, which a continuation may change, so it stays inline.
+  const inlineBatch = parallel ? batch + "\n" + JSON.stringify(parallel) : ""
+  if (delivery === "earlier") return instruction + inlineBatch + "\nThe client tool definitions given earlier in this Antigravity conversation still apply unchanged. Use those exact schemas; do not read CLI metadata files to discover tools."
+  return instruction + inlineBatch + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
 }
 /** The client system instructions as one text, as rendered into the prompt. */
 export function agSystemText(request: AgRequest): string {
   return typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""
 }
+/**
+ * Tool delivery for a prompt in an Antigravity conversation that already holds this client contract (same contractKey):
+ * `earlier` when the conversation has the definitions of every tool now permitted, otherwise `inline`. The system
+ * instructions are always referenced.
+ */
+export type AgContinuation = Exclude<AgToolDelivery, "primed">
 interface AgPromptOptions {
   omitted?: boolean
-  continuation?: boolean
+  continuation?: AgContinuation
   contractPrimed?: boolean
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
   const { omitted, continuation, contractPrimed } = options
+  const tools: AgToolDelivery = contractPrimed ? "primed" : continuation ?? "inline"
   const historyScope = continuation
     ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
     : "The JSON below is the client's conversation history."
@@ -441,10 +456,10 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request, contractPrimed),
+    toolChoiceInstruction(request, tools),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
-    "Client system instructions:\n" + agSystemText(request),
+    continuation ? "The client system instructions given earlier in this Antigravity conversation still apply unchanged." : "Client system instructions:\n" + agSystemText(request),
     omitted ? AG_OMIT_NOTE : "",
     "Client conversation:\n" + JSON.stringify(request.messages),
   ].filter(Boolean).join("\n\n")

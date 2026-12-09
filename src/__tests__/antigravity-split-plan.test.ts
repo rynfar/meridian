@@ -124,9 +124,50 @@ describe("planAgSplit", () => {
     expect(steps.at(-1)).toStartWith("The earlier input steps contain the client's operating contract (client system instructions in 2 part(s)), completed conversation history, verbatim parts of the current user message (text T1.1 in")
   })
 
-  it("renders a continuation delta with continuation wording", () => {
-    const steps = planAgSplit(request({ messages: [{ role: "user", content: "SKIP_TOOLS " + "c".repeat(40_000) }] }), [], "", LIMIT, 12, TOKENS, true)
-    expect(steps.at(-1)).toContain("The JSON below contains new messages for this ongoing client conversation.")
+  it("moves only current request text on a continuation, whose conversation already holds the contract", () => {
+    const system = "SYSTEM_MARK " + "s".repeat(30_000)
+    const big = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, description: "d".repeat(1000), input_schema: { type: "object" } }))
+    const message = "SKIP_TOOLS " + "c".repeat(40_000)
+    const steps = planAgSplit(request({ system, tools: big, messages: [{ role: "user", content: message }] }), [], "", LIMIT, 12, TOKENS, "earlier")
+    expectWithinLimits(steps)
+    expect(steps.some(step => step.startsWith(AG_CONTRACT_PREFIX))).toBe(false)
+    expect(parts(steps, AG_REQUEST_PREFIX, /^Text T1\.1 /).map(part => part.body).join("")).toBe(message)
+    const final = steps.at(-1)!
+    expect(final).toContain("The JSON below contains new messages for this ongoing client conversation.")
+    expect(final).toContain("The client system instructions given earlier in this Antigravity conversation still apply unchanged.")
+    expect(final).not.toContain("SYSTEM_MARK")
+    expect(final).not.toContain('"description":"ddd')
+  })
+
+  it("moves definitions a continuation must resend, never the system text", () => {
+    const system = "SYSTEM_MARK " + "s".repeat(180_000)
+    // About 190 KB of definitions: more than the final step can hold beside the request.
+    const many = Array.from({ length: 53 }, (_, i) => ({ name: `tool_${i}`, description: "d".repeat(3500), input_schema: { type: "object" } }))
+    const message = "SKIP_TOOLS " + "c".repeat(200_000)
+    const parsed = request({ system, tools: many, messages: [{ role: "user", content: message }] })
+    const steps = planAgSplit(parsed, [], "", 180_000, 12, 52_000, "inline")
+    expect(steps.join("")).not.toContain("SYSTEM_MARK")
+    expect(steps.some(step => step.startsWith(AG_CONTRACT_PREFIX + "Client system instructions"))).toBe(false)
+    const loaded = parts(steps, AG_CONTRACT_PREFIX, /^Client tool definitions, part \d+\/\d+: /)
+    expect(loaded.flatMap(part => JSON.parse(part.body))).toEqual([...many, parallelAgTool(parsed)])
+    expect(parts(steps, AG_REQUEST_PREFIX, /^Text T1\.1 /).map(part => part.body).join("")).toBe(message)
+    const final = steps.at(-1)!
+    expect(final).toContain("The JSON below contains new messages for this ongoing client conversation.")
+    expect(final).toContain("were delivered verbatim in the earlier contract loading steps")
+    expect(final).not.toContain('"description":"ddd')
+  })
+
+  it("names only what a continuation sends when its final step cannot fit", () => {
+    const messages: AgMessage[] = [
+      { role: "user", content: "Run lookup" },
+      { role: "assistant", content: [{ type: "tool_use", id: "tool_1", name: "lookup", input: { key: "a" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "tool_1", content: "R".repeat(40_000) }] },
+    ]
+    const parsed = request({ system: "S".repeat(5000), messages })
+    expect(() => planAgSplit(parsed, [], "", LIMIT, 12, TOKENS, "earlier"))
+      .toThrow(/after moving current request text into earlier input steps; .* \(tools \d+ bytes ~\d+ tokens; messages \d+ bytes ~\d+ tokens\)$/)
+    expect(() => planAgSplit(parsed, [], "", LIMIT, 12, TOKENS, "inline"))
+      .toThrow(/after moving the permitted tool definitions and current request text into earlier input steps; .* \(tools \d+ bytes ~\d+ tokens; messages \d+ bytes ~\d+ tokens\)$/)
   })
 
   it("names the step cap and a size breakdown when the split needs too many steps", () => {
@@ -153,6 +194,27 @@ describe("planAgSplit", () => {
     expect(primed).not.toContain(JSON.stringify(tools))
     expect(primed).not.toContain(parallel)
     expect(primed).toContain("call the meridian_client MCP tool meridian_parallel with {calls:[{name,arguments},...]}")
+  })
+
+  it("references the unchanged contract on a continuation and keeps per-turn tool controls inline", () => {
+    const parsed = request({ system: "SYSTEM_MARK", messages: [{ role: "user", content: "hi" }] })
+    const reference = "The client system instructions given earlier in this Antigravity conversation still apply unchanged."
+    expect(renderAgPrompt(parsed)).toContain("Client system instructions:\nSYSTEM_MARK")
+    const warm = renderAgPrompt(parsed, [], { continuation: "earlier" })
+    expect(warm).toContain(reference)
+    expect(warm).not.toContain("SYSTEM_MARK")
+    expect(warm).not.toContain(JSON.stringify(tools))
+    expect(warm).toContain("The client tool definitions given earlier in this Antigravity conversation still apply unchanged.")
+    // Parallel enablement and its enum follow tool_choice, which a continuation may change.
+    expect(warm).toContain(JSON.stringify(parallelAgTool(parsed)))
+    const serial = request({ system: "SYSTEM_MARK", tool_choice: { type: "auto", disable_parallel_tool_use: true }, messages: [{ role: "user", content: "hi" }] })
+    expect(renderAgPrompt(serial, [], { continuation: "earlier" })).not.toContain("meridian_parallel")
+    // A permitted tool agy has not seen yet is delivered with the current permitted definitions; the system text is not.
+    const unseen = renderAgPrompt(parsed, [], { continuation: "inline" })
+    expect(unseen).toContain(reference)
+    expect(unseen).not.toContain("SYSTEM_MARK")
+    expect(unseen).toContain("The complete client tool definitions for this response follow.")
+    expect(unseen).toContain(JSON.stringify(tools))
   })
 
   it("primes the parallel batch tool with the client tools so the final step carries no tool-name enum", () => {

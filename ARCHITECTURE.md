@@ -199,8 +199,11 @@ Native schema mode permits `finish`, withholds prose and emits only the final
 structured result after clean exit. Text stops deliberately terminate and join
 the process; they are separate from native token-budget controls.
 Completed ordinary requests retain an idle live process. Exact matching history
-and contract append only new user messages through official stream stdin. Schema
-and stop paths remain one-shot. Changed histories, compaction and expired/restarted
+and contract append only new user messages through official stream stdin, and
+refer to the client contract the conversation already holds instead of resending
+it (backend spec, *Continuation contract*). Schema
+and stop paths remain one-shot. Changed histories, compaction (by the client or
+by agy) and expired/restarted
 processes replay full client history unless an eligible completed/joined mapping
 is restored through the public CLI conversation flag. A complete tool-call/result
 request without a live owner also replays,

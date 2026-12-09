@@ -1,4 +1,4 @@
-import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, omitAgMessage, parallelAgTool, renderAgPrompt, type AgMessage, type AgOmitKind, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, agSystemText, availableAgTools, blocks, isAgAttachmentText, isSyntheticSteering, latestTypedRequest, omitAgMessage, parallelAgTool, renderAgPrompt, type AgContinuation, type AgMessage, type AgOmitKind, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
@@ -246,21 +246,25 @@ const sized = (name: string, text: string) => `${name} ${Buffer.byteLength(text)
  * Lossless multi-step plan for a request whose final input step cannot carry the newest unit or the client contract.
  * Complete historical units are primed as in planAgHistory. Then, only as needed for the final step to fit, the tool
  * definitions, the client system text and the largest current user text blocks move verbatim into labeled earlier
- * steps, largest first. When the final step still does not fit, or the parts exceed the step cap, planning restarts
- * from nothing primed with the next smaller anchor tier. Synthetic steering text, tool results and tool calls are
- * never split. Step order: contract, history, current request parts, final.
+ * steps, largest first. A continuation's conversation already holds the system text, so only its request text and,
+ * when the continuation must send them (`inline`), the permitted tool definitions move. When the final step still does
+ * not fit, or the parts exceed the step cap, planning restarts from nothing primed with the next smaller anchor tier.
+ * Synthetic steering text, tool results and tool calls are never split. Step order: contract, history, current
+ * request parts, final.
  */
-export function planAgSplit(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, continuation = false): string[] {
+export function planAgSplit(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, continuation?: AgContinuation): string[] {
   const fits = (step: string) => Buffer.byteLength(step) <= limit && estimateAgTextTokens(step) <= tokenLimit
   const partFits = (step: string) => fits(step + AG_PART_END)
   const { units, current } = splitFinalUnits(request.messages)
   const parallel = parallelAgTool(request)
+  // A continuation sizes only what it can send: the system text and delivered definitions stay in the conversation.
+  const client = continuation === 'earlier' ? [] : availableAgTools(request)
   // The final step references every primed definition, so the parallel batch tool is primed with the client's tools.
-  const tools = parallel ? [...availableAgTools(request), parallel] : availableAgTools(request)
+  const tools = parallel ? [...client, parallel] : client
   const toolsJson = JSON.stringify(tools)
-  const system = agSystemText(request)
+  const system = continuation ? '' : agSystemText(request)
   const steering = current.flatMap(message => blocks(message).flatMap(block => block.type === 'text' && isSyntheticSteering(block) ? [block.text] : [])).join('\n')
-  const breakdown = [sized('tools', toolsJson), sized('system', system), sized('messages', JSON.stringify(current)), ...(steering ? [sized('steering', steering)] : [])].join('; ')
+  const breakdown = [sized('tools', toolsJson), ...(continuation ? [] : [sized('system', system)]), sized('messages', JSON.stringify(current)), ...(steering ? [sized('steering', steering)] : [])].join('; ')
   let capped = false
   const cap = () => { capped = true; return tooManySteps(maxSteps, breakdown) }
   const history = packHistory(units, limit, maxSteps, tokenLimit)
@@ -306,7 +310,7 @@ export function planAgSplit(request: AgRequest, native: string[], suffix: string
 
   type Candidate = { size: number; prime: () => void }
   const candidates = (): Candidate[] => [
-    ...(tools.length ? [{ size: Buffer.byteLength(toolsJson), prime: () => { toolParts = packTools(tools, partFits, maxSteps, cap) } }] : []),
+    ...(client.length ? [{ size: Buffer.byteLength(toolsJson), prime: () => { toolParts = packTools(tools, partFits, maxSteps, cap) } }] : []),
     ...(system ? [{ size: Buffer.byteLength(system), prime: () => { systemParts = splitVerbatim(system, AG_CONTRACT_PREFIX + systemLabel(maxSteps, maxSteps), partFits, maxSteps, cap) } }] : []),
     // A text no longer than its anchors plus marker gains nothing from priming.
     ...typed.filter(text => text.text.length > 2 * ANCHOR_TIERS[tier]! + MARKER_ALLOWANCE).map(text => ({
@@ -339,7 +343,7 @@ export function planAgSplit(request: AgRequest, native: string[], suffix: string
       continue
     }
     if (fits(final)) { failure = undefined; break }
-    failure = new AntigravityError(`prompt is too long: the final input step is ${Buffer.byteLength(final)} bytes ~${estimateAgTextTokens(final)} tokens (limits ${limit} bytes, ${tokenLimit} tokens) after moving the client contract and current request text into earlier input steps; tool calls, tool results and system steering cannot be split (${breakdown})`)
+    failure = new AntigravityError(`prompt is too long: the final input step is ${Buffer.byteLength(final)} bytes ~${estimateAgTextTokens(final)} tokens (limits ${limit} bytes, ${tokenLimit} tokens) after moving ${continuation === 'earlier' ? 'current request text' : continuation ? 'the permitted tool definitions and current request text' : 'the client contract and current request text'} into earlier input steps; tool calls, tool results and system steering cannot be split (${breakdown})`)
   }
   if (failure) throw failure
 

@@ -3,11 +3,12 @@ import { afterEach, describe, expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
+import { AG_CONTRACT_PREFIX } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
-import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
+import { parseAgRequest, renderAgPrompt, historyKey, contractKey, type AgMessage } from "../proxy/backends/antigravityProtocol"
 
 interface TestReply {
   id: string
@@ -198,6 +199,256 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect((await decode(second)).content[0]!.text).toBe("NATIVE_REUSED")
     expect(runtime.reused).toBe(1)
     expect(runtime.runs.size).toBe(1)
+  })
+  describe("client contract on continuations", () => {
+    const archive = { ...tool, name: "archive", description: "ARCHIVE_SCHEMA_MARK" }
+    const contract = { model: "fixture-model", max_tokens: 100, system: "SYSTEM_MARK", tools: [tool, archive] }
+    const user = (content: string) => ({ role: "user", content })
+    const toolsJson = JSON.stringify(parseAgRequest({ ...contract, messages: [user("x")] }).tools)
+    const answered = (reply: TestReply) => ({ role: "assistant", content: reply.content })
+    const conversationJson = (prompt: string) => JSON.parse(prompt.split("Client conversation:\n").at(-1)!) as unknown[]
+    /** A reusing runtime with persistent state; its directory is removed after the runtime closes. */
+    async function persistent(path?: string) {
+      const statePath = path ?? join(await mkdtemp(join(tmpdir(), "agy-contract-state-")), "state.sqlite")
+      const created = fixture({ reuseConversations: true, statePath })
+      closing.push(() => rm(dirname(statePath), { recursive: true, force: true }))
+      return { ...created, statePath }
+    }
+    /** One input with only the new messages; the system text and tool definitions are referenced, not resent. */
+    function expectReferenced(prompt: string, newMessages = 1) {
+      expect(conversationJson(prompt)).toHaveLength(newMessages)
+      expect(prompt).toContain("The client system instructions given earlier in this Antigravity conversation still apply unchanged.")
+      expect(prompt).toContain("The client tool definitions given earlier in this Antigravity conversation still apply unchanged.")
+      expect(prompt).not.toContain("SYSTEM_MARK")
+      expect(prompt).not.toContain("ARCHIVE_SCHEMA_MARK")
+      expect(prompt).not.toContain(JSON.stringify(tool))
+      expect(prompt).not.toContain("loading step")
+    }
+
+    it("references it on warm and restored continuations instead of resending it", async () => {
+      const first = await persistent()
+      const firstSteps = await stepLog(first.runtime)
+      let messages: unknown[] = [user("SKIP_TOOLS first")]
+      const one = await decode(await first.send({ ...contract, messages }))
+      messages = [...messages, answered(one), user("SKIP_TOOLS second")]
+      const two = await decode(await first.send({ ...contract, messages }))
+      const frames = await firstSteps()
+      expect(frames).toHaveLength(2)
+      expect(frames[1]!.pid).toBe(frames[0]!.pid)
+      expect(frames[0]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK")
+      expect(frames[0]!.prompt).toContain("ARCHIVE_SCHEMA_MARK")
+      expectReferenced(frames[1]!.prompt)
+      // Retire the idle process into a native snapshot, then restore it in a new runtime.
+      ;[...first.runtime.runs.values()][0]!.conversationId = "11111111-1111-4111-8111-111111111111"
+      await first.server.closeBackend()
+      const second = await persistent(first.statePath)
+      const secondSteps = await stepLog(second.runtime)
+      messages = [...messages, answered(two), user("SKIP_TOOLS third")]
+      const three = await decode(await second.send({ ...contract, messages }))
+      expect(second.runtime.restored).toBe(1)
+      messages = [...messages, answered(three), user("SKIP_TOOLS fourth")]
+      expect((await second.send({ ...contract, messages })).status).toBe(200)
+      const restored = await secondSteps()
+      expect(restored).toHaveLength(2)
+      expect(restored[1]!.pid).toBe(restored[0]!.pid)
+      expectReferenced(restored[0]!.prompt)
+      expectReferenced(restored[1]!.prompt)
+      await second.server.closeBackend()
+    })
+
+    it("delivers the permitted tool definitions once when agy has not seen them", async () => {
+      const { runtime, send } = fixture({ reuseConversations: true })
+      const steps = await stepLog(runtime)
+      let messages: unknown[] = [user("SKIP_TOOLS first")]
+      const one = await decode(await send({ ...contract, tool_choice: { type: "none" }, messages }))
+      messages = [...messages, answered(one), user("SKIP_TOOLS second")]
+      const two = await decode(await send({ ...contract, tool_choice: { type: "auto" }, messages }))
+      messages = [...messages, answered(two), user("SKIP_TOOLS third")]
+      expect((await send({ ...contract, tool_choice: { type: "auto", disable_parallel_tool_use: true }, messages })).status).toBe(200)
+      const frames = await steps()
+      expect(frames).toHaveLength(3)
+      expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
+      expect(frames[0]!.prompt).not.toContain("ARCHIVE_SCHEMA_MARK")
+      // none -> auto: the current definitions once, the system text still referenced.
+      expect(frames[1]!.prompt).toContain("The complete client tool definitions for this response follow.")
+      expect(frames[1]!.prompt).toContain(toolsJson)
+      expect(frames[1]!.prompt).not.toContain("SYSTEM_MARK")
+      expect(frames[1]!.prompt).toContain('{"name":"meridian_parallel"')
+      expectReferenced(frames[2]!.prompt)
+      expect(frames[2]!.prompt).not.toContain("meridian_parallel")
+    })
+
+    it("resends definitions a pending turn's tool-choice follow-up delivered only through a spilled file", async () => {
+      const { runtime, send } = fixture({ reuseConversations: true })
+      const steps = await stepLog(runtime)
+      // A large definition keeps the follow-up above the 8,000-byte MCP inline limit, so it reaches agy as a file.
+      const large = { ...contract, tools: [tool, { ...archive, description: "ARCHIVE_SCHEMA_MARK " + "a".repeat(9000) }] }
+      const messages: unknown[] = [user("FOLLOWUP_FILE")]
+      const call = await decode(await send({ ...large, tool_choice: { type: "tool", name: "lookup" }, messages }))
+      const id = call.content.find(block => block.type === "tool_use")!.id
+      messages.push(answered(call), { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "receipt" }] })
+      const followup = await decode(await send({ ...large, tool_choice: { type: "auto" }, messages }))
+      expect(followup.content[0]!.text).toContain("ARCHIVE_SCHEMA_MARK")
+      expect(followup.content[0]!.text).not.toContain("INLINE")
+      messages.push(answered(followup), user("SKIP_TOOLS next"))
+      expect((await send({ ...large, messages })).status).toBe(200)
+      const frames = await steps()
+      expect(frames).toHaveLength(2)
+      expect(frames[1]!.pid).toBe(frames[0]!.pid)
+      expect(frames[0]!.prompt).not.toContain("ARCHIVE_SCHEMA_MARK")
+      expect(frames[1]!.prompt).toContain(JSON.stringify(parseAgRequest({ ...large, messages: [user("x")] }).tools))
+      expect(frames[1]!.prompt).not.toContain("SYSTEM_MARK")
+    })
+
+    for (const [name, usage, inlined] of [
+      ["inlines them after a compaction", "USAGE_100_1000_5", true],
+      ["references them without one", "USAGE_100_50000_5", false],
+    ] as const) it(`on a pending turn's tool-choice change, ${name}`, async () => {
+      const { send } = fixture({ reuseConversations: true })
+      let messages: unknown[] = [user("SKIP_TOOLS USAGE_100_50000_5")]
+      const one = await decode(await send({ ...contract, messages }))
+      // The warm turn's requesting call reports before its tool call, so a drop marks the run compacted first.
+      messages = [...messages, answered(one), user(`STEERING ${usage}`)]
+      const call = await decode(await send({ ...contract, messages }))
+      const id = call.content.find(block => block.type === "tool_use")!.id
+      messages = [...messages, answered(call), { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "receipt" }] }]
+      const followup = (await decode(await send({ ...contract, tool_choice: { type: "auto", disable_parallel_tool_use: true }, messages }))).content[0]!.text!
+      if (inlined) {
+        expect(followup).toContain("The complete client tool definitions for this response follow.")
+        expect(followup).toContain("ARCHIVE_SCHEMA_MARK")
+      } else {
+        expect(followup).toContain("The client tool definitions given earlier in this Antigravity conversation still apply unchanged.")
+        expect(followup).not.toContain("ARCHIVE_SCHEMA_MARK")
+      }
+    })
+
+    it("restores an older snapshot without delivered tools by sending the definitions once", async () => {
+      const { runtime, send } = await persistent()
+      const steps = await stepLog(runtime)
+      const history: AgMessage[] = [{ role: "user", content: "SKIP_TOOLS completed" }, { role: "assistant", content: "READY" }]
+      const native = runtime.nativeSessions!
+      const workspace = await mkdtemp(join(native.directory, "conversation-"))
+      native.save(parseAgRequest({ ...contract, messages: [...history, user("next")] }), history, {
+        conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length,
+      })
+      const messages = [...history, user("SKIP_TOOLS restored")]
+      const restoredTurn = await decode(await send({ ...contract, messages }))
+      expect(runtime.restored).toBe(1)
+      expect((await send({ ...contract, messages: [...messages, answered(restoredTurn), user("SKIP_TOOLS warm")] })).status).toBe(200)
+      const frames = await steps()
+      expect(frames).toHaveLength(2)
+      expect(frames[0]!.prompt).not.toContain("SYSTEM_MARK")
+      expect(frames[0]!.prompt).toContain(toolsJson)
+      expectReferenced(frames[1]!.prompt)
+    })
+
+    it("splits definitions a restored continuation must resend when they exceed one input step", async () => {
+      const { runtime, send } = await persistent()
+      const steps = await stepLog(runtime)
+      const huge = { ...contract, tools: [tool, { ...archive, description: "ARCHIVE_SCHEMA_MARK " + "a".repeat(200_000) }] }
+      const history: AgMessage[] = [{ role: "user", content: "SKIP_TOOLS completed" }, { role: "assistant", content: "READY" }]
+      const workspace = await mkdtemp(join(runtime.nativeSessions!.directory, "conversation-"))
+      runtime.nativeSessions!.save(parseAgRequest({ ...huge, messages: [...history, user("next")] }), history, {
+        conversationId: "11111111-1111-4111-8111-111111111111", workspace, count: history.length, deliveredTools: [],
+      })
+      const response = await send({ ...huge, messages: [...history, user("SKIP_TOOLS restored")] })
+      expect(response.status).toBe(200)
+      expect(runtime.restored).toBe(1)
+      const frames = await steps()
+      expect(frames.length).toBeGreaterThan(2)
+      expect(new Set(frames.map(frame => frame.pid)).size).toBe(1)
+      const loading = frames.slice(0, -1).map(frame => frame.prompt)
+      expect(loading.every(prompt => prompt.startsWith(AG_CONTRACT_PREFIX) && prompt.includes("Client tool definitions, part "))).toBe(true)
+      expect(frames.map(frame => frame.prompt).join("")).not.toContain("SYSTEM_MARK")
+      expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
+      expect(frames.at(-1)!.prompt).toContain("were delivered verbatim in the earlier contract loading steps")
+    })
+
+    it("starts a fresh conversation with the full contract when the system text or tools change", async () => {
+      const { runtime, send } = fixture({ reuseConversations: true })
+      const steps = await stepLog(runtime)
+      const messages: unknown[] = [user("SKIP_TOOLS first")]
+      const one = await decode(await send({ ...contract, messages }))
+      const next = [...messages, answered(one), user("SKIP_TOOLS second")]
+      expect((await send({ ...contract, system: "SYSTEM_MARK changed", messages: next })).status).toBe(200)
+      expect((await send({ ...contract, tools: [tool, { ...archive, description: "ARCHIVE_SCHEMA_MARK v2" }], messages: next })).status).toBe(200)
+      const frames = await steps()
+      expect(runtime.reused).toBe(0)
+      expect(new Set(frames.map(frame => frame.pid)).size).toBe(3)
+      expect(frames[1]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK changed")
+      expect(frames[1]!.prompt).toContain("ARCHIVE_SCHEMA_MARK")
+      expect(frames[2]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK")
+      expect(frames[2]!.prompt).toContain("ARCHIVE_SCHEMA_MARK v2")
+    })
+
+    for (const [name, firstUsage, secondUsage, compacted] of [
+      ["a clear drop retires", "USAGE_100_50000_5", "USAGE_100_1000_5", true],
+      // A 12,000-token drop is over the 10,000-token floor but below 10% of the 150,100-token read.
+      ["a drop below 10% keeps", "USAGE_100_150000_5", "USAGE_100_138000_5", false],
+      // A 6,000-token drop is over 10% of the 50,100-token read but below the 10,000-token floor.
+      ["a small drop keeps", "USAGE_100_50000_5", "USAGE_100_44000_5", false],
+    ] as const) it(`treats a parent usage drop as agy compaction: ${name} the conversation`, async () => {
+      const first = fixture({ reuseConversations: true })
+      const steps = await stepLog(first.runtime)
+      let messages: unknown[] = [user(`SKIP_TOOLS ${firstUsage}`)]
+      const one = await decode(await first.send({ ...contract, messages }))
+      messages = [...messages, answered(one), user(`SKIP_TOOLS ${secondUsage}`)]
+      const two = await decode(await first.send({ ...contract, messages }))
+      messages = [...messages, answered(two), user("SKIP_TOOLS third")]
+      expect((await first.send({ ...contract, messages })).status).toBe(200)
+      const frames = await steps()
+      expect(frames).toHaveLength(3)
+      expect(frames[1]!.pid).toBe(frames[0]!.pid)
+      if (compacted) {
+        expect(frames[2]!.pid).not.toBe(frames[0]!.pid)
+        expect(frames[2]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK")
+        expect(frames[2]!.prompt).toContain("ARCHIVE_SCHEMA_MARK")
+      } else {
+        expect(frames[2]!.pid).toBe(frames[0]!.pid)
+        expectReferenced(frames[2]!.prompt)
+      }
+    })
+
+    it("does not save a native snapshot of a compacted conversation", async () => {
+      const first = await persistent()
+      let messages: unknown[] = [user("SKIP_TOOLS USAGE_100_50000_5")]
+      const one = await decode(await first.send({ ...contract, messages }))
+      messages = [...messages, answered(one), user("SKIP_TOOLS USAGE_100_1000_5")]
+      const two = await decode(await first.send({ ...contract, messages }))
+      ;[...first.runtime.runs.values()][0]!.conversationId = "11111111-1111-4111-8111-111111111111"
+      await first.server.closeBackend()
+      const second = await persistent(first.statePath)
+      const steps = await stepLog(second.runtime)
+      expect((await second.send({ ...contract, messages: [...messages, answered(two), user("SKIP_TOOLS third")] })).status).toBe(200)
+      expect(second.runtime.restored).toBe(0)
+      expect((await steps())[0]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK")
+      await second.server.closeBackend()
+    })
+
+    for (const [name, restoredUsage, compacted] of [
+      ["a clear drop below the snapshot's read retires", "USAGE_100_1000_5", true],
+      ["the same read keeps", "USAGE_100_50000_5", false],
+    ] as const) it(`compares the first report after a restore with the snapshot: ${name} the conversation`, async () => {
+      const first = await persistent()
+      let messages: unknown[] = [user("SKIP_TOOLS USAGE_100_50000_5")]
+      const one = await decode(await first.send({ ...contract, messages }))
+      ;[...first.runtime.runs.values()][0]!.conversationId = "11111111-1111-4111-8111-111111111111"
+      await first.server.closeBackend()
+      const second = await persistent(first.statePath)
+      const steps = await stepLog(second.runtime)
+      messages = [...messages, answered(one), user(`SKIP_TOOLS ${restoredUsage}`)]
+      const two = await decode(await second.send({ ...contract, messages }))
+      expect(second.runtime.restored).toBe(1)
+      // The fixture's default report is tiny, so the warm turn repeats the read to stay clear of the compaction check.
+      messages = [...messages, answered(two), user("SKIP_TOOLS third USAGE_100_50000_5")]
+      expect((await second.send({ ...contract, messages })).status).toBe(200)
+      const frames = await steps()
+      expect(frames).toHaveLength(2)
+      expect(frames[1]!.pid === frames[0]!.pid).toBe(!compacted)
+      if (compacted) expect(frames[1]!.prompt).toContain("Client system instructions:\nSYSTEM_MARK")
+      else expectReferenced(frames[1]!.prompt)
+      await second.server.closeBackend()
+    })
   })
   for (const path of ["/v1/chat/completions", "/v1/responses"]) {
     it(`translates JSON and incremental SSE on ${path}`, async () => {
