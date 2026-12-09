@@ -36,13 +36,16 @@ import {
 
 let mockMessages: any[] = []
 let capturedQueryParamsAll: any[] = []
+let mockOnQuery: ((params: any) => Error | undefined) | null = null
 
 installSdkMock(() => ({
   query: (params: any) => {
     capturedQueryParamsAll.push(params)
     const preHook = params?.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
     const sessionId = resolveMockSdkSessionId(params?.options, "zed-limits-session")
+    const err = mockOnQuery?.(params)
     return (async function* () {
+      if (err) throw err
       let sawDeny = false
       let sawResult = false
       for (const msg of mockMessages) {
@@ -231,6 +234,7 @@ describe("Client tool result limits (HTTP integration, mocked SDK)", () => {
     }
     mockMessages = []
     capturedQueryParamsAll = []
+    mockOnQuery = null
   })
 
   afterEach(async () => {
@@ -719,5 +723,193 @@ describe("Client tool result limits (HTTP integration, mocked SDK)", () => {
     expect(freshPrompt).toContain("CONSEC-A")
     expect(freshPrompt).not.toContain("b".repeat(700))
     expect(freshPrompt).toContain(expectedLine)
+  })
+
+  it("caps before coalescing alternating checkpoint echo/result pairs so resume matches fresh replay", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "0.1"
+    process.env.MERIDIAN_MAX_TURN_RESULTS_PCT = "0.1" // 2,000 B per-result & per-turn on Opus (1M)
+    const threadId = `codex-alt-${randomUUID()}`
+    const altA = "ALT-A " + "a".repeat(1194) // 1,200 B
+    const altB = "ALT-B " + "b".repeat(1194) // 1,200 B
+
+    // Turn 1: model emits two tool calls; early stop saves checkpoint.
+    mockMessages = [
+      assistantMessage([
+        { type: "tool_use", id: "call_alt_1", name: "grep", input: { regex: "a" } },
+        { type: "tool_use", id: "call_alt_2", name: "grep", input: { regex: "b" } },
+      ]),
+      userDenyMessage("call_alt_1"),
+      userDenyMessage("call_alt_2"),
+    ]
+    const r1 = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: false,
+        prompt_cache_key: threadId,
+        tools: [RESPONSES_GREP_TOOL],
+        input: [{ type: "message", role: "user", content: "run two calls" }],
+      }),
+    }))
+    expect(r1.status).toBe(200)
+
+    // Turn 2: alternating [function_call A, function_call_output A, function_call B, function_call_output B].
+    // Each 1,200 B result has its own preceding assistant echo, so both fit on fresh replay AND must both fit here.
+    mockMessages = [assistantMessage([{ type: "text", text: "both received" }])]
+    const r2 = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: false,
+        prompt_cache_key: threadId,
+        tools: [RESPONSES_GREP_TOOL],
+        input: [
+          { type: "message", role: "user", content: "run two calls" },
+          { type: "function_call", call_id: "call_alt_1", name: "grep", arguments: "{\"regex\":\"a\"}" },
+          { type: "function_call_output", call_id: "call_alt_1", output: altA },
+          { type: "function_call", call_id: "call_alt_2", name: "grep", arguments: "{\"regex\":\"b\"}" },
+          { type: "function_call_output", call_id: "call_alt_2", output: altB },
+        ],
+      }),
+    }))
+    expect(r2.status).toBe(200)
+    expect(r2.headers.get("x-meridian-tool-results-withheld")).toBeNull()
+    const resumeParams = capturedQueryParamsAll[1]
+    expect(typeof resumeParams.options.resume).toBe("string")
+    expect(typeof resumeParams.options.resumeSessionAt).toBe("string")
+    const [resumedPrompt] = await promptMessagesOf(resumeParams)
+    expect(resumedPrompt.message.content).toHaveLength(2)
+    expect(resultText(resumedPrompt.message.content[0])).toBe(altA)
+    expect(resultText(resumedPrompt.message.content[1])).toBe(altB)
+    expect(resumedPrompt.message.content[0].is_error).not.toBe(true)
+    expect(resumedPrompt.message.content[1].is_error).not.toBe(true)
+
+    // Turn 3: fresh replay after cache clear must match (keep both intact).
+    await clearSessionCache()
+    mockMessages = [assistantMessage([{ type: "text", text: "follow up ok" }])]
+    const r3 = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: false,
+        prompt_cache_key: threadId,
+        tools: [RESPONSES_GREP_TOOL],
+        input: [
+          { type: "message", role: "user", content: "run two calls" },
+          { type: "function_call", call_id: "call_alt_1", name: "grep", arguments: "{\"regex\":\"a\"}" },
+          { type: "function_call_output", call_id: "call_alt_1", output: altA },
+          { type: "function_call", call_id: "call_alt_2", name: "grep", arguments: "{\"regex\":\"b\"}" },
+          { type: "function_call_output", call_id: "call_alt_2", output: altB },
+          { type: "message", role: "assistant", content: "both received" },
+          { type: "message", role: "user", content: "continue" },
+        ],
+      }),
+    }))
+    expect(r3.status).toBe(200)
+    expect(r3.headers.get("x-meridian-tool-results-withheld")).toBeNull()
+    const [freshPrompt] = await promptMessagesOf(capturedQueryParamsAll[2])
+    expect(typeof freshPrompt).toBe("string")
+    expect(freshPrompt).toContain(altA)
+    expect(freshPrompt).toContain(altB)
+  })
+
+  it("matches single-echo parallel checkpoint resume with fresh replay and failed-resume fallback", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "0.1"
+    process.env.MERIDIAN_MAX_TURN_RESULTS_PCT = "0.1" // 2,000 B cap
+    const threadId = `zed-par-${randomUUID()}`
+    const parA = "PAR-A " + "a".repeat(1194) // 1,200 B
+    const parB = "PAR-B " + "b".repeat(1194) // 1,200 B
+
+    mockMessages = [
+      assistantMessage([
+        { type: "tool_use", id: "toolu_p1", name: "grep", input: { regex: "a" } },
+        { type: "tool_use", id: "toolu_p2", name: "grep", input: { regex: "b" } },
+      ]),
+      userDenyMessage("toolu_p1"),
+      userDenyMessage("toolu_p2"),
+    ]
+    const r1 = await zedRequest(app, threadId, [QUESTION])
+    expect(r1.status).toBe(200)
+
+    const parAssistant = {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "toolu_p1", type: "function", function: { name: "grep", arguments: "{\"regex\":\"a\"}" } },
+        { id: "toolu_p2", type: "function", function: { name: "grep", arguments: "{\"regex\":\"b\"}" } },
+      ],
+    }
+    const parResults = [
+      { role: "tool", tool_call_id: "toolu_p1", content: parA },
+      { role: "tool", tool_call_id: "toolu_p2", content: parB },
+    ]
+
+    // First test checkpoint resume directly against fresh replay, AND simulate missing-message resume fallback!
+    mockOnQuery = (params) => {
+      if (typeof params?.options?.resume === "string") {
+        return new Error("No message found with message.uuid")
+      }
+      return undefined
+    }
+    mockMessages = [assistantMessage([{ type: "text", text: "fallback ok" }])]
+    const r2 = await zedRequest(app, threadId, [QUESTION, parAssistant, ...parResults])
+    expect(r2.status).toBe(200)
+    expect(r2.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(r2.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(capturedQueryParamsAll).toHaveLength(3) // [0]=Turn1, [1]=failed resume, [2]=non_stream_resume_replay
+    expect(typeof capturedQueryParamsAll[1].options.resume).toBe("string")
+    expect(typeof capturedQueryParamsAll[1].options.resumeSessionAt).toBe("string")
+    expect(capturedQueryParamsAll[2].options.resume).toBeUndefined()
+
+    const [fallbackPrompt] = await promptMessagesOf(capturedQueryParamsAll[2])
+    expect(typeof fallbackPrompt).toBe("string")
+    expect(fallbackPrompt).toContain(parA)
+    expect(fallbackPrompt).not.toContain("b".repeat(700))
+    expect(fallbackPrompt).toContain("[Tool result withheld by the proxy] The `grep` result is 1 KB, above the 800 B left for tool results in this turn")
+
+    // Now verify succeeding single-echo checkpoint resume produces identical cut without fallback.
+    mockOnQuery = null
+    capturedQueryParamsAll = []
+    const thread2 = `zed-par-ok-${randomUUID()}`
+    mockMessages = [
+      assistantMessage([
+        { type: "tool_use", id: "toolu_q1", name: "grep", input: { regex: "a" } },
+        { type: "tool_use", id: "toolu_q2", name: "grep", input: { regex: "b" } },
+      ]),
+      userDenyMessage("toolu_q1"),
+      userDenyMessage("toolu_q2"),
+    ]
+    await zedRequest(app, thread2, [QUESTION])
+
+    mockMessages = [assistantMessage([{ type: "text", text: "resumed ok" }])]
+    const qRes = await zedRequest(app, thread2, [
+      QUESTION,
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "toolu_q1", type: "function", function: { name: "grep", arguments: "{\"regex\":\"a\"}" } },
+          { id: "toolu_q2", type: "function", function: { name: "grep", arguments: "{\"regex\":\"b\"}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "toolu_q1", content: parA },
+      { role: "tool", tool_call_id: "toolu_q2", content: parB },
+    ])
+    expect(qRes.status).toBe(200)
+    expect(qRes.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(qRes.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    const qResumeParams = capturedQueryParamsAll[1]
+    expect(typeof qResumeParams.options.resume).toBe("string")
+    expect(typeof qResumeParams.options.resumeSessionAt).toBe("string")
+    const [qPrompt] = await promptMessagesOf(qResumeParams)
+    expect(qPrompt.message.content).toHaveLength(2)
+    expect(resultText(qPrompt.message.content[0])).toBe(parA)
+    expect(qPrompt.message.content[0].is_error).not.toBe(true)
+    expect(qPrompt.message.content[1].is_error).toBe(true)
+    expect(resultText(qPrompt.message.content[1])).toContain("above the 800 B left for tool results in this turn")
+    expect(Buffer.byteLength(resultText(qPrompt.message.content[1]), "utf8")).toBeLessThanOrEqual(800)
   })
 })

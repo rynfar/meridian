@@ -122,7 +122,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndo, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -4114,11 +4114,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : undefined
         // An auxiliary request carries the working session key but never
         // advances its pending tool checkpoint: a fork over it is unpublished.
-        const durableCheckpointContinuation = independentCause !== "auxiliary-request" && durableCheckpointIds?.length
+        const durableCheckpointRawDelta = independentCause !== "auxiliary-request" && durableCheckpointIds?.length
           && durableMappingAtTurn.status === "found"
           && matchesStoredLineagePrefix(interruptedResumeProof ?? durableMappingAtTurn.session, lineageMessages)
+          ? (body.messages || []).slice(durableMappingAtTurn.session.messageCount)
+          : undefined
+        const durableCheckpointContinuation = durableCheckpointRawDelta && durableCheckpointIds
           ? coalesceCompleteToolResultContinuation(
-            (body.messages || []).slice(durableMappingAtTurn.session.messageCount),
+            durableCheckpointRawDelta,
             durableCheckpointIds,
             trailingSystemReminderOptions,
           )
@@ -4302,7 +4305,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : undefined
         // For undo: fork the session at the rollback point.
         const toolUndo = passthrough && lineageResult.type === "undo" && !lineageResult.rollbackUuid && !lineageResult.regrouped
-          ? toolResultUndo(body.messages, lineageResult.prefixOverlap, cachedSession?.sdkMessageUuids)
+          ? toolResultUndoPlan(body.messages, lineageResult.prefixOverlap, cachedSession?.sdkMessageUuids)
           : undefined
         let undoRollbackUuid = lineageResult.type === "undo"
           ? lineageResult.rollbackUuid ?? toolUndo?.rollbackUuid
@@ -4449,17 +4452,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const allMessages = body.messages || []
       let messagesToConvert: typeof allMessages
       let priorTurnPrefix: typeof allMessages | undefined
+      let coalesceCappedDelta: ((capped: typeof allMessages) => typeof allMessages) | undefined
 
       const activeToolUndo = isUndo && undoRollbackUuid ? toolUndo : undefined
       if (activeToolUndo) {
-        messagesToConvert = activeToolUndo.delta
-      } else if (passthroughToolCallAssistantUuid && durableCheckpointContinuation) {
+        messagesToConvert = activeToolUndo.rawDelta
+        coalesceCappedDelta = (capped) =>
+          coalesceCompleteToolResultContinuation(capped, activeToolUndo.expectedIds) ?? activeToolUndo.delta
+      } else if (passthroughToolCallAssistantUuid && durableCheckpointContinuation && durableCheckpointRawDelta) {
         // Use the complete delta following the verified stored prefix. Never
         // search past intervening user turns to find a matching tool echo.
         if (durableMappingAtTurn.status === "found") {
           priorTurnPrefix = priorSameTurnPrefix(allMessages, durableMappingAtTurn.session.messageCount)
         }
-        messagesToConvert = durableCheckpointContinuation
+        messagesToConvert = durableCheckpointRawDelta
+        coalesceCappedDelta = (capped) =>
+          coalesceCompleteToolResultContinuation(capped, durableCheckpointIds!, trailingSystemReminderOptions) ?? durableCheckpointContinuation
       } else if ((isResume || isUndo) && cachedSession) {
         if (isUndo && undoRollbackUuid && lineageResult.type === "undo") {
           // The rollback covers the verified prefix. Send the entire new user
@@ -4526,7 +4534,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           trailingSystemReminderOptions,
         )
         if (checkpointContinuation) {
-          messagesToConvert = checkpointContinuation
+          const checkpointIds = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
+            ? (forkPending ?? [])
+            : (passthroughToolCallIds ?? [])
+          coalesceCappedDelta = (capped) =>
+            coalesceCompleteToolResultContinuation(capped, checkpointIds, trailingSystemReminderOptions)
+            ?? checkpointContinuation
         } else if (carriesSynthesizedSessionKey || settledThenContinued) {
           // The checkpoint is Meridian's own inference, not a client contract.
           // A synthesized key means the client sent no session header and never
@@ -4548,6 +4561,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             reason: carriesSynthesizedSessionKey ? "synthesized_session_key" : "settled_then_continued",
           })
           passthroughToolCallAssistantUuid = undefined
+          coalesceCappedDelta = undefined
           // Keep isResume, resumeSessionId and the resume delta already in
           // messagesToConvert; clearing the marker drops the resumeSessionAt
           // rewind and the structured tool-result expectation.
@@ -4562,6 +4576,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           resumeSessionId = undefined
           passthroughToolCallAssistantUuid = undefined
           priorTurnPrefix = undefined
+          coalesceCappedDelta = undefined
           messagesToConvert = executionMessages
         }
       }
@@ -4590,7 +4605,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const cappedToolResults = toolLimitsActive
         ? capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages), { priorTurnPrefix })
         : { messages: messagesToConvert, cuts: [], liveCuts: [], limits: toolResultLimits }
-      messagesToConvert = cappedToolResults.messages
+      messagesToConvert = coalesceCappedDelta
+        ? coalesceCappedDelta(cappedToolResults.messages)
+        : cappedToolResults.messages
       if (cappedToolResults.cuts.length > 0) {
         logToolResultCuts(cappedToolResults.cuts, toolResultLimits, requestMeta.requestId)
       }

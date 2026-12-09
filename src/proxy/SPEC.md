@@ -331,11 +331,14 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   structured output (including `/v1/responses` `text.format` and
   `/v1/chat/completions` `response_format` alongside tools), auxiliary/keyless
   one-shots (e.g. Zed title/summary via `adapter.isAuxiliaryRequest`),
-  tool-only turns, and silent/empty turns. Resumed deltas (including append-only
-  tool-result continuations and consecutive user messages in the same
-  assistant-message partition) seed their initial turn budget from earlier
-  messages/blocks in that partition (`priorSameTurnPrefix`) so live resumed turns
-  match fresh replays byte-for-byte. The cap runs once per request on the
+  tool-only turns, and silent/empty turns. For every resumed delta (including
+  append-only tool-result continuations, consecutive user messages, single-echo
+  or alternating `[assistant A, user A, assistant B, user B]` checkpoint
+  resumes, and tool-result undos), `capClientToolResults` runs on the
+  uncoalesced delta seeded by `priorSameTurnPrefix` BEFORE
+  `coalesceCompleteToolResultContinuation` collapses tool-call echoes, so every
+  resumed path and fresh/fallback replay apply identical assistant-partition
+  turn budgets. The cap runs once per request on the
   prompt messages before replay budgeting and lineage-neutral rendering, and
   inside `buildFreshPrompt` for fallback replays; lineage and SDK UUID mappings
   retain the client's original messages.
