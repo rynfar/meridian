@@ -1006,9 +1006,22 @@ reported 1,048,576 for the tested Gemini models, 250,000 for
 `claude-sonnet-4-6` and `claude-opus-4-6-thinking`, and 131,072 for
 `gpt-oss-120b-medium`. On source `a8a5f225`, JSON and SSE text worked, a
 client tool continuation succeeded, and a warm conversation recalled two
-earlier receipts with 584,513 cache-read tokens. See the PR for the Linux x64
-expected to remain valid as the CLI gate moves to 1.5.27 alongside Linux
-x64 verification (preserving Cd1s's 1.5.17 Linux arm64 context budget measurements). macOS still needs a 1.5.27 run.
+earlier receipts with 584,513 cache-read tokens. These per-model context budget
+measurements remain in effect as the CLI gate moves to 1.5.27.
+
+**Verified 2026-12-09 (agy 1.5.27 gate move):** Linux x64, Node 22.23.5, official
+`agy` 1.5.27 (SHA-256 `fc82b2d1a2bd7e70eca6aca6e77094cc05026be44ded2de33019f5cb5749ae10`),
+`gemini-4-neon-high`, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. The 1.5.27
+candidate refused preserved `agy` 1.5.13 before spawning a model process
+(`Unsupported agy version 1.5.13`), reported `cliVersion: 1.5.27` /
+`verifiedCliVersion: 1.5.27` on `/health`, and listed 20 models on `/v1/models`.
+`e2e-antigravity-account-settings.mjs` returned `TSV_EFFECTIVE_SETTINGS_OBSERVED`
+with `useG1Credits` `false`, zero model commands, and an unchanged CLI binary
+hash before and after. Live Antigravity checks passed for pre-output SSE error
+forwarding (HTTP 422 `application/json`), a 305,262-byte 10-call client tool
+batch with warm Turn 2 process reuse (`reused: 1`), and a 240,995-byte
+oversized-input split recalling both head and tail markers. macOS still needs a
+1.5.27 run.
 
 **Verified 2026-11-22 (agy 1.5.13 gate move):** Linux x64 (WSL2), Node 22.15.1,
 official `agy` 1.5.13, `gemini-3.8-flash-low`, Pi 1.3.0. Unchanged main refused
