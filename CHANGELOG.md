@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.99.0](https://github.com/rynfar/meridian/compare/meridian-v1.98.0...meridian-v1.99.0) (2026-12-09)
+
+
+### Features
+
+* **antigravity:** validate agy 1.5.17 and use its 1M Gemini window ([#1611](https://github.com/rynfar/meridian/issues/1611)) ([f5ccb72](https://github.com/rynfar/meridian/commit/f5ccb72449f908a8d1abe1bbc98353b1ffe3abb6))
+* **auth:** cookie login for the admin pages when MERIDIAN_API_KEY is set ([#1594](https://github.com/rynfar/meridian/issues/1594)) ([67a3eb3](https://github.com/rynfar/meridian/commit/67a3eb3e88e7238a598ff37a767ef4e4d74eaab3))
+* **passthrough:** bound client tool results by a fraction of the context window ([#1596](https://github.com/rynfar/meridian/issues/1596)) ([dad8ae3](https://github.com/rynfar/meridian/commit/dad8ae356e1398ce17d46df4211e797a37dcfaee))
+* **proxy:** tell the person when Claude Code compacted the context ([#1597](https://github.com/rynfar/meridian/issues/1597)) ([41fa90e](https://github.com/rynfar/meridian/commit/41fa90efbbdbb1339635e5d353dc0aade84e7973))
+
+
+### Bug Fixes
+
+* **plugin:** load the OpenCode 2 plugin on released hosts ([#1540](https://github.com/rynfar/meridian/issues/1540)) ([cdb329f](https://github.com/rynfar/meridian/commit/cdb329fc33b3b552e88dffc054f449ca421f9977))
+* **proxy:** respect oauth usage retry delays ([#1587](https://github.com/rynfar/meridian/issues/1587)) ([dc8bfce](https://github.com/rynfar/meridian/commit/dc8bfced585824366e250f64f1d1f492fa6bb626))
+
 ## [1.98.0](https://github.com/rynfar/meridian/compare/meridian-v1.97.0...meridian-v1.98.0) (2026-12-08)
 
 
