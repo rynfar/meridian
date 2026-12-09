@@ -42,6 +42,7 @@ interface SdkCall {
 
 let behaviors: Behavior[] = []
 let calls: SdkCall[] = []
+let notifyQueryStarted: (() => void) | undefined
 
 function untilAborted(options: { abortController?: AbortController } | undefined): Promise<void> {
   return new Promise<void>((_resolve, reject) => {
@@ -57,6 +58,7 @@ installSdkMock(() => ({
     const behavior = behaviors.shift() ?? "complete"
     const options = params.options
     calls.push({ prompt: params.prompt, resume: options?.resume, sessionId: options?.sessionId })
+    notifyQueryStarted?.()
     return (async function* () {
       if (behavior === "refuse-resume") throw new Error("No message found with message.uuid of: mock-missing")
       if (behavior === "hang") {
@@ -178,6 +180,7 @@ beforeEach(async () => {
   process.env.MERIDIAN_PASSTHROUGH = "1"
   behaviors = []
   calls = []
+  notifyQueryStarted = undefined
   await clearSessionCache()
 })
 
@@ -451,11 +454,22 @@ describe("client stop on /v1/messages", () => {
 
     behaviors = ["hang"]
     const abort = new AbortController()
+    const started = Promise.withResolvers<void>()
+    notifyQueryStarted = started.resolve
     const pending = Promise.resolve(proxy.fetch(next(key, [...FIRST_TURN, NEXT_USER], abort.signal)))
-    for (let i = 0; i < 200 && calls.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 1))
-    expect(calls).toHaveLength(2)
-    abort.abort("user pressed stop")
-    await pending.then((response) => response.text()).catch(() => {})
+    const timeout = setTimeout(() => started.reject(new Error("SDK query did not start")), 5_000)
+    try {
+      await Promise.race([
+        started.promise,
+        pending.then(() => { throw new Error("Request finished before the SDK query started") }),
+      ])
+      expect(calls).toHaveLength(2)
+    } finally {
+      clearTimeout(timeout)
+      notifyQueryStarted = undefined
+      abort.abort("user pressed stop")
+      await pending.then((response) => response.text()).catch(() => undefined)
+    }
     await settle()
 
     const after = await proxy.fetch(next(key, [...FIRST_TURN, NEXT_USER, THIRD_USER]))
@@ -576,17 +590,43 @@ describe("stops Meridian decides on still replay", () => {
   }
 
   it("after the session-turn watchdog", async () => {
-    process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = "300"
+    const holdMs = 300
+    process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = String(holdMs)
     const proxy = app()
     const key = `stop-watchdog-${crypto.randomUUID()}`
-    const reader = await exposeSecondTurn(proxy, key)
-    while (!(await reader.read()).done) { /* the watchdog ends the stream */ }
-    await settle()
+    const schedule = globalThis.setTimeout
+    const watchdogs: Array<{ readonly fire: () => void; readonly timer: ReturnType<typeof setTimeout> }> = []
+    const captureWatchdog = <Args extends unknown[]>(callback: (...args: Args) => void, delay?: number, ...args: Args) => {
+      if (delay !== holdMs) return schedule(callback, delay, ...args)
+      // Keep a real timer handle for teardown, but let client exposure, not the clock, fire the watchdog.
+      const timer = schedule(() => undefined, delay)
+      watchdogs.push({ fire: () => callback(...args), timer })
+      return timer
+    }
+    const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+      Object.assign(captureWatchdog, { __promisify__: schedule.__promisify__ }),
+    )
+    try {
+      const reader = await exposeSecondTurn(proxy, key)
+      expect(watchdogs).toHaveLength(2)
+      const interruptedWatchdog = watchdogs.at(-1)
+      if (!interruptedWatchdog) throw new Error("The interrupted turn did not arm a watchdog")
+      interruptedWatchdog.fire()
+      while (!(await reader.read()).done) { /* the watchdog ends the stream */ }
 
-    const after = await proxy.fetch(strict(key, [...FIRST_TURN, NEXT_USER, THIRD_USER], false))
-    expect(after.status).toBe(200)
-    await after.json()
-    expect(calls[2]!.resume).toBeUndefined()
+      const [opening, interrupted] = calls
+      expect(opening?.sessionId).toBeDefined()
+      expect(interrupted?.resume).toBe(opening?.sessionId)
+      const after = await proxy.fetch(strict(key, [...FIRST_TURN, NEXT_USER, THIRD_USER], false))
+      expect(after.status).toBe(200)
+      await after.json()
+      const replay = calls[2]
+      if (!replay) throw new Error("The follow-up did not reach the SDK")
+      expect(replay.resume).toBeUndefined()
+    } finally {
+      timerSpy.mockRestore()
+      for (const { timer } of watchdogs) clearTimeout(timer)
+    }
   })
 
   it("after a forced shutdown that lands right after the client's own stop", async () => {

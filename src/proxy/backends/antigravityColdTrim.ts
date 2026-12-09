@@ -1,6 +1,8 @@
 import {
   AntigravityError,
   blocks,
+  isSyntheticSteering,
+  latestTypedRequest,
   renderAgPrompt,
   renderAgPromptWithinLimit,
   type AgRequest,
@@ -34,13 +36,19 @@ export function renderAgColdTrim(
   const full = renderAgPrompt(request, native) + suffix
   if (fits(full)) return full
   const boundaries = agColdTrimBoundaries(request.messages)
-  const current = request.messages.findLastIndex(message =>
-    message.role === "user" && blocks(message).some(block => block.type === "text" && block.text.trim()),
-  )
+  const current = latestTypedRequest(request.messages)
   const currentUnit = boundaries.findLastIndex(at => at <= current)
-  const anchor = currentUnit < 0 ? [] : request.messages.slice(boundaries[currentUnit], boundaries[currentUnit + 1])
+  const anchorStart = currentUnit < 0 ? -1 : boundaries[currentUnit]!
+  const anchor = currentUnit < 0 ? [] : request.messages.slice(anchorStart, boundaries[currentUnit + 1])
   // Keep the final complete unit, including a final tool-result-only batch.
   if (boundaries.at(-1) === request.messages.length) boundaries.pop()
+  // Never start past the first unit after the anchor that carries client steering: fail instead of dropping it.
+  const steering = request.messages.findIndex((message, i) => i > current && blocks(message).some(isSyntheticSteering))
+  if (steering >= 0) {
+    const steeringUnit = boundaries.findLast(at => at <= steering)!
+    const end = boundaries.findIndex(at => at > steeringUnit)
+    if (steeringUnit > anchorStart && end >= 0) boundaries.length = end
+  }
   const prefix = "Older completed turns may have been omitted to fit the input budget.\n\n"
   const compact = (history: AgRequest, head = "") => {
     let bytes = budget.bytes || Buffer.byteLength(renderAgPrompt(history, native) + suffix) + Buffer.byteLength(head)
