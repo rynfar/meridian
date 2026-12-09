@@ -202,12 +202,18 @@ describe("admin cookie login", () => {
     const loginRes = await signIn(app)
     const cookie = cookiePair(loginRes.headers.get("set-cookie"))
 
-    // Allowed admin HTML navigation and admin JSON reads
+    // Allowed admin HTML navigation and admin JSON/view reads
     const profilesHtml = await app.fetch(new Request("http://localhost/profiles", {
       headers: { Accept: "text/html", Cookie: cookie },
     }))
     expect(profilesHtml.status).toBe(200)
     expect(await profilesHtml.text()).toContain("meridian-header")
+
+    const providersView = await app.fetch(new Request("http://localhost/providers/view?provider=all", {
+      headers: { Accept: "text/html", Cookie: cookie },
+    }))
+    expect(providersView.status).toBe(200)
+    expect(await providersView.text()).toContain("Claude")
 
     for (const path of [
       "/settings/api/features",
@@ -468,6 +474,7 @@ describe("admin cookie login", () => {
       expect(safeNextPath(next), `safeNextPath(${JSON.stringify(next)})`).toBe("/profiles")
     }
     expect(safeNextPath("/settings?tab=routing")).toBe("/settings?tab=routing")
+    expect(safeNextPath("/login-extra")).toBe("/login-extra")
 
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
     const cookie = cookiePair((await signIn(app)).headers.get("set-cookie"))
