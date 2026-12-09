@@ -286,7 +286,8 @@ import {
   resolveInterruptedTurn,
   waitedOutOwnInterruption,
 } from "./session/interruptedTurn"
-import { processSessionTurns, type SessionTurnLease } from "./session/turnCoordinator"
+import { processSessionTurns, SessionTurnFencedError, type SessionTurnLease } from "./session/turnCoordinator"
+import { retryFencedTurnCleanup } from "./session/turnFenceRecovery"
 import {
   CrossProcessTurnAcquireTimeoutError,
   CrossProcessTurnCoordinator,
@@ -415,6 +416,16 @@ const SHUTDOWN_GRACE_MS = envInt("SHUTDOWN_GRACE_MS", 30_000)
 const SHUTDOWN_CLEANUP_DEADLINE_MS = Math.max(1, envInt("SHUTDOWN_CLEANUP_DEADLINE_MS", 10_000))
 const SHUTDOWN_CLEANUP_SLOW_MS = 2_000
 
+interface SessionTurnCleanupRetry {
+  sessionId: string
+  generation: StoredSessionGeneration
+}
+
+interface SessionTurnCleanupFailure {
+  reason: string
+  retry?: SessionTurnCleanupRetry
+}
+
 interface RequestMeta {
   requestId: string
   endpoint: string
@@ -441,8 +452,8 @@ interface RequestMeta {
   }
   /** Keep a held request's tree/lease and execution under one adapter identity. */
   admissionAdapter?: ReturnType<typeof detectAdapter>
-  /** Permanently retain the session lease when mandatory durable cleanup fails. */
-  retainSessionTurnFence?: () => void
+  /** Retain the session lease until mandatory durable cleanup is proven. */
+  retainSessionTurnFence?: (failure: SessionTurnCleanupFailure) => void
   /** This request's `GET /inflight` entry; shared by every failover attempt. */
   inflight?: InflightHandle
   /**
@@ -1163,6 +1174,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   let pendingControlOperations = 0
   let pendingProviderRequests = 0
   const shutdownAdmission = new AbortController()
+  const turnFenceRecoveries = new Set<Promise<void>>()
   /** Admitted client HTTP response lifetimes, separate from private ownership. */
   const inflight = new InflightRegistry()
   /** Restart drain (POST /drain): new requests wait here so in-flight can reach 0. */
@@ -2593,7 +2605,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               options.priorityPublication!,
             ), sessionGcOptions)
             if (!restoredGeneration) {
-              requestMeta.retainSessionTurnFence?.()
+              requestMeta.retainSessionTurnFence?.({ reason: "priority publication rollback did not match" })
               return false
             }
             requestMeta.sessionTurnLease?.markRolledBack(rollbackScopeKey)
@@ -2632,7 +2644,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           const evicted = await admitSessionStoreWrite(() => evictCachedSession(...args), sessionGcOptions)
           if (!evicted && resumedMappingMayBeAdvanced) {
-            requestMeta.retainSessionTurnFence?.()
+            requestMeta.retainSessionTurnFence?.({ reason: "mapping invalidation did not match" })
           }
           if (evicted) {
             resumedMappingMayBeAdvanced = false
@@ -2660,8 +2672,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           return evicted
         } catch (error) {
-          if (resumedMappingMayBeAdvanced || options.priorityPublication?.rollback) {
-            requestMeta.retainSessionTurnFence?.()
+          const detail = error instanceof Error ? error.message : String(error)
+          if (options.priorityPublication?.rollback) {
+            requestMeta.retainSessionTurnFence?.({ reason: `priority publication rollback failed: ${detail}` })
+          } else if (resumedMappingMayBeAdvanced) {
+            const [sessionId, , , generation] = args
+            const retry = sessionId && generation && !options.priorityPublication
+              && !managedForkPublished && !recoveryPublishedTarget
+              && !(error instanceof BookkeepingCommitUncertainError)
+              ? { sessionId, generation }
+              : undefined
+            requestMeta.retainSessionTurnFence?.({ reason: `mapping invalidation failed: ${detail}`, retry })
           }
           throw error
         }
@@ -2680,7 +2701,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         } catch (error) {
           if (error instanceof BookkeepingCommitUncertainError) {
             uncertainPublications.add(getTranscriptResourceKey(locator))
-            requestMeta.retainSessionTurnFence?.()
+            requestMeta.retainSessionTurnFence?.({ reason: `transcript publication commit uncertain: ${error.message}` })
             // Uncertain durable authority is also a no-replay barrier, even when
             // only keepalives reached the client before the publication fault.
             if (options.priorityAttemptExposure) {
@@ -9502,6 +9523,55 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     )
   }
 
+  const releaseSessionTurnLeases = (
+    requestId: string,
+    local: SessionTurnLease | undefined,
+    shared: CrossProcessTurnLease | undefined,
+  ): void => {
+    local?.release()
+    if (shared) {
+      void shared.release().catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        claudeLog("session.cross_process_release_failed", { requestId, error: message })
+        plog(`[PROXY] ${requestId} cross-process session lease release failed: ${message}`)
+      })
+    }
+  }
+
+  const scheduleFencedTurnCleanup = (
+    requestId: string,
+    retry: SessionTurnCleanupRetry,
+    local: SessionTurnLease | undefined,
+    shared: CrossProcessTurnLease | undefined,
+  ): void => {
+    const signal = shutdownAdmission.signal
+    const recovery = retryFencedTurnCleanup(async () => {
+      if (durableWritesRevoked || getSessionStoreDir() !== sessionStoreDir) return false
+      try {
+        const invalidated = await admitSessionStoreWrite(() => {
+          if (signal.aborted || durableWritesRevoked || getSessionStoreDir() !== sessionStoreDir) return false
+          return evictCachedSession(retry.sessionId, undefined, undefined, retry.generation)
+        }, { ...sessionGcOptions, admissionSignal: signal })
+        if (!invalidated) plog(`[PROXY] ${requestId} session turn cleanup retry did not match the mapping`)
+        return invalidated
+      } catch (error) {
+        if (!(error instanceof BookkeepingCommitUncertainError)) throw error
+        plog(`[PROXY] ${requestId} session turn cleanup retry had an uncertain commit: ${error.message}`)
+        return false
+      }
+    }, signal, () => {
+      releaseSessionTurnLeases(requestId, local, shared)
+      plog(`[PROXY] ${requestId} released session turn fence after durable mapping invalidation`)
+    }, (error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      claudeLog("session.turn_cleanup_retry_failed", { requestId, error: message })
+    })
+    turnFenceRecoveries.add(recovery)
+    void recovery.finally(() => turnFenceRecoveries.delete(recovery)).catch((error: unknown) => {
+      claudeLog("session.turn_cleanup_retry_failed", { requestId, error: String(error) })
+    })
+  }
+
   const handleWithQueue = async (c: Context, endpoint: string) => {
     // An internal hop carries a request the public route already admitted;
     // re-checking the gate here would refuse work that is legitimately in
@@ -9552,7 +9622,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const requestAbortLink = owner.abortLink
     let finished = false
     let leaseReleased = false
-    let retainSessionTurnFence = false
+    let turnFenceFailure: SessionTurnCleanupFailure | undefined
     let leaseWatchdog: ReturnType<typeof setTimeout> | undefined
     const finishHttpEntry = () => {
       owner.entry?.end()
@@ -9581,23 +9651,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeLog("session.turn_lease_forced", { requestId, heldMs: SESSION_TURN_MAX_HOLD_MS })
         plog(`[PROXY] ${requestId} session turn lease force-released after ${SESSION_TURN_MAX_HOLD_MS}ms`)
       }
-      sessionTurnLease?.release()
-      if (crossProcessTurnLease) {
-        void crossProcessTurnLease.release().catch((error) => {
-          const message = error instanceof Error ? error.message : String(error)
-          claudeLog("session.cross_process_release_failed", { requestId, error: message })
-          plog(`[PROXY] ${requestId} cross-process session lease release failed: ${message}`)
-        })
-      }
+      releaseSessionTurnLeases(requestId, sessionTurnLease, crossProcessTurnLease)
     }
     const finishRequest = () => {
       if (finished) return
       finished = true
-      if (retainSessionTurnFence && (sessionTurnLease || crossProcessTurnLease)) {
+      if (turnFenceFailure && (sessionTurnLease || crossProcessTurnLease)) {
         leaseReleased = true
         if (leaseWatchdog) clearTimeout(leaseWatchdog)
-        claudeLog("session.turn_fenced_after_cleanup_failure", { requestId })
-        plog(`[PROXY] ${requestId} retaining session turn fence after mandatory durable cleanup failed`)
+        sessionTurnLease?.fence()
+        const { reason, retry } = turnFenceFailure
+        claudeLog("session.turn_fenced_after_cleanup_failure", { requestId, reason })
+        plog(`[PROXY] ${requestId} retaining session turn fence after mandatory durable cleanup failed: ${reason}`)
+        if (retry) scheduleFencedTurnCleanup(requestId, retry, sessionTurnLease, crossProcessTurnLease)
       } else {
         releaseSessionTurn(false)
       }
@@ -9703,6 +9769,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // on. It stays registered in the session tree above, so a client abort
       // still reaches it like any keyed request.
       if (agentSessionId && !auxiliaryRequest) {
+        const turnKey = `session:${agentSessionId}`
+        const turnFenceResponse = (error: SessionTurnFencedError) => trackedResponse(c.json({
+          type: "error", error: { type: "overloaded_error", message: error.message },
+        }, 503, TRANSIENT_RETRY_AFTER_HEADERS))
+        const blocked = processSessionTurns.fencedError(turnKey)
+        if (blocked) {
+          finishRequest()
+          return turnFenceResponse(blocked)
+        }
         const arrivalProfileIds = new Set(
           getEffectiveProfiles(finalConfig.profiles).map((profile) => profile.id),
         )
@@ -9718,7 +9793,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           [...arrivalProfileIds],
         )
         try {
-          const turnKey = `session:${agentSessionId}`
           // Bound both lock acquisition and SDK ownership with the same
           // shutdown/hold signal. Starting this only after acquisition leaves
           // local waiters impossible to drain.
@@ -9785,6 +9859,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // The local lease may already be held when the cross-process
           // acquisition fails. Never leave it wedged until the watchdog.
           releaseSessionTurn(false)
+          if (error instanceof SessionTurnFencedError) {
+            finishRequest()
+            return turnFenceResponse(error)
+          }
           if (error instanceof CrossProcessTurnAcquireTimeoutError) {
             finishRequest()
             return trackedResponse(new Response(JSON.stringify({
@@ -9811,7 +9889,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         routingTurnIdentity,
         admissionAdapter: owner.reservation ? adapter : undefined,
         auxiliaryRequest,
-        retainSessionTurnFence: () => { retainSessionTurnFence = true },
+        retainSessionTurnFence: (failure) => {
+          if (!turnFenceFailure) turnFenceFailure = failure
+          else if (turnFenceFailure.retry && (
+            failure.retry?.sessionId !== turnFenceFailure.retry.sessionId
+            || failure.retry.generation !== turnFenceFailure.retry.generation
+          )) turnFenceFailure = { reason: failure.reason }
+        },
         cascadeSubtreeCancel,
         inflight: inflightEntry,
       }
@@ -12977,6 +13061,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Backend cleanup failed; ownership retained")
         // Embedders and failed startup join work already owned here. They do
         // not start fresh transcript deletions merely by closing the backend.
+        await Promise.allSettled(turnFenceRecoveries)
         if (sessionGcRunning) await sessionGcRunning
         await sessionDeletionOwner.join()
         if (bookkeepingHandle) await closeProxyBookkeepingWhenSettled(bookkeepingHandle)
