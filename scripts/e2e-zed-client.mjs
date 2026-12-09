@@ -108,7 +108,7 @@ async function chat(label, body, { stream = false } = {}) {
   console.log(JSON.stringify({ label, adapter: row.adapter, lineage: row.lineageType, session: row.sdkSessionId,
     passthrough: row.isPassthrough, finish, cached, answer: (message.content ?? "").slice(0, 120),
     toolCalls: (message.tool_calls ?? []).map(c => ({ name: c.function?.name, args: c.function?.arguments })) }))
-  return { message, finish, cached, row }
+  return { message, finish, cached, row, headers: response.headers }
 }
 
 try {
@@ -190,9 +190,12 @@ try {
   assert(turn3.cached > 1000, "the tool-result continuation did not reuse the prompt cache")
   assert(turn3.message.content.length > 0, "turn 3 gave no answer")
 
-  // Turn 4: another tool round, whose result is far above the per-result
-  // limit (5% of the window: 100 KB on 1M). The proxy must withhold it, say
-  // so at the top of the answer, and still resume the thread.
+  // Turn 4: enable opt-in tool-result limits (5% of context: 100 KB on 1M) and
+  // opt-in inline note, then feed a 300 KB tool result. The proxy must
+  // withhold it, emit x-meridian-tool-results-withheld* headers, prepend the
+  // opt-in note, and still resume the thread.
+  process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "5"
+  process.env.MERIDIAN_TOOL_RESULT_NOTE = "1"
   const history3 = [
     { role: "system", content: agentSystem },
     { role: "user", content: "Reply with exactly ALPHA." },
@@ -229,6 +232,9 @@ try {
   assert.equal(turn4.row.adapter, "zed")
   assert.equal(turn4.row.lineageType, "continuation", "turn 4 did not resume the thread")
   assert(turn4.cached > 1000, "the oversized-result continuation did not reuse the prompt cache")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld"), "1")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-live"), "1")
+  assert.equal(turn4.headers.get("x-meridian-tool-results-withheld-tools"), "terminal")
   // The limit itself depends on the model's window (100 KB on 1M, 20 KB on 200k).
   assert(turn4.message.content.startsWith("[meridian] Withheld 1 tool result before they reached the model: terminal 300 KB. Limit: "),
     `turn 4 did not start with the withheld note: ${turn4.message.content.slice(0, 200)}`)

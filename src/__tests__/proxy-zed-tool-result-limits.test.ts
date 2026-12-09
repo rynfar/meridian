@@ -1,16 +1,17 @@
 /**
- * Oversized client tool results on the Zed path — full HTTP layer, mocked SDK.
+ * Opt-in oversized client tool result limits — full HTTP layer, mocked SDK.
  *
- * The regression: Zed's grep returned a 3.8 MB result (seven matches on a CSV
- * with multi-megabyte lines), the resumed SDK session received it verbatim and
- * every retry failed with "Prompt is too long". The proxy now replaces a
- * result above a fraction of the model's context window with a notice the
- * model reads as a failed call, on the structured resume continuation as well
- * as on a fresh text replay, and tells the person at the top of the answer.
- *
- * The SDK mock runs the PreToolUse hook for assistant tool_use blocks and
- * synthesizes the canonical result after a deny, which is what the passthrough
- * checkpoint store waits for before the next turn can resume.
+ * Verifies:
+ * - Default OFF (unset env): oversized results pass verbatim, zero headers, zero prose note.
+ * - Opt-in limits with default silent prose: `is_error` notice reaches model, out-of-band
+ *   `x-meridian-tool-results-withheld*` headers emit on `/v1/messages`, `/v1/chat/completions`,
+ *   and `/v1/responses` (JSON and SSE), and assistant prose is untouched.
+ * - Fresh replay consistency after an aggregate per-turn cut: a result withheld live under
+ *   `MERIDIAN_MAX_TURN_RESULTS_PCT` stays withheld on a later turn's fresh replay.
+ * - Opt-in `MERIDIAN_TOOL_RESULT_NOTE=1`: prepends `[meridian] Withheld …` into the first
+ *   real assistant text block (single block) and suppresses on keyless Zed titles, tool-only
+ *   turns (non-stream and stream), `/v1/responses` `text.format`, `/v1/chat/completions`
+ *   `response_format` + `tools`, and `MERIDIAN_NO_TOOL_RESULT_NOTE=1`.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test"
 import { installSdkMock } from "./sdkMock"
@@ -20,7 +21,18 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { assistantMessage, messageStart, textBlockStart, textDelta, blockStop, messageDelta, messageStop, resolveMockSdkSessionId } from "./helpers"
+import {
+  assistantMessage,
+  blockStop,
+  inputJsonDelta,
+  messageDelta,
+  messageStart,
+  messageStop,
+  resolveMockSdkSessionId,
+  textBlockStart,
+  textDelta,
+  toolUseBlockStart,
+} from "./helpers"
 
 let mockMessages: any[] = []
 let capturedQueryParamsAll: any[] = []
@@ -49,7 +61,6 @@ installSdkMock(() => ({
           }
         }
       }
-      // The canonical result is the persistence acknowledgement the checkpoint store waits for.
       if (sawDeny && !sawResult) yield { type: "result", subtype: "success", is_error: false, session_id: sessionId }
     })()
   },
@@ -81,8 +92,28 @@ const GREP_FUNCTION = {
     parameters: { type: "object", properties: { regex: { type: "string" } }, required: ["regex"] },
   },
 }
+const ANTHROPIC_GREP_TOOL = {
+  name: "grep",
+  description: "Search file contents",
+  input_schema: { type: "object", properties: { regex: { type: "string" } }, required: ["regex"] },
+}
+const RESPONSES_GREP_TOOL = {
+  type: "function",
+  name: "grep",
+  description: "Search file contents",
+  parameters: { type: "object", properties: { regex: { type: "string" } }, required: ["regex"] },
+}
+
 const PAYLOAD = "PAYLOAD-START " + "0123456789abcdef".repeat(400) + " PAYLOAD-END" // ~6.4 KB
 const NOTE_PREFIX = "[meridian] Withheld 1 tool result before they reached the model: grep 6 KB. Limit: 1 KB per result ("
+
+const ENV_KEYS = [
+  "MERIDIAN_MAX_TOOL_RESULT_PCT",
+  "MERIDIAN_MAX_TURN_RESULTS_PCT",
+  "MERIDIAN_MAX_TOOL_RESULT_BYTES",
+  "MERIDIAN_TOOL_RESULT_NOTE",
+  "MERIDIAN_NO_TOOL_RESULT_NOTE",
+] as const
 
 function userDenyMessage(toolUseId: string) {
   return {
@@ -97,7 +128,13 @@ const QUESTION = { role: "user", content: "find the duplicate ids" }
 const TOOL_CALL = { role: "assistant", content: "", tool_calls: [{ id: "toolu_1", type: "function", function: { name: "grep", arguments: "{\"regex\":\"dup\"}" } }] }
 const TOOL_RESULT = { role: "tool", tool_call_id: "toolu_1", content: PAYLOAD }
 
-function zedRequest(app: any, threadId: string, messages: Array<Record<string, unknown>>, stream = false): Promise<Response> {
+function zedRequest(
+  app: any,
+  threadId: string,
+  messages: Array<Record<string, unknown>>,
+  stream = false,
+  extra: Record<string, unknown> = {},
+): Promise<Response> {
   return app.fetch(new Request("http://localhost/v1/chat/completions", {
     method: "POST",
     headers: ZED_HEADERS,
@@ -107,22 +144,21 @@ function zedRequest(app: any, threadId: string, messages: Array<Record<string, u
       prompt_cache_key: threadId,
       messages: [{ role: "system", content: AGENT_SYSTEM }, ...messages],
       tools: [GREP_FUNCTION],
+      ...extra,
     }),
   }))
 }
 
 const TITLE_PROMPT = { role: "user", content: "Generate a concise 3-7 word title for this conversation, omitting punctuation." }
 
-/** Zed's title one-shot (build_thread_title_request): the thread's messages
- * plus the title prompt, with no agent system prompt and no tools. */
-function zedTitleRequest(app: any, threadId: string, messages: Array<Record<string, unknown>>, stream = true): Promise<Response> {
+/** Keyless Zed title one-shot: no prompt_cache_key, no agent system prompt, no tools. */
+function keylessZedTitleRequest(app: any, messages: Array<Record<string, unknown>>, stream = true): Promise<Response> {
   return app.fetch(new Request("http://localhost/v1/chat/completions", {
     method: "POST",
     headers: ZED_HEADERS,
     body: JSON.stringify({
       model: "claude-opus-5-5",
       stream,
-      prompt_cache_key: threadId,
       messages: [...messages, TITLE_PROMPT],
     }),
   }))
@@ -140,7 +176,6 @@ async function readAll(res: Response): Promise<string> {
   return text
 }
 
-/** The assistant text an OpenAI stream carries, in order. */
 function streamedText(sse: string): string {
   return sse.split("\n")
     .filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
@@ -149,8 +184,6 @@ function streamedText(sse: string): string {
     .join("")
 }
 
-/** The text of a tool_result block: the OpenAI translation carries a `tool`
- * message as a text-block array, a direct Anthropic client as a string. */
 function resultText(block: { content: unknown }): string {
   if (typeof block.content === "string") return block.content
   return (block.content as Array<{ type?: string; text?: string }>)
@@ -165,7 +198,6 @@ async function promptMessagesOf(params: any): Promise<any[]> {
   return messages
 }
 
-/** Turn 1: the model calls grep; the proxy forwards the call and stores the checkpoint. */
 async function toolCallTurn(app: any, threadId: string): Promise<void> {
   mockMessages = [
     assistantMessage([{ type: "tool_use", id: "toolu_1", name: "grep", input: { regex: "dup" } }]),
@@ -178,10 +210,9 @@ async function toolCallTurn(app: any, threadId: string): Promise<void> {
   expect(body.choices[0].message.tool_calls[0].function.name).toBe("grep")
 }
 
-describe("Zed: oversized client tool results", () => {
+describe("Client tool result limits (HTTP integration, mocked SDK)", () => {
   let app: any
-  let savedLimit: string | undefined
-  let savedNote: string | undefined
+  const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {}
 
   beforeAll(() => {
     setSessionStoreDir(TEST_SESSION_DIR)
@@ -194,155 +225,312 @@ describe("Zed: oversized client tool results", () => {
   })
 
   beforeEach(() => {
-    savedLimit = process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
-    savedNote = process.env.MERIDIAN_NO_TOOL_RESULT_NOTE
-    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1000"
-    delete process.env.MERIDIAN_NO_TOOL_RESULT_NOTE
+    for (const key of ENV_KEYS) {
+      savedEnv[key] = process.env[key]
+      delete process.env[key]
+    }
     mockMessages = []
     capturedQueryParamsAll = []
   })
 
   afterEach(async () => {
     await clearSessionCache()
-    if (savedLimit !== undefined) process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = savedLimit
-    else delete process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
-    if (savedNote !== undefined) process.env.MERIDIAN_NO_TOOL_RESULT_NOTE = savedNote
-    else delete process.env.MERIDIAN_NO_TOOL_RESULT_NOTE
+    for (const key of ENV_KEYS) {
+      const prev = savedEnv[key]
+      if (prev !== undefined) process.env[key] = prev
+      else delete process.env[key]
+    }
   })
 
-  it("withholds an oversized result on the structured resume continuation and tells the person", async () => {
+  it("is disabled by default when limit env vars are unset (passes oversized payloads untouched)", async () => {
     const threadId = `thread-${randomUUID()}`
     await toolCallTurn(app, threadId)
 
     mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
-    const second = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT])
-    expect(second.status).toBe(200)
+    const res = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT])
+    expect(res.status).toBe(200)
+    expect(res.headers.get("x-meridian-tool-results-withheld")).toBeNull()
+    expect(res.headers.get("x-meridian-tool-results-withheld-live")).toBeNull()
+    expect(res.headers.get("x-meridian-tool-results-withheld-tools")).toBeNull()
 
-    // Resume proof: the SDK was invoked with the stored session, and the
-    // client's real tool_result block went through — with the notice instead
-    // of the payload, marked as an error so the model narrows the call.
-    const params = capturedQueryParamsAll[1]
-    expect(typeof params.options.resume).toBe("string")
-    const [prompt] = await promptMessagesOf(params)
-    expect(prompt.type).toBe("user")
-    const [result] = prompt.message.content
-    expect(result.type).toBe("tool_result")
-    expect(result.tool_use_id).toBe("toolu_1")
-    expect(result.is_error).toBe(true)
-    const text = resultText(result)
-    expect(text).toContain("[Tool result withheld by the proxy] The `grep` result is 6 KB, above the 1 KB the proxy accepts for one result")
-    expect(text).toContain("PAYLOAD-START") // a sample, bounded by the limit…
-    expect(text).not.toContain("PAYLOAD-END") // …never the whole payload
-    expect(text.length).toBeLessThan(2_000)
+    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[1])
+    expect(resultText(prompt.message.content[0])).toBe(PAYLOAD)
+    expect(prompt.message.content[0].is_error).not.toBe(true)
 
-    const body = await second.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content.startsWith(NOTE_PREFIX)).toBe(true)
-    expect(body.choices[0]!.message.content.endsWith("The model got a notice with a sample instead.\n\nok")).toBe(true)
+    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
+    expect(body.choices[0]!.message.content).toBe("ok")
   })
 
-  it("puts the note first in a streamed answer", async () => {
+  it("withholds oversized results and emits out-of-band headers without modifying assistant prose by default", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1000"
     const threadId = `thread-${randomUUID()}`
     await toolCallTurn(app, threadId)
 
+    mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
+    const res = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT])
+    expect(res.status).toBe(200)
+    expect(res.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(res.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(res.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+
+    const params = capturedQueryParamsAll[1]
+    expect(typeof params.options.resume).toBe("string")
+    const [prompt] = await promptMessagesOf(params)
+    const [result] = prompt.message.content
+    expect(result.type).toBe("tool_result")
+    expect(result.is_error).toBe(true)
+    const text = resultText(result)
+    expect(text).toContain("[Tool result withheld by the proxy] The `grep` result is 6 KB")
+    expect(text).toContain("PAYLOAD-START")
+    expect(text).not.toContain("PAYLOAD-END")
+
+    // Default silent prose: assistant text is untouched.
+    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
+    expect(body.choices[0]!.message.content).toBe("ok")
+  })
+
+  it("emits out-of-band headers across /v1/chat/completions SSE, /v1/messages, and /v1/responses without altering prose", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1000"
+
+    // 1) Zed Chat Completions SSE
+    const threadId = `thread-${randomUUID()}`
+    await toolCallTurn(app, threadId)
+    mockMessages = [
+      messageStart("msg_sse"), textBlockStart(0), textDelta(0, "streamed-ok"),
+      blockStop(0), messageDelta("end_turn"), messageStop(),
+    ]
+    const chatSse = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT], true)
+    expect(chatSse.status).toBe(200)
+    expect(chatSse.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(chatSse.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(chatSse.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+    expect(streamedText(await readAll(chatSse))).toBe("streamed-ok")
+
+    // 2) Direct Anthropic /v1/messages JSON
+    mockMessages = [assistantMessage([{ type: "text", text: "anthropic-ok" }])]
+    const msgRes = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          QUESTION,
+          { role: "assistant", content: [{ type: "tool_use", id: "toolu_m1", name: "grep", input: { regex: "dup" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_m1", content: PAYLOAD }] },
+        ],
+      }),
+    }))
+    expect(msgRes.status).toBe(200)
+    expect(msgRes.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(msgRes.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(msgRes.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+    const msgBody = await msgRes.json() as { content: Array<{ type: string; text: string }> }
+    expect(msgBody.content).toEqual([{ type: "text", text: "anthropic-ok" }])
+
+    // 3) OpenAI /v1/responses JSON + SSE
+    mockMessages = [assistantMessage([{ type: "text", text: "responses-ok" }])]
+    const respJson = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: false,
+        tools: [RESPONSES_GREP_TOOL],
+        input: [
+          { type: "message", role: "user", content: "find duplicates" },
+          { type: "function_call", call_id: "call_r1", name: "grep", arguments: "{\"regex\":\"dup\"}" },
+          { type: "function_call_output", call_id: "call_r1", output: PAYLOAD },
+        ],
+      }),
+    }))
+    expect(respJson.status).toBe(200)
+    expect(respJson.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(respJson.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(respJson.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+    const respJsonBody = await respJson.json() as { output: Array<{ content?: Array<{ text?: string }> }> }
+    expect(respJsonBody.output[0]?.content?.[0]?.text).toBe("responses-ok")
+
+    mockMessages = [
+      messageStart("msg_rsse"), textBlockStart(0), textDelta(0, "responses-sse"),
+      blockStop(0), messageDelta("end_turn"), messageStop(),
+    ]
+    const respSse = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: true,
+        tools: [RESPONSES_GREP_TOOL],
+        input: [
+          { type: "message", role: "user", content: "find duplicates" },
+          { type: "function_call", call_id: "call_r2", name: "grep", arguments: "{\"regex\":\"dup\"}" },
+          { type: "function_call_output", call_id: "call_r2", output: PAYLOAD },
+        ],
+      }),
+    }))
+    expect(respSse.status).toBe(200)
+    expect(respSse.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(respSse.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(respSse.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+    const respSseText = await readAll(respSse)
+    expect(respSseText).toContain("responses-sse")
+    expect(respSseText).not.toContain("[meridian] Withheld")
+  })
+
+  it("keeps Turn 1 aggregate-withheld results withheld on a Turn 2 fresh replay", async () => {
+    // 1,000,000 * 0.1% * 2 = 2,000B per-turn cap on Opus (1M); 0.05% = 1,000B per-result cap.
+    // Three 900B results fit per-result (900 <= 1000) but total 2700B > 2000B, so #3 hits the turn cap.
+    process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "0.05"
+    process.env.MERIDIAN_MAX_TURN_RESULTS_PCT = "0.1"
+    const resA = "RESULT-A " + "a".repeat(891)
+    const resB = "RESULT-B " + "b".repeat(891)
+    const resC = "RESULT-C-WITHHELD " + "c".repeat(882)
+
+    const turn1AssistantCall = {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "toolu_a", type: "function", function: { name: "grep", arguments: "{\"regex\":\"a\"}" } },
+        { id: "toolu_b", type: "function", function: { name: "grep", arguments: "{\"regex\":\"b\"}" } },
+        { id: "toolu_c", type: "function", function: { name: "grep", arguments: "{\"regex\":\"c\"}" } },
+      ],
+    }
+    const turn1Results = [
+      { role: "tool", tool_call_id: "toolu_a", content: resA },
+      { role: "tool", tool_call_id: "toolu_b", content: resB },
+      { role: "tool", tool_call_id: "toolu_c", content: resC },
+    ]
+
+    mockMessages = [assistantMessage([{ type: "text", text: "done" }])]
+    const res2 = await zedRequest(app, `thread-${randomUUID()}`, [
+      QUESTION,
+      turn1AssistantCall,
+      ...turn1Results,
+      { role: "assistant", content: "processed" },
+      { role: "user", content: "follow up" },
+    ])
+    expect(res2.status).toBe(200)
+    expect(res2.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(res2.headers.get("x-meridian-tool-results-withheld-live")).toBe("0")
+    expect(res2.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+
+    const [freshPrompt] = await promptMessagesOf(capturedQueryParamsAll[0])
+    expect(typeof freshPrompt).toBe("string")
+    expect(freshPrompt).toContain("RESULT-A")
+    expect(freshPrompt).toContain("RESULT-B")
+    expect(freshPrompt).toContain("[Tool result withheld: grep 900 B > 200 B]")
+    expect(freshPrompt).not.toContain("c".repeat(200))
+  })
+
+  it("with MERIDIAN_TOOL_RESULT_NOTE=1, prepends into the first real text block (non-stream and stream)", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1000"
+    process.env.MERIDIAN_TOOL_RESULT_NOTE = "1"
+
+    // Non-stream: single cohesive text block
+    const t1 = `thread-${randomUUID()}`
+    await toolCallTurn(app, t1)
+    mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
+    const nonStream = await zedRequest(app, t1, [QUESTION, TOOL_CALL, TOOL_RESULT])
+    expect(nonStream.status).toBe(200)
+    const nsBody = await nonStream.json() as { choices: Array<{ message: { content: string } }> }
+    expect(nsBody.choices[0]!.message.content.startsWith(NOTE_PREFIX)).toBe(true)
+    expect(nsBody.choices[0]!.message.content.endsWith("The model got a notice with a sample instead.\n\nok")).toBe(true)
+
+    // Stream: injected before first non-empty text_delta in the same text block
+    const t2 = `thread-${randomUUID()}`
+    await toolCallTurn(app, t2)
     mockMessages = [
       messageStart("msg_2"), textBlockStart(0), textDelta(0, "ok"),
       blockStop(0), messageDelta("end_turn"), messageStop(),
     ]
-    const second = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT], true)
-    expect(second.status).toBe(200)
-    const text = streamedText(await readAll(second))
+    const streamRes = await zedRequest(app, t2, [QUESTION, TOOL_CALL, TOOL_RESULT], true)
+    expect(streamRes.status).toBe(200)
+    const text = streamedText(await readAll(streamRes))
     expect(text.startsWith(NOTE_PREFIX)).toBe(true)
     expect(text.endsWith("The model got a notice with a sample instead.\n\nok")).toBe(true)
     expect(text).not.toContain("PAYLOAD")
   })
 
-  it("withholds an oversized result inside a fresh replay when no session is cached", async () => {
-    // Zed sends the whole thread after a proxy restart: no cached session, so
-    // the history is replayed as text into a fresh SDK session.
-    mockMessages = [assistantMessage([{ type: "text", text: "done" }])]
-    const res = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT, { role: "user", content: "e agora?" }])
-    expect(res.status).toBe(200)
+  it("suppresses the opt-in note on keyless Zed titles, tool-only turns, structured outputs, and kill-switch", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "1000"
+    process.env.MERIDIAN_TOOL_RESULT_NOTE = "1"
 
-    expect(capturedQueryParamsAll).toHaveLength(1)
-    expect(capturedQueryParamsAll[0].options.resume).toBeUndefined()
-    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[0])
-    expect(typeof prompt).toBe("string")
-    expect(prompt).toContain("[Tool result withheld by the proxy] The `grep` result is 6 KB")
-    expect(prompt).toContain("e agora?")
-    expect(prompt).toContain("PAYLOAD-START")
-    expect(prompt).not.toContain("PAYLOAD-END")
-
-    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content.startsWith(NOTE_PREFIX)).toBe(true)
-    expect(body.choices[0]!.message.content.endsWith("done")).toBe(true)
-  })
-
-  it("keeps the note out of later answers, so it never becomes the thread's title", async () => {
-    // Zed asks for the title by resending the answered thread plus its summary
-    // prompt and takes the answer's first line. The oversized result is now in
-    // history: the model still gets the notice, the person gets no note.
-    mockMessages = [assistantMessage([{ type: "text", text: "Duplicate ids search" }])]
-    const res = await zedRequest(app, `thread-${randomUUID()}`, [
-      QUESTION, TOOL_CALL, TOOL_RESULT,
-      { role: "assistant", content: "Found two duplicates." },
-      { role: "user", content: "Generate a concise 3-7 word title for this conversation, omitting punctuation." },
-    ])
-    expect(res.status).toBe(200)
-    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content).toBe("Duplicate ids search")
-    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[0])
-    expect(prompt).toContain("[Tool result withheld by the proxy] The `grep` result is 6 KB")
-    expect(prompt).not.toContain("PAYLOAD-END")
-  })
-
-  it("keeps the note out of a title asked mid-turn, right after the cut result", async () => {
-    // Zed asks for the title after the first tool round, before the turn's
-    // answer: the cut result follows the last assistant message, so it is in
-    // the live turn. The title one-shot is auxiliary and carries no note.
-    const threadId = `thread-${randomUUID()}`
+    // 1) Keyless Zed title mid-turn (streamed and non-streamed)
     mockMessages = [
       messageStart("msg_title"), textBlockStart(0), textDelta(0, "Duplicate ids search"),
       blockStop(0), messageDelta("end_turn"), messageStop(),
     ]
-    const res = await zedTitleRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT])
-    expect(res.status).toBe(200)
-    expect(streamedText(await readAll(res))).toBe("Duplicate ids search")
-    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[0])
-    expect(JSON.stringify(prompt)).toContain("[Tool result withheld by the proxy]")
-    expect(JSON.stringify(prompt)).not.toContain("PAYLOAD-END")
-  })
+    const titleStream = await keylessZedTitleRequest(app, [QUESTION, TOOL_CALL, TOOL_RESULT], true)
+    expect(titleStream.status).toBe(200)
+    expect(streamedText(await readAll(titleStream))).toBe("Duplicate ids search")
 
-  it("keeps the note out of a non-streamed title asked mid-turn", async () => {
     mockMessages = [assistantMessage([{ type: "text", text: "Duplicate ids search" }])]
-    const res = await zedTitleRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT], false)
-    expect(res.status).toBe(200)
-    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content).toBe("Duplicate ids search")
-  })
+    const titleJson = await keylessZedTitleRequest(app, [QUESTION, TOOL_CALL, TOOL_RESULT], false)
+    expect(titleJson.status).toBe(200)
+    expect((await titleJson.json() as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).toBe("Duplicate ids search")
 
-  it("stays silent when MERIDIAN_NO_TOOL_RESULT_NOTE is set, while the model still gets the notice", async () => {
+    // 2) Tool-only turns (non-stream AND stream): zero synthetic prose injected
+    mockMessages = [
+      assistantMessage([{ type: "tool_use", id: "toolu_2", name: "grep", input: { regex: "next" } }]),
+      userDenyMessage("toolu_2"),
+    ]
+    const toolOnlyJson = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT], false)
+    expect(toolOnlyJson.status).toBe(200)
+    const toolOnlyBody = await toolOnlyJson.json() as any
+    expect(toolOnlyBody.choices[0].finish_reason).toBe("tool_calls")
+    expect(toolOnlyBody.choices[0].message.content ?? null).toBeNull()
+
+    mockMessages = [
+      messageStart("msg_t"),
+      toolUseBlockStart(0, "mcp__oc__grep", "toolu_3"),
+      inputJsonDelta(0, "{\"regex\":\"next\"}"),
+      blockStop(0),
+      messageDelta("tool_use"),
+      messageStop(),
+      assistantMessage([{ type: "tool_use", id: "toolu_3", name: "grep", input: { regex: "next" } }]),
+      userDenyMessage("toolu_3"),
+    ]
+    const toolOnlySse = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT], true)
+    expect(toolOnlySse.status).toBe(200)
+    expect(streamedText(await readAll(toolOnlySse))).toBe("")
+
+    // 3) Chat Completions response_format + tools (where output_config.format was dropped)
+    mockMessages = [assistantMessage([{ type: "text", text: "{\"count\":2}" }])]
+    const ccStruct = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT], false, {
+      response_format: { type: "json_schema", json_schema: { name: "res", schema: { type: "object" } } },
+    })
+    expect(ccStruct.status).toBe(200)
+    expect((await ccStruct.json() as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).toBe("{\"count\":2}")
+
+    // 4) Responses text.format structured output
+    mockMessages = [assistantMessage([{ type: "text", text: "{\"count\":2}" }])]
+    const respStruct = await app.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        stream: false,
+        text: { format: { type: "json_schema", name: "res", schema: { type: "object" } } },
+        tools: [RESPONSES_GREP_TOOL],
+        input: [
+          { type: "message", role: "user", content: "find duplicates" },
+          { type: "function_call", call_id: "call_s1", name: "grep", arguments: "{\"regex\":\"dup\"}" },
+          { type: "function_call_output", call_id: "call_s1", output: PAYLOAD },
+        ],
+      }),
+    }))
+    expect(respStruct.status).toBe(200)
+    const respStructBody = await respStruct.json() as { output: Array<{ content?: Array<{ text?: string }> }> }
+    expect(respStructBody.output[0]?.content?.[0]?.text).toBe("{\"count\":2}")
+
+    // 5) Kill-switch MERIDIAN_NO_TOOL_RESULT_NOTE=1 wins over MERIDIAN_TOOL_RESULT_NOTE=1
     process.env.MERIDIAN_NO_TOOL_RESULT_NOTE = "1"
     mockMessages = [assistantMessage([{ type: "text", text: "quiet" }])]
-    const res = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT, { role: "user", content: "e agora?" }])
-    expect(res.status).toBe(200)
-    const body = await res.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content).toBe("quiet")
-    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[0])
-    expect(prompt).toContain("[Tool result withheld by the proxy]")
-  })
-
-  it("passes a result under the limit through untouched, with no note", async () => {
-    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "100000"
-    const threadId = `thread-${randomUUID()}`
-    await toolCallTurn(app, threadId)
-
-    mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
-    const second = await zedRequest(app, threadId, [QUESTION, TOOL_CALL, TOOL_RESULT])
-    expect(second.status).toBe(200)
-    const [prompt] = await promptMessagesOf(capturedQueryParamsAll[1])
-    expect(resultText(prompt.message.content[0])).toBe(PAYLOAD)
-    expect(prompt.message.content[0].is_error).not.toBe(true)
-    const body = await second.json() as { choices: Array<{ message: { content: string } }> }
-    expect(body.choices[0]!.message.content).toBe("ok")
+    const killed = await zedRequest(app, `thread-${randomUUID()}`, [QUESTION, TOOL_CALL, TOOL_RESULT, { role: "user", content: "e agora?" }])
+    expect(killed.status).toBe(200)
+    expect((await killed.json() as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).toBe("quiet")
+    expect(killed.headers.get("x-meridian-tool-results-withheld")).toBe("1")
   })
 })

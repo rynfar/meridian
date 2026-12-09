@@ -95,7 +95,20 @@ export type {
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
 import { contextWindowFor, replayBudgetFor, trimReplayHistory } from "./replayBudget"
-import { capClientToolResults, formatBytes, formatWithheldNote, resolveToolResultLimits, type ToolResultCut, type ToolResultLimits } from "./toolResultLimits"
+import {
+  capClientToolResults,
+  formatBytes,
+  formatWithheldHeaders,
+  formatWithheldNote,
+  isToolResultLimitsActive,
+  isToolResultNoteEnabled,
+  resolveToolResultLimits,
+  TOOL_RESULTS_WITHHELD_HEADER,
+  TOOL_RESULTS_WITHHELD_LIVE_HEADER,
+  TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
+  type ToolResultCut,
+  type ToolResultLimits,
+} from "./toolResultLimits"
 import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
@@ -673,7 +686,7 @@ function buildFreshPrompt(
   attempt = "fallback",
   toolResultLimits?: ToolResultLimits,
 ): string | AsyncIterable<any> {
-  if (toolResultLimits) {
+  if (toolResultLimits && isToolResultLimitsActive(toolResultLimits)) {
     // Bound client tool results before the replay budget estimates them: a
     // result the model will never see must not drop history to make room.
     const capped = capClientToolResults(messages, toolResultLimits, buildToolUseIndex(messages))
@@ -748,6 +761,19 @@ function logToolResultCuts(cuts: readonly ToolResultCut[], limits: ToolResultLim
     diagnosticLog.log({ level: "warn", category: "token", message, requestId })
     claudeLog("session.tool_result_withheld", { ...cut, windowTokens: limits.windowTokens, attempt: "primary" })
   }
+}
+
+function copyWithheldHeaders(from: Headers): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const name of [
+    TOOL_RESULTS_WITHHELD_HEADER,
+    TOOL_RESULTS_WITHHELD_LIVE_HEADER,
+    TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
+  ]) {
+    const value = from.get(name)
+    if (value !== null) headers[name] = value
+  }
+  return headers
 }
 
 function logLateIdleDeadline(mode: string): (late: LateIdleDeadline) => void {
@@ -1210,6 +1236,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // exemption can never be claimed from the wire.
   const internalHopToken = randomUUID()
   const packedChatHeader = "x-meridian-packed-chat"
+  const suppressProxyNotesHeader = "x-meridian-suppress-proxy-notes"
   /** Which error envelope a public route speaks. */
   type ErrorShape = "anthropic" | "openai"
   const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
@@ -4542,28 +4569,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         messages: lineageMessages,
       })
 
-      // Client tool results are bounded by a fraction of this model's context
-      // window before anything estimates or renders them: a result the model
-      // will never see must neither drop history to make room nor overflow the
-      // live turn, which no replay budget can shorten (toolResultLimits.ts).
-      // Lineage and the SDK UUID mapping keep the client's original messages.
+      // Opt-in client tool result bounds (disabled by default): applied before
+      // replay budgeting or rendering so withheld results neither drop history
+      // nor overflow the live turn, while fresh replays stay consistent per turn.
       const toolResultLimits = resolveToolResultLimits(
         contextWindowFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel()),
       )
-      const cappedToolResults = capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages))
+      const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
+      const cappedToolResults = toolLimitsActive
+        ? capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages))
+        : { messages: messagesToConvert, cuts: [], liveCuts: [], limits: toolResultLimits }
       messagesToConvert = cappedToolResults.messages
-      logToolResultCuts(cappedToolResults.cuts, toolResultLimits, requestMeta.requestId)
-      // Proxy notes are for an answer the person reads. An auxiliary one-shot
-      // (Zed's title and summary, Claude Code's session title) is read by the
-      // client: Zed keeps the first line as the thread's title. Zed asks for
-      // the title right after the first tool round, while the cut result is
-      // still in the live turn, so the live-turn rule below cannot cover it.
-      const proxyNotesOff = requestMeta.auxiliaryRequest === true
-      // Shown to the person at the top of the answer; the model's own notice is
-      // already in the prompt. Only the live turn's cuts count: a result cut in
-      // history was announced when it arrived, and Zed resends the thread on
-      // every later request. MERIDIAN_NO_TOOL_RESULT_NOTE turns it off.
-      const withheldNote = process.env.MERIDIAN_NO_TOOL_RESULT_NOTE || proxyNotesOff
+      if (cappedToolResults.cuts.length > 0) {
+        logToolResultCuts(cappedToolResults.cuts, toolResultLimits, requestMeta.requestId)
+      }
+      const withheldHeaders = formatWithheldHeaders(cappedToolResults.cuts, cappedToolResults.liveCuts)
+      // Out-of-band headers are always emitted when results are withheld;
+      // inline assistant notes are opt-in (MERIDIAN_TOOL_RESULT_NOTE=1) and
+      // never added on auxiliary one-shots (including keyless Zed title calls)
+      // or structured-output requests even when tools dropped `output_config`.
+      const suppressProxyNotes = c.req.header("x-meridian-internal-hop") === internalHopToken
+        && c.req.header(suppressProxyNotesHeader) === "1"
+      const proxyNotesOff = suppressProxyNotes
+        || requestMeta.auxiliaryRequest === true
+        || adapter.isAuxiliaryRequest?.(c, body) === true
+      const withheldNote = !isToolResultNoteEnabled() || proxyNotesOff
         ? ""
         : formatWithheldNote(cappedToolResults.liveCuts, toolResultLimits)
 
@@ -6228,6 +6258,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
           }
 
+          // Opt-in tool-result note (`MERIDIAN_TOOL_RESULT_NOTE=1`): prepend to
+          // the first real assistant text block only, so tool-only turns,
+          // empty-response fallbacks, and structured outputs never receive prose.
+          const firstModelTextBlock = contentBlocks.find(
+            (b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string" && b.text.length > 0,
+          )
+          if (withheldNote && !outputFormat && firstModelTextBlock) {
+            firstModelTextBlock.text = withheldNote + firstModelTextBlock.text
+            claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
+          }
+
           // If no content at all, add a fallback text block
           if (contentBlocks.length === 0) {
             contentBlocks.push({
@@ -6235,14 +6276,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               text: "I can help with that. Could you provide more details about what you'd like me to do?"
             })
             claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
-          }
-
-          // Tool results withheld while building this prompt: tell the person,
-          // as the first text of the answer. Structured output is one JSON
-          // value, so it carries no note.
-          if (withheldNote && !outputFormat) {
-            contentBlocks.unshift({ type: "text", text: withheldNote })
-            claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
           }
 
           const totalDurationMs = Date.now() - requestStartAt
@@ -6451,6 +6484,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             headers: {
               "Content-Type": "application/json",
               "X-Claude-Session-ID": responseSessionId,
+              ...withheldHeaders,
             }
           })
         }
@@ -6780,28 +6814,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               : undefined
             let nextClientBlockIndex = 0
 
-            // Tool results withheld while building this prompt: tell the person
-            // as the first text block of the answer, right after message_start.
-            // The cuts are known before generation, so the note also reaches
-            // tool-call turns, which close the stream before any trailing
-            // block. Structured output is one JSON value, so it carries no note.
-            const emitWithheldNote = (source: string): void => {
-              if (!withheldNote || withheldNoteEmitted || outputFormat) return
-              withheldNoteEmitted = true
-              const noteIndex = nextClientBlockIndex++
-              const frames: Array<[string, Record<string, unknown>]> = [
-                ["content_block_start", { type: "content_block_start", index: noteIndex, content_block: { type: "text", text: "" } }],
-                ["content_block_delta", { type: "content_block_delta", index: noteIndex, delta: { type: "text_delta", text: withheldNote } }],
-                ["content_block_stop", { type: "content_block_stop", index: noteIndex }],
-              ]
-              for (const [frameType, data] of frames) {
-                if (!safeEnqueue(encoder.encode(`event: ${frameType}\ndata: ${JSON.stringify(data)}\n\n`), `withheld_note_${frameType}`)) return
-                eventsForwarded += 1
-                if (frameType === "content_block_start") contentBlocksForwarded += 1
-              }
-              claudeLog("response.tool_results_withheld", { mode: "stream", source, count: cappedToolResults.liveCuts.length })
-            }
-
             // Call only after shouldEarlyStop(earlyStop) returned true.
             const freezeEarlyStopCheckpoint = (): void => {
               nextPassthroughToolCallAssistantUuid = settledToolCallAssistantUuid(earlyStop)
@@ -6852,11 +6864,26 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ), "unstreamed_message_start")) {
                 messageStartEmitted = true
                 eventsForwarded += 1
-                emitWithheldNote("unstreamed_envelope")
               }
               for (const turn of turns) {
                 for (const block of turn.content ?? []) {
-                  const frames = unstreamedAssistantBlockFrames(block, nextClientBlockIndex, allowUnstreamedThinking)
+                  let blockToForward = block
+                  const rawBlock = block !== null && typeof block === "object"
+                    ? block as { type?: unknown; text?: unknown }
+                    : undefined
+                  if (
+                    withheldNote &&
+                    !withheldNoteEmitted &&
+                    !outputFormat &&
+                    rawBlock?.type === "text" &&
+                    typeof rawBlock.text === "string" &&
+                    rawBlock.text.length > 0
+                  ) {
+                    withheldNoteEmitted = true
+                    blockToForward = { ...rawBlock, text: withheldNote + rawBlock.text }
+                    claudeLog("response.tool_results_withheld", { mode: "stream", source: "unstreamed_envelope", count: cappedToolResults.liveCuts.length })
+                  }
+                  const frames = unstreamedAssistantBlockFrames(blockToForward, nextClientBlockIndex, allowUnstreamedThinking)
                   if (frames.length === 0) continue
                   nextClientBlockIndex++
                   for (const frame of frames) {
@@ -7602,6 +7629,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       // gets exactly one, after any recovered content.
                       pendingTerminalDelta = payload
                     } else {
+                      if (
+                        withheldNote &&
+                        !withheldNoteEmitted &&
+                        !outputFormat &&
+                        eventType === "content_block_delta" &&
+                        (event as { delta?: { type?: unknown; text?: unknown } }).delta?.type === "text_delta" &&
+                        typeof (event as { delta?: { text?: unknown } }).delta?.text === "string" &&
+                        (event as { delta: { text: string } }).delta.text.length > 0
+                      ) {
+                        withheldNoteEmitted = true
+                        const noteEvent = {
+                          type: "content_block_delta",
+                          index: (event as { index?: number }).index,
+                          delta: { type: "text_delta", text: withheldNote },
+                        }
+                        if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "withheld_note_delta")) {
+                          break
+                        }
+                        eventsForwarded += 1
+                        textEventsForwarded += 1
+                        textCharsForwarded += withheldNote.length
+                        claudeLog("response.tool_results_withheld", { mode: "stream", source: "stream_event", count: cappedToolResults.liveCuts.length })
+                      }
                       if (!safeEnqueue(payload, `stream_event:${eventType}`)) {
                         break
                       }
@@ -7610,7 +7660,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       if (eventType === "content_block_start" && (event as { content_block?: { type?: unknown } }).content_block?.type === "tool_use") {
                         clientToolUseExposed = true
                       }
-                      if (eventType === "message_start") emitWithheldNote("stream_event")
                     }
 
                     // Track envelope integrity: which forwarded blocks are open.
@@ -9438,6 +9487,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",
             Connection: "keep-alive",
+            ...withheldHeaders,
           }
         })
         responseCompletions.set(streamResponse, streamCompletion)
@@ -12278,6 +12328,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (adapterName === "openai" && openAiSessionId === undefined) {
       internalHeaders[packedChatHeader] = "1"
     }
+    if (
+      rawBody.response_format !== undefined &&
+      rawBody.response_format !== null &&
+      typeof rawBody.response_format === "object" &&
+      (rawBody.response_format as { type?: unknown }).type !== "text"
+    ) {
+      internalHeaders[suppressProxyNotesHeader] = "1"
+    }
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
     const internalReq = new Request("http://internal/v1/messages", {
@@ -12298,8 +12356,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const { getFeaturesForAdapter } = require("./sdkFeatures") as typeof import("./sdkFeatures")
     const sdkFeatures = getFeaturesForAdapter(adapterName)
 
+    const withheldHeaders = copyWithheldHeaders(internalRes.headers)
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
+      for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
       return c.json(translateAnthropicToOpenAi(anthropicRes, completionId, model, created, {
         thinkingPassthrough: sdkFeatures.thinkingPassthrough
       }))
@@ -12404,6 +12464,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
+        ...withheldHeaders,
       },
     })
   }))
@@ -12477,6 +12538,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
     if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
 
+    const responsesFormat = (rawBody as { text?: { format?: { type?: unknown } | null } }).text?.format
+    if (responsesFormat && typeof responsesFormat === "object" && responsesFormat.type !== "text") {
+      internalHeaders[suppressProxyNotesHeader] = "1"
+    }
+
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
     const internalReq = new Request("http://internal/v1/messages", {
@@ -12497,8 +12563,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const toolAliases = buildResponsesToolAliases(rawBody.tools)
     const ctx = { responseId, model, created, reasoningRequested: reasoningRequested(rawBody), toolAliases }
 
+    const withheldHeaders = copyWithheldHeaders(internalRes.headers)
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
+      for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
       return c.json(translateAnthropicToResponses(anthropicRes, ctx))
     }
 
@@ -12559,6 +12627,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
+        ...withheldHeaders,
       },
     })
   })
