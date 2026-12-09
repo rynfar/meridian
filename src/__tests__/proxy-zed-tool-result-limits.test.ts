@@ -533,4 +533,191 @@ describe("Client tool result limits (HTTP integration, mocked SDK)", () => {
     expect((await killed.json() as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).toBe("quiet")
     expect(killed.headers.get("x-meridian-tool-results-withheld")).toBe("1")
   })
+
+  it("preserves per-turn budget across append-only tool_result resume deltas to match fresh replay", async () => {
+    // 1M * 0.1% * 2 = 2,000B per-result and per-turn budget on Opus.
+    // Two 1,200B results individually fit, so #1 passes live, #2 appended onto
+    // the same user message must be withheld live with 800B remaining AND on fresh replay.
+    process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "0.1"
+    process.env.MERIDIAN_MAX_TURN_RESULTS_PCT = "0.1"
+    const sessionKey = `opencode-append-${randomUUID()}`
+    const partA = "PART-A " + "a".repeat(1193)
+    const partB = "PART-B " + "b".repeat(1193)
+
+    const baseMessages = [
+      { role: "user", content: "run both greps" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_ap_1", name: "grep", input: { regex: "a" } },
+          { type: "tool_use", id: "toolu_ap_2", name: "grep", input: { regex: "b" } },
+        ],
+      },
+    ]
+
+    mockMessages = [assistantMessage([{ type: "text", text: "got part A" }])]
+    const r1 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          ...baseMessages,
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_ap_1", content: partA }] },
+        ],
+      }),
+    }))
+    expect(r1.status).toBe(200)
+    expect(r1.headers.get("x-meridian-tool-results-withheld")).toBeNull()
+
+    // Request 2 appends tool_result #2 onto the SAME messages[2].content array -> append-only resume (resumeContentFrom=1).
+    mockMessages = [assistantMessage([{ type: "text", text: "got part B" }])]
+    const r2 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          ...baseMessages,
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_ap_1", content: partA },
+              { type: "tool_result", tool_use_id: "toolu_ap_2", content: partB },
+            ],
+          },
+        ],
+      }),
+    }))
+    expect(r2.status).toBe(200)
+    expect(r2.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(r2.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+    expect(r2.headers.get("x-meridian-tool-results-withheld-tools")).toBe("grep")
+
+    const resumeParams = capturedQueryParamsAll[1]
+    expect(typeof resumeParams.options.resume).toBe("string")
+    const [resumedPrompt] = await promptMessagesOf(resumeParams)
+    expect(typeof resumedPrompt).toBe("string")
+    expect(resumedPrompt).not.toContain("PART-A")
+    const expectedLine = "[Tool result withheld by the proxy] The `grep` result is 1 KB, above the 800 B left for tool results in this turn"
+    expect(resumedPrompt).toContain(expectedLine)
+    expect(resumedPrompt).not.toContain("b".repeat(700))
+
+    // Fresh replay after cache clear must withhold toolu_ap_2 identically while keeping toolu_ap_1.
+    await clearSessionCache()
+    mockMessages = [assistantMessage([{ type: "text", text: "next" }])]
+    const r3 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          ...baseMessages,
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_ap_1", content: partA },
+              { type: "tool_result", tool_use_id: "toolu_ap_2", content: partB },
+            ],
+          },
+          { role: "assistant", content: "got part B" },
+          { role: "user", content: "continue" },
+        ],
+      }),
+    }))
+    expect(r3.status).toBe(200)
+    expect(r3.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(r3.headers.get("x-meridian-tool-results-withheld-live")).toBe("0")
+    const [freshPrompt] = await promptMessagesOf(capturedQueryParamsAll[2])
+    expect(typeof freshPrompt).toBe("string")
+    expect(freshPrompt).toContain("PART-A")
+    expect(freshPrompt).not.toContain("b".repeat(700))
+    expect(freshPrompt).toContain(expectedLine)
+  })
+
+  it("preserves per-turn budget across consecutive user-message resume deltas to match fresh replay", async () => {
+    process.env.MERIDIAN_MAX_TOOL_RESULT_PCT = "0.1"
+    process.env.MERIDIAN_MAX_TURN_RESULTS_PCT = "0.1"
+    const sessionKey = `opencode-consec-${randomUUID()}`
+    const partA = "CONSEC-A " + "a".repeat(1191)
+    const partB = "CONSEC-B " + "b".repeat(1191)
+
+    const head = [
+      { role: "user", content: "start" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_c_1", name: "grep", input: { regex: "a" } },
+          { type: "tool_use", id: "toolu_c_2", name: "grep", input: { regex: "b" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_c_1", content: partA }] },
+    ]
+
+    mockMessages = [assistantMessage([{ type: "text", text: "first done" }])]
+    const r1 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 256, tools: [ANTHROPIC_GREP_TOOL], messages: head }),
+    }))
+    expect(r1.status).toBe(200)
+    expect(r1.headers.get("x-meridian-tool-results-withheld")).toBeNull()
+
+    // Request 2 appends a consecutive user message before any assistant reply (resumeFrom = 3).
+    mockMessages = [assistantMessage([{ type: "text", text: "second done" }])]
+    const r2 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          ...head,
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_c_2", content: partB }] },
+        ],
+      }),
+    }))
+    expect(r2.status).toBe(200)
+    expect(r2.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+    expect(r2.headers.get("x-meridian-tool-results-withheld-live")).toBe("1")
+
+    const resumeParams = capturedQueryParamsAll[1]
+    expect(typeof resumeParams.options.resume).toBe("string")
+    const [resumedPrompt] = await promptMessagesOf(resumeParams)
+    expect(typeof resumedPrompt).toBe("string")
+    expect(resumedPrompt).not.toContain("CONSEC-A")
+    const expectedLine = "[Tool result withheld by the proxy] The `grep` result is 1 KB, above the 800 B left for tool results in this turn"
+    expect(resumedPrompt).toContain(expectedLine)
+    expect(resumedPrompt).not.toContain("b".repeat(700))
+
+    await clearSessionCache()
+    mockMessages = [assistantMessage([{ type: "text", text: "next" }])]
+    const r3 = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-opencode-session": sessionKey },
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 256,
+        tools: [ANTHROPIC_GREP_TOOL],
+        messages: [
+          ...head,
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_c_2", content: partB }] },
+          { role: "assistant", content: "second done" },
+          { role: "user", content: "continue" },
+        ],
+      }),
+    }))
+    expect(r3.status).toBe(200)
+    const [freshPrompt] = await promptMessagesOf(capturedQueryParamsAll[2])
+    expect(freshPrompt).toContain("CONSEC-A")
+    expect(freshPrompt).not.toContain("b".repeat(700))
+    expect(freshPrompt).toContain(expectedLine)
+  })
 })

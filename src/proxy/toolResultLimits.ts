@@ -327,6 +327,39 @@ export interface CappedClientMessages<T> {
   limits: ToolResultLimits
 }
 
+export interface CapClientToolResultsOptions<T extends { role: string; content: unknown }> {
+  /**
+   * Earlier messages/blocks from the same assistant-message turn partition
+   * that already ran on an earlier resumed turn. Charged against the initial
+   * turn budget so resumed deltas enforce the exact same per-turn allowance
+   * as a fresh replay, without appearing in `messages`, `cuts`, or `liveCuts`.
+   */
+  priorTurnPrefix?: readonly T[]
+}
+
+/**
+ * Return the messages (and optional boundary content-block prefix) from the
+ * same assistant-message turn partition that precede a resumed delta starting
+ * at `(resumeFrom, boundaryPrefix)`.
+ */
+export function priorSameTurnPrefix<T extends { role: string; content: unknown }>(
+  messages: readonly T[],
+  resumeFrom: number,
+  boundaryPrefix?: T,
+): T[] {
+  const clamped = Math.max(0, Math.min(resumeFrom, messages.length))
+  let start = 0
+  for (let i = clamped - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      start = i + 1
+      break
+    }
+  }
+  const prefix = messages.slice(start, clamped)
+  if (boundaryPrefix) prefix.push(boundaryPrefix)
+  return prefix
+}
+
 /**
  * Bound client tool results per turn across the whole message list so a fresh
  * replay enforces the exact same per-result and per-turn budgets on historical
@@ -336,12 +369,22 @@ export function capClientToolResults<T extends { role: string; content: unknown 
   messages: readonly T[],
   limits: ToolResultLimits,
   toolNames: ToolNameIndex,
+  options?: CapClientToolResultsOptions<T>,
 ): CappedClientMessages<T> {
   if (!isToolResultLimitsActive(limits)) {
     return { messages: [...messages], cuts: [], liveCuts: [], limits }
   }
   const liveStart = messages.findLastIndex((message) => message.role === "assistant") + 1
   let currentBudget = createToolResultBudget(limits)
+  if (options?.priorTurnPrefix?.length) {
+    for (const prior of options.priorTurnPrefix) {
+      if (prior.role === "assistant") {
+        currentBudget = createToolResultBudget(limits)
+      } else if (prior.role === "user") {
+        capStructuredToolResults(prior.content, currentBudget, toolNames)
+      }
+    }
+  }
   let changed = false
   const cuts: ToolResultCut[] = []
   const liveCuts: ToolResultCut[] = []

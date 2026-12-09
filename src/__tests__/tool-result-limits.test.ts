@@ -19,6 +19,7 @@ import {
   formatWithheldNote,
   isToolResultLimitsActive,
   isToolResultNoteEnabled,
+  priorSameTurnPrefix,
   resolveToolResultLimits,
   sliceUtf8Safe,
   TOOL_RESULTS_WITHHELD_HEADER,
@@ -335,5 +336,68 @@ describe("capClientToolResults", () => {
     expect(replayCapped.cuts).toHaveLength(1)
     expect(replayCapped.cuts[0]!.tool).toBe("bash")
     expect(replayCapped.liveCuts).toHaveLength(0)
+  })
+
+  it("extracts same-partition prefixes and charges them on resumed deltas to match fresh replay byte-for-byte", () => {
+    const limits = { windowTokens: 200_000, perResultBytes: 100, perTurnBytes: 100 }
+    const firstHalf = "a".repeat(60)
+    const secondHalf = "b".repeat(60)
+    const fullTurn: Array<{ role: string; content: unknown }> = [
+      { role: "user", content: "start" },
+      { role: "assistant", content: [
+        { type: "tool_use", id: "toolu_1", name: "grep", input: {} },
+        { type: "tool_use", id: "toolu_2", name: "read_file", input: {} },
+      ] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: firstHalf },
+          { type: "tool_result", tool_use_id: "toolu_2", content: secondHalf },
+        ],
+      },
+    ]
+
+    // Append-only block delta at boundary messages[2], content index 1
+    const boundary = fullTurn[2]!
+    const boundaryBlocks = boundary.content as unknown[]
+    const prefix = priorSameTurnPrefix(fullTurn, 2, {
+      ...boundary,
+      content: boundaryBlocks.slice(0, 1),
+    })
+    expect(prefix).toHaveLength(1)
+
+    const deltaOnly: Array<{ role: string; content: unknown }> = [{
+      ...boundary,
+      content: boundaryBlocks.slice(1),
+    }]
+    const resumed = capClientToolResults(deltaOnly, limits, names, { priorTurnPrefix: prefix })
+    const fresh = capClientToolResults(fullTurn, limits, names)
+
+    expect(resumed.cuts).toEqual([{ tool: "read_file", originalBytes: 60, limitBytes: 40, reason: "turn" }])
+    expect(resumed.liveCuts).toEqual(resumed.cuts)
+    expect(fresh.cuts).toEqual(resumed.cuts)
+    const resumedNotice = (resumed.messages[0]!.content as Array<{ content: string }>)[0]!.content
+    const freshNotice = (fresh.messages[2]!.content as Array<{ content: string }>)[1]!.content
+    expect(resumedNotice).toBe(freshNotice)
+    expect(byteLength(resumedNotice)).toBeLessThanOrEqual(40)
+
+    // Consecutive user-message split across an already-withheld prior result
+    const tightLimits = { windowTokens: 200_000, perResultBytes: 30, perTurnBytes: 50 }
+    const multiMsgTurn = [
+      { role: "user", content: "start" },
+      call("toolu_1"),
+      result("toolu_1", "x".repeat(45)), // > 30B -> compact notice consumes <= 30B of 50B turn cap
+      result("toolu_2", "y".repeat(25)), // 25B fits alone (< 30B), but exceeds remaining after prior notice!
+    ]
+    const priorMsgs = priorSameTurnPrefix(multiMsgTurn, 3)
+    expect(priorMsgs).toHaveLength(1)
+    expect(priorSameTurnPrefix(multiMsgTurn, 2)).toHaveLength(0)
+
+    const resumedSecondMsg = capClientToolResults(multiMsgTurn.slice(3), tightLimits, names, { priorTurnPrefix: priorMsgs })
+    const freshMulti = capClientToolResults(multiMsgTurn, tightLimits, names)
+    // Prior notice did NOT leak into delta's cuts/liveCuts, while the second msg hits identical limitBytes!
+    expect(resumedSecondMsg.cuts).toHaveLength(1)
+    expect(freshMulti.cuts).toHaveLength(2)
+    expect(resumedSecondMsg.cuts[0]).toEqual(freshMulti.cuts[1])
   })
 })

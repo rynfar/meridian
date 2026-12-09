@@ -102,6 +102,7 @@ import {
   formatWithheldNote,
   isToolResultLimitsActive,
   isToolResultNoteEnabled,
+  priorSameTurnPrefix,
   resolveToolResultLimits,
   TOOL_RESULTS_WITHHELD_HEADER,
   TOOL_RESULTS_WITHHELD_LIVE_HEADER,
@@ -4447,6 +4448,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // When resuming, only send new messages the SDK doesn't have.
       const allMessages = body.messages || []
       let messagesToConvert: typeof allMessages
+      let priorTurnPrefix: typeof allMessages | undefined
 
       const activeToolUndo = isUndo && undoRollbackUuid ? toolUndo : undefined
       if (activeToolUndo) {
@@ -4454,6 +4456,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       } else if (passthroughToolCallAssistantUuid && durableCheckpointContinuation) {
         // Use the complete delta following the verified stored prefix. Never
         // search past intervening user turns to find a matching tool echo.
+        if (durableMappingAtTurn.status === "found") {
+          priorTurnPrefix = priorSameTurnPrefix(allMessages, durableMappingAtTurn.session.messageCount)
+        }
         messagesToConvert = durableCheckpointContinuation
       } else if ((isResume || isUndo) && cachedSession) {
         if (isUndo && undoRollbackUuid && lineageResult.type === "undo") {
@@ -4470,6 +4475,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ) {
             const boundaryMessage = allMessages[resumeFrom]!
             const canonicalBoundary = lineageMessages[resumeFrom]!
+            priorTurnPrefix = priorSameTurnPrefix(allMessages, resumeFrom, {
+              ...boundaryMessage,
+              content: canonicalBoundary.content.slice(0, resumeContentFrom),
+            })
             // resumeContentFrom is measured against canonical lineage blocks.
             // Slice that same block list so request-scoped blocks filtered by
             // the adapter cannot shift the append-only tool-result boundary.
@@ -4481,6 +4490,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ...allMessages.slice(resumeFrom + 1),
             ]
           } else if (resumeFrom !== undefined && resumeFrom < allMessages.length) {
+            priorTurnPrefix = priorSameTurnPrefix(allMessages, resumeFrom)
             messagesToConvert = auxiliaryResume && lineageResult === auxiliaryResume && forkDelta
               ? forkDelta
               : allMessages.slice(resumeFrom)
@@ -4551,6 +4561,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           isResume = false
           resumeSessionId = undefined
           passthroughToolCallAssistantUuid = undefined
+          priorTurnPrefix = undefined
           messagesToConvert = executionMessages
         }
       }
@@ -4577,7 +4588,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       )
       const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
       const cappedToolResults = toolLimitsActive
-        ? capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages))
+        ? capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages), { priorTurnPrefix })
         : { messages: messagesToConvert, cuts: [], liveCuts: [], limits: toolResultLimits }
       messagesToConvert = cappedToolResults.messages
       if (cappedToolResults.cuts.length > 0) {
