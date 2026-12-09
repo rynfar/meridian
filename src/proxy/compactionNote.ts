@@ -5,16 +5,39 @@
  * auto-compact threshold (or when asked to), and the SDK reports it as a
  * `system` message with subtype `compact_boundary`. Nothing else tells the
  * client: on Zed's side the thread looks intact while the model now reaches
- * the older turns only through a summary. These helpers turn that message
- * into a line for the person at the top of the answer, in the style of the
- * withheld-results note, plus a line for the logs. Pure: no I/O.
+ * the older turns only through a summary. These helpers extract metadata for
+ * telemetry/headers and build opt-in user-facing notes. Pure: no I/O.
  */
+
+export const COMPACTION_HEADER = "x-meridian-context-compacted"
+export const COMPACTION_TRIGGER_HEADER = "x-meridian-context-compacted-trigger"
+
+const TRUTHY_ENV = new Set(["1", "true", "yes", "on"])
+
+function isTruthyEnv(value: string | undefined): boolean {
+  return TRUTHY_ENV.has((value ?? "").trim().toLowerCase())
+}
+
+function nonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
 
 export interface Compaction {
   trigger: "auto" | "manual"
   preTokens: number
   postTokens?: number
   durationMs?: number
+}
+
+/**
+ * Whether inline `[meridian] Claude Code compacted …` assistant notes are enabled.
+ *
+ * Opt-in and disabled by default (`MERIDIAN_COMPACTION_NOTE=1`). Setting
+ * `MERIDIAN_NO_COMPACTION_NOTE=1` acts as a kill-switch over opt-in.
+ */
+export function isCompactionNoteEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  if (isTruthyEnv(env.MERIDIAN_NO_COMPACTION_NOTE)) return false
+  return isTruthyEnv(env.MERIDIAN_COMPACTION_NOTE)
 }
 
 /** The compaction an SDK message reports, or undefined for any other message. */
@@ -28,11 +51,22 @@ export function extractCompaction(message: unknown): Compaction | undefined {
     post_tokens?: unknown
     duration_ms?: unknown
   }
+  const postTokens = nonNegativeFinite(meta.post_tokens)
+  const durationMs = nonNegativeFinite(meta.duration_ms)
   return {
     trigger: meta.trigger === "manual" ? "manual" : "auto",
-    preTokens: typeof meta.pre_tokens === "number" ? meta.pre_tokens : 0,
-    ...(typeof meta.post_tokens === "number" ? { postTokens: meta.post_tokens } : {}),
-    ...(typeof meta.duration_ms === "number" ? { durationMs: meta.duration_ms } : {}),
+    preTokens: nonNegativeFinite(meta.pre_tokens) ?? 0,
+    ...(postTokens !== undefined ? { postTokens } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  }
+}
+
+/** Out-of-band HTTP headers describing compactions observed on a non-stream response. */
+export function formatCompactionHeaders(compactions: readonly Compaction[]): Record<string, string> {
+  if (compactions.length === 0) return {}
+  return {
+    [COMPACTION_HEADER]: String(compactions.length),
+    [COMPACTION_TRIGGER_HEADER]: Array.from(new Set(compactions.map((c) => c.trigger))).join(","),
   }
 }
 
