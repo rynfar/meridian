@@ -65,7 +65,7 @@ import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
-import { isSameOriginRequest } from "../sameOrigin"
+import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
 import { DEFAULT_PROXY_CONFIG, resolveBackendConfig } from "./types"
@@ -155,7 +155,19 @@ import { translateResponsesToAnthropic, translateAnthropicToResponses, createRes
 import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, layoutReplayBlocks, type ReplayPart } from "./replay"
 import { unstreamedAssistantBlockFrames } from "./unstreamedAssistant"
 import { extractAdvisorModel, extractSystemText, getLastUserMessage, stripAdvisorTools, stripNonStandardStreamFields, MULTIMODAL_TYPES, buildToolUseIndex, frameReplayTurns } from "./messages"
-import { requireAuth, authEnabled } from "./auth"
+import {
+  requireAuth,
+  authEnabled,
+  keyMatches,
+  loginCookieOptions,
+  logoutCookieOptions,
+  LOGIN_COOKIE,
+  createAdminSessionStore,
+  createAdminAuthMiddleware,
+  hasValidAdminAuth,
+  safeNextPath,
+} from "./auth"
+import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
 import { rootSessionIdOf } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
@@ -1633,25 +1645,37 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // forgot to gate it" mistake (issue #477 was the catalyst — `/settings/*`
   // was registered without going through requireAuth, so unauthenticated
   // callers could mutate adapter SDK feature config via PATCH).
+  const adminSessions = createAdminSessionStore()
+  const requireAdminPageAuth = createAdminAuthMiddleware(adminSessions, { redirectHtml: true })
+  const requireAdminApiAuth = createAdminAuthMiddleware(adminSessions, { redirectHtml: false })
+
   app.use("/v1/usage/quota/reset", async (c, next) => {
     c.header("Cache-Control", "no-store")
     await next()
   })
-  app.use("/v1/*", requireAuth)
+  app.use("/v1/*", (c, next) => {
+    if (
+      (c.req.method === "GET" && c.req.path === "/v1/usage/quota/all") ||
+      (c.req.method === "POST" && c.req.path === "/v1/usage/quota/reset")
+    ) {
+      return requireAdminApiAuth(c, next)
+    }
+    return requireAuth(c, next)
+  })
   app.use("/messages", requireAuth)
-  app.use("/telemetry/*", requireAuth)
-  app.use("/telemetry", requireAuth)
+  app.use("/telemetry/*", requireAdminPageAuth)
+  app.use("/telemetry", requireAdminPageAuth)
   app.use("/metrics", requireAuth)
-  app.use("/build-status", requireAuth)
-  app.use("/profiles/*", requireAuth)
-  app.use("/profiles", requireAuth)
-  app.use("/plugins/*", requireAuth)
-  app.use("/plugins", requireAuth)
-  app.use("/settings/*", requireAuth)
-  app.use("/settings", requireAuth)
+  app.use("/build-status", requireAdminApiAuth)
+  app.use("/profiles/*", requireAdminPageAuth)
+  app.use("/profiles", requireAdminPageAuth)
+  app.use("/plugins/*", requireAdminPageAuth)
+  app.use("/plugins", requireAdminPageAuth)
+  app.use("/settings/*", requireAdminPageAuth)
+  app.use("/settings", requireAdminPageAuth)
   app.use("/design-login", requireAuth)
-  app.use("/providers", requireAuth)
-  app.use("/providers/*", requireAuth)
+  app.use("/providers", requireAdminPageAuth)
+  app.use("/providers/*", requireAdminPageAuth)
   app.use("/antigravity/*", requireAuth)
   app.use("/drain", requireAuth)
   app.use("/upstream-reachability", async (c, next) => {
@@ -2525,6 +2549,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
     }
     return c.html(withSavedLayout(landingHtml))
+  })
+
+  // Browser sign-in for the admin pages when MERIDIAN_API_KEY is set. API
+  // clients present the key in a header; a browser opening /profiles has no
+  // header to put it in, so requireAdminPageAuth sends HTML navigations here.
+  // The key is verified once and exchanged for an opaque, server-side
+  // revocable admin cookie (never accepted on /v1/* inference or /antigravity/*).
+  app.get("/login", async (c) => {
+    c.header("Cache-Control", "no-store")
+    const next = safeNextPath(c.req.query("next"))
+    if (!authEnabled() || hasValidAdminAuth(c.req.raw.headers, adminSessions)) return c.redirect(next, 302)
+    const { renderLoginPage } = await import("../telemetry/loginPage")
+    return c.html(renderLoginPage({ next }))
+  })
+  app.post("/login", async (c) => {
+    c.header("Cache-Control", "no-store")
+    if (authEnabled() && !isSameOriginCookieWrite(c.req.raw)) {
+      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-in requires a same-origin request" } }, 403)
+    }
+    let form: Record<string, unknown> = {}
+    try {
+      form = await c.req.parseBody()
+    } catch {
+      // Unparseable bodies are treated as missing credentials.
+      form = {}
+    }
+    const next = safeNextPath(form.next)
+    if (!authEnabled()) return c.redirect(next, 302)
+    const key = typeof form.key === "string" ? form.key : ""
+    if (!keyMatches(key)) {
+      const { renderLoginPage } = await import("../telemetry/loginPage")
+      return c.html(renderLoginPage({ next, error: "That key was not accepted." }), 401)
+    }
+    const token = adminSessions.issue(key)
+    setCookie(c, LOGIN_COOKIE, token, loginCookieOptions(isSecureCookieRequest(c.req.raw)))
+    return c.redirect(next, 302)
+  })
+  app.post("/logout", (c) => {
+    c.header("Cache-Control", "no-store")
+    if (!isSameOriginCookieWrite(c.req.raw)) {
+      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-out requires a same-origin request" } }, 403)
+    }
+    adminSessions.revoke(c.req.header("cookie"))
+    deleteCookie(c, LOGIN_COOKIE, logoutCookieOptions(isSecureCookieRequest(c.req.raw)))
+    return c.redirect("/login", 302)
   })
 
   const handleMessages = async (

@@ -20,6 +20,7 @@ import { ICON_PATH } from "../telemetry/icon"
 import { DEFAULT_PROFILE_SORT, PROFILE_SORT_MODES } from "../telemetry/profileSort"
 import { FADE_FROM, GENERAL_WINDOW_TYPES, SPENT_AT, isUnusableJs } from "../telemetry/profileSpent"
 import { renderLoginCallbackPage } from "../telemetry/loginCallbackPage"
+import { renderLoginPage } from "../telemetry/loginPage"
 
 const allPages: Array<[string, string]> = [
   ["providers", providerPageHtml],
@@ -154,6 +155,19 @@ describe("shared site header", () => {
     const html = renderLoginCallbackPage({ ok: true, profileId: "personal" })
     expect(html).not.toContain("meridian-header")
     expect(html).toContain("href=\"/profiles\"")
+  })
+
+  test("the /login page is the matching unauthenticated exception and follows DESIGN.md tokens", () => {
+    const html = renderLoginPage({ next: "/profiles" })
+    expect(html).not.toContain("meridian-header")
+    // Prepends themeCss for tokens & backsplash; must not set a page-level body background.
+    expect(html).toContain("--surface2:")
+    const ownStyleStart = html.indexOf("  * { box-sizing: border-box;")
+    const ownCss = html.slice(ownStyleStart, html.indexOf("</style>"))
+    expect(ownCss).not.toMatch(/#[0-9a-fA-F]{3,8}/)
+    expect(ownCss).not.toMatch(/body\s*\{[^}]*background/)
+    expect(ownCss).toContain("color: var(--accent); background: var(--surface2); border: 1px solid var(--accent);")
+    expect(ownCss).toContain("color: var(--accent2);")
   })
 })
 

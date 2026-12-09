@@ -216,6 +216,14 @@ pre-output failures return real HTTP status codes and `Retry-After` instead of
 pre-validation errors never commit the stream; failures after commit or hold
 timeout continue to emit SSE `event: error` (#1073).
 
+The `POST /login` and `POST /logout` browser session flow applies solely to the
+proxy server's admin web UI and backing admin endpoints (`/telemetry*`,
+`/profiles*`, `/plugins*`, `/settings*`, `/providers*`, `/build-status`,
+`GET /v1/usage/quota/all`, and `POST /v1/usage/quota/reset`). It preserves
+`hasValidApiKey`, `requireAuth`, `/v1/messages`, `/v1/models`, `/v1/sessions/*`,
+`/antigravity/*`, and standalone Antigravity strictly as API-key header
+authenticated routes and adds no new exported proxy configuration keys.
+
 The owner approved #1281's corrected full reachability contract on 2026-10-05.
 Claude/combined health adds aggregate `upstream.claude` observations without raw
 errors or account identities. The state is local and ephemeral; configured-egress

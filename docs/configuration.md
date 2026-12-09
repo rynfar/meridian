@@ -388,6 +388,8 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `GET /profiles/login/status` | Poll a started login: `waiting`, `completed` or `failed` |
 | `POST /profiles/login/complete` | Finish that login with the code the user pasted back |
 | `GET /callback` | Anthropic's OAuth redirect target. **Not** behind `MERIDIAN_API_KEY` — the redirect carries no key; acts only on a single-use `state` minted by `/profiles/login/start` |
+| `GET /login`, `POST /login` | Admin browser sign-in when `MERIDIAN_API_KEY` is set: verifies the key once on a same-origin `POST` and issues an opaque revocable `meridian_session` cookie (admin UI routes only, never `/v1/messages` or `/antigravity/*`), redirecting to `next` (same-origin paths only); see [Signing in from a browser](#signing-in-from-a-browser) |
+| `POST /logout` | Revokes the active server-side admin session and clears the session cookie (same-origin `POST`) |
 | `POST /profiles/add/start` | Begin creating a new profile — validates the name and returns the authorize URL (see [Adding from the web UI](profiles.md#from-the-web-ui-add-a-profile)) |
 | `POST /profiles/add/complete` | Finish that creation — writes the profile only once Anthropic returns credentials |
 | `GET /v1/usage/quota` | Usage windows for the active profile (JSON) |
@@ -1448,9 +1450,37 @@ MERIDIAN_API_KEY=your-secret-key meridian
 ```
 
 When set:
-- All API routes (`/v1/messages`, `/v1/chat/completions`, etc.) and admin routes (`/telemetry`, `/metrics`, `/profiles`) require a matching key
+- All API routes (`/v1/messages`, `/v1/chat/completions`, `/metrics`, etc.) require a matching `x-api-key` or `Authorization: Bearer` header
+- Admin pages and their backing admin API routes (`/profiles`, `/settings`, `/telemetry`, `/plugins`, `/providers`, `/build-status`) accept either the key header or a browser session cookie
 - `/` and `/health` remain open (monitoring tools need unauthenticated health checks)
-- Keys are accepted via `x-api-key` header or `Authorization: Bearer` header
+- API keys are accepted via `x-api-key` header or `Authorization: Bearer` header
+- Browsers sign in once at `/login` (see below) and carry an admin-only session cookie
+
+### Signing in from a browser
+
+A browser opening `/profiles`, `/settings`, `/telemetry`, `/plugins` or `/providers`
+has no header to put the key in, so a navigation to a gated admin page (a `GET`
+asking for HTML with no key header) is redirected to `/login` and back again
+after the key is accepted. `GET /login` and `POST /login` are open: the one place
+a browser can present the key is before it has a session. `POST /logout` revokes
+that session on the server and clears the cookie.
+
+The cookie (`meridian_session`, `HttpOnly`, `SameSite=Strict`, 30-day server TTL,
+`Secure` when served over HTTPS directly or behind a TLS-terminating proxy that
+preserves the public `Host` header — forwarding headers are never trusted) carries
+an opaque random session token, never the API key. Sessions are stored hashed in
+memory per server process (bounded to 256 active sessions): `/logout`, key rotation,
+expiry, and proxy restarts invalidate prior cookies immediately, and cookies
+authorize only the admin UI routes (never `/v1/messages`, `/v1/models`, `/v1/sessions/*`,
+`/metrics`, `/drain`, or `/antigravity/*`). All cookie-authenticated mutations plus
+`POST /login` and `POST /logout` enforce strict same-origin checks (`403` otherwise).
+A request carrying a key header is judged by that header alone; a wrong header is
+not rescued by a valid cookie. Scripts and API clients continue to receive `401` JSON.
+
+**Transport note:** Put Meridian behind TLS (such as a reverse proxy preserving `Host`)
+whenever exposed beyond loopback or a private encrypted overlay: on plain HTTP,
+the cookie cannot be marked `Secure`, and both the submitted key and session cookie
+cross the wire in cleartext.
 
 Clients just set their `ANTHROPIC_API_KEY` to the shared secret — since most tools already send this header, no workflow changes are needed:
 

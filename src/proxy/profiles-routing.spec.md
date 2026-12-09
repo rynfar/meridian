@@ -361,6 +361,16 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - If `clears` is absent or null, those exact IDs are a fallback when `gives_back_weekly` does not contradict the known scope. An explicit empty or different list, or an unreadable list, does not trigger that fallback. If no rule identifies the scope, `kind` is `"unknown"` and the provider's ID, type and label remain available.
 - `providerType`, `clears`, `givesBackWeekly`, `description` and `percentUsed` preserve the corresponding readable provider metadata. `description` is the provider's `label`, not a scope rule. `percentUsed` keeps finite numeric values from 0 through 100 inclusive, including `seven_day_overage_included` and unfamiliar window IDs, without rescaling or coercing them. These fields describe the inventory only; 0% does not override the provider's `usableNow` flag.
 
+## API key & admin browser sessions
+
+When `MERIDIAN_API_KEY` is configured:
+
+- **Strict API boundary (`requireAuth` / `hasValidApiKey`):** `/v1/*` inference and operational routes (except the admin dashboard's `GET /v1/usage/quota/all` and `POST /v1/usage/quota/reset`), `/messages`, `/metrics`, `/design-login`, `/drain`, `/upstream-reachability`, `/auth/*`, `/antigravity/*`, and standalone Antigravity accept only a matching `x-api-key` or `Authorization: Bearer` header. Admin cookies are never accepted on these routes and never redirect to `/login`.
+- **Admin UI & backing API boundary:** `/telemetry*`, `/profiles*`, `/plugins*`, `/settings*`, `/providers*`, `/build-status`, `GET /v1/usage/quota/all`, and `POST /v1/usage/quota/reset` accept either an explicit API-key header or a valid admin session cookie (`meridian_session`). If an explicit key header is supplied, it is authoritative; a wrong header is never rescued by a valid cookie.
+- **Opaque revocable sessions (`createAdminSessionStore`):** Each server instance maintains a bounded (256-entry, oldest-evicted when full) in-memory map of SHA-256-hashed random 256-bit tokens bound with a per-process HMAC salt to the active `MERIDIAN_API_KEY`, with a server-enforced 30-day TTL. `POST /logout` revokes the presented session server-side, rotating `MERIDIAN_API_KEY` invalidates prior sessions, and server restart invalidates all prior sessions.
+- **CSRF & transport security:** Every cookie-authenticated non-safe request (`POST`/`PUT`/`PATCH`/`DELETE`), as well as `POST /login` and `POST /logout`, must pass strict same-origin validation (`Sec-Fetch-Site === "same-origin"` when present, and matching `Origin` or `Referer`, rejecting cross-site, sibling-port/subdomain `same-site`, opaque `"null"`, or headerless requests with `403`). `Secure` is set when Node receives `https:` or when `Origin`/`Referer` shows a same-host `https:` public origin behind a TLS terminator (`Host` preserved); forwarding headers such as `X-Forwarded-Proto` are never consulted.
+- **Safe redirect (`next`):** `/login` restricts `next` to single-leading-slash relative path+query strings, rejecting control characters, backslashes, `//` or dot-normalized protocol-relative paths, non-local origins, and `/login`, `/logout`, and their subpaths, falling back to `/profiles`.
+
 ## Known limitations
 
 - A refresh token rotated by another process and given a new deadline in the
