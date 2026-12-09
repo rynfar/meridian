@@ -178,10 +178,16 @@ files into its context within the same turn. A batch that would exceed the
 context budget returns 400 `prompt is too long` before any of its results
 resolves a pending call; Meridian never resolves part of a batch.
 
-`gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
-because agy reports a 131,072-token window. Other model IDs retain the
-480,000-token default. An explicit startup override applies across model
-IDs.
+Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
+use 1,000,000 estimated tokens against their reported 1,048,576-token
+window. The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
+`claude-opus-4-6-thinking`) use 230,000 against 250,000. The measured
+`gpt-oss-120b-medium` uses 120,000 against 131,072. Claude 5.5, Gemini
+orchestrators, and other model IDs retain the 480,000-token fallback.
+An explicit startup override can be at most 1,048,576 and applies to all IDs.
+By default, Meridian asks agy to delay auto-compaction until the full model
+window so that its warm passthrough history can extend beyond agy's default
+checkpoint. An explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes precedence.
 
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
@@ -381,9 +387,10 @@ while already-queued background Responses jobs record failures in the job object
 - **Platform verification.** Authenticated acceptance exists on macOS arm64
   (agy 1.2.7, Pi 0.72.1, OpenCode V1 1.18.31) and, for the core, Pi-client and
   account-settings gates, on Linux x64 (agy 1.5.5, Pi 1.5.2, 2026-11-12; agy
-  1.5.13, Pi 1.3.0, 2026-11-22); the compatibility gate now pins agy 1.5.13, so
-  the frozen macOS gates pinning the 1.2.7 binary hash await a 1.5.13 re-run on
-  that platform. Windows remains
+  1.5.13, Pi 1.3.0, 2026-11-22; agy 1.5.27, 2026-12-09). The compatibility
+  gate pins agy 1.5.27, with Linux x64 evidence (and earlier 1.5.17 Linux
+  arm64 verification). The frozen macOS gates pinning the 1.2.7 binary hash
+  await a 1.5.27 re-run on that platform. Windows remains
   unverified.
 - **Active-task reattachment** after a restart and **automatic reconciliation of
   uncertain tool outcomes** are unfinished; an unclean restart returns 409 with

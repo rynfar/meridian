@@ -133,8 +133,9 @@ guard at a lower byte count than under the previous byte-only policy. The
 estimate does not include hidden CLI context or establish an exact tokenizer.
 Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older
 completed turns by default (with a note to the model) when history exceeds the
-budget, and one default 480,000-token context budget (`MERIDIAN_AGY_MAX_CONTEXT_TOKENS`) for every model until it is
-sized per model.
+budget. The context budget is selected by model as documented in the
+[backend spec](../../src/proxy/backends/SPEC.md#input-and-context-budgets).
+`MERIDIAN_AGY_MAX_CONTEXT_TOKENS` overrides it across models.
 
 When Antigravity Messages (`/v1/messages`, `/v1/messages/count_tokens`) drops
 unsupported hosted server tools without `input_schema` (`web_search_*`,
