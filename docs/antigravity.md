@@ -678,8 +678,10 @@ Matching live conversations already submit only the new input. The per-step
 and context budgets bound how far that reuse can grow. The context budget uses
 the larger of Meridian's own input estimate and the latest model call agy
 reported, including its cache reads, so agy's system prompt and native file
-reads count too. Tool results accepted after Meridian's latest prompt to agy stay charged on
-top of that call until a later reported call covers them (see the backend
+reads count too. Within a tool loop, the newest round of tool results stays
+charged on top of that call, because agy can read a result after the call that
+reports it. A long loop can therefore be refused before agy's real context is
+full (see the backend
 [spec](../src/proxy/backends/SPEC.md#input-and-context-budgets)). On context
 exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
