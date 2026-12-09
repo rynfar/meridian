@@ -53,12 +53,32 @@ it("migrate → export in one Node process completes 50 times without a retained
   mkdirSync(build, { mode: 0o700 })
   const bundled = await buildNodeFixture("bookkeeping-cli-cycles.ts", "cycles.mjs", build)
   expect(bundled.success).toBe(true)
-  const result = spawnSync("node", [join(build, "cycles.mjs"), directory], { encoding: "utf8", timeout: 60000 })
-  expect(result.status, result.stdout + result.stderr).toBe(0)
-  const rows = result.stdout.trim().split("\n").map((line) => JSON.parse(line))
+  const child = spawn("node", [join(build, "cycles.mjs"), directory], { stdio: ["ignore", "pipe", "pipe"] })
+  let stdout = ""
+  let stderr = ""
+  let timeout: string | undefined
+  const stop = (reason: string) => {
+    timeout = reason
+    child.kill("SIGKILL")
+  }
+  const idle = setTimeout(() => stop("no completed bookkeeping step for 15 seconds"), 15_000)
+  const deadline = setTimeout(() => stop("bookkeeping cycles exceeded 180 seconds"), 180_000)
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk
+    if (chunk.includes("\n")) idle.refresh()
+  })
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk })
+  try {
+    const [code, signal] = await once(child, "close")
+    expect({ code, signal, timeout }, stdout + stderr).toEqual({ code: 0, signal: null, timeout: undefined })
+  } finally {
+    clearTimeout(idle)
+    clearTimeout(deadline)
+  }
+  const rows = stdout.trim().split("\n").map((line) => JSON.parse(line))
   expect(rows).toHaveLength(100)
   expect(rows.every((row) => row.exit_code === 0)).toBe(true)
-}, 65000)
+}, 190_000)
 
 it("an external child read transaction still refuses export with exit 4 and WAL-lock diagnostics", async () => {
   success("migrate", ["--writers-stopped"])

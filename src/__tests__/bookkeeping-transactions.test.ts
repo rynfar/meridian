@@ -27,7 +27,7 @@ import { SessionLifecycleLockError, SessionLifecycleReentrancyError } from "../p
 import { acquireMaintenanceGuard } from "../proxy/session/bookkeeping/guard"
 import { openForMaintenance } from "../proxy/session/bookkeeping/maintenance"
 import type { BookkeepingTransaction } from "../proxy/session/bookkeeping/types"
-import { assertAdmissionDeadline, assertAdmissionHeartbeat, type AdmissionHeartbeat } from "./fixtures/bookkeeping-heartbeat"
+import { assertAdmissionNotEarly, assertAdmissionHeartbeat, type AdmissionHeartbeat } from "./fixtures/bookkeeping-heartbeat"
 
 let directory: string
 let handle: BookkeepingHandle
@@ -561,7 +561,8 @@ it("rolls back a leftover transaction on close and releases the file to another 
   handle = initializeSessionBookkeeping(directory)
 })
 
-// One run carries the whole required sample count (measured ~12.4 s of a 40 s test budget).
+// The stress sample checks the lower bound under a real locked database.
+// The runtime heartbeat cases own the upper bound and event-loop checks.
 const ADMISSION_DEADLINE_SAMPLES = 150
 it(`never expires ${ADMISSION_DEADLINE_SAMPLES} Node admission budgets early while a child holds BEGIN IMMEDIATE`, async () => {
   handle.close()
@@ -577,7 +578,7 @@ it(`never expires ${ADMISSION_DEADLINE_SAMPLES} Node admission budgets early whi
   writeBenchArtifact("admission-deadline.json", evidence)
   expect(Number(evidence.node.split(".")[0])).toBeGreaterThanOrEqual(22)
   expect(evidence.samples).toHaveLength(ADMISSION_DEADLINE_SAMPLES)
-  for (const sample of evidence.samples) assertAdmissionDeadline(sample)
+  for (const sample of evidence.samples) assertAdmissionNotEarly(sample)
 }, 40_000)
 
 it("measures three competing Node writers and bounds lock starvation by the admission budget", async () => {

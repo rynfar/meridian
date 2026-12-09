@@ -132,17 +132,24 @@ describe.skipIf(process.platform === 'win32')('Antigravity read-only subscriptio
   it('cools down failed account probes without spawning or treating old authorization as valid', async () => {
     const f = fixture('exit'), runtime = new AntigravityRuntime({ executable: f.executable })
     Object.assign(runtime.childEnv, f.env)
+    const rejectedAt = Date.now()
+    const clock = spyOn(Date, 'now').mockReturnValue(rejectedAt)
     try {
       await expect(runtime.verifyAccount()).rejects.toThrow('reason=exit')
       const count = f.calls().length
       runtime.childEnv.AG_PROBE_MODE = 'success'
       await expect(runtime.verifyAccount()).rejects.toMatchObject({ status: 503, retryAfter: 5 })
+      clock.mockReturnValue(rejectedAt + 4999)
+      await expect(runtime.verifyAccount()).rejects.toMatchObject({ status: 503, retryAfter: 1 })
       expect(f.calls()).toHaveLength(count)
-      await new Promise(resolve => setTimeout(resolve, 5050))
+      clock.mockReturnValue(rejectedAt + 5000)
       await runtime.verifyAccount()
       await runtime.verifyAccount()
       expect(f.calls().filter(call => call.args[1] === '/config')).toHaveLength(3)
-    } finally { await runtime.close() }
+    } finally {
+      clock.mockRestore()
+      await runtime.close()
+    }
   }, 15000)
   it('also cools down model discovery failures before another account or model probe', async () => {
     const f = fixture('models-exit'), runtime = new AntigravityRuntime({ executable: f.executable })

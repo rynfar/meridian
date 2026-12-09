@@ -45,6 +45,37 @@ const resultBlock = z.object({
 const block = z.discriminatedUnion("type", [textBlock, imageBlock, documentBlock, audioBlock, videoBlock, callBlock, resultBlock])
 const message = z.object({ role: z.enum(["user", "assistant"]), content: z.union([z.string(), z.array(block)]) })
 const outputFormat = z.object({ type: z.literal("json_schema"), schema: z.record(z.string(), z.unknown()) }).strict()
+const EFFORT_INPUT = z.enum(["minimal", "low", "medium", "high", "xhigh", "max"])
+export type AgEffort = "low" | "medium" | "high" | "xhigh"
+const EFFORT_FALLBACK: Record<AgEffort, readonly AgEffort[]> = {
+  low: ["low", "medium", "high", "xhigh"],
+  medium: ["medium", "high", "low", "xhigh"],
+  high: ["high", "medium", "low"],
+  xhigh: ["xhigh", "high"],
+}
+function clampAgEffort(effort: z.infer<typeof EFFORT_INPUT>): AgEffort {
+  if (effort === "minimal") return "low"
+  if (effort === "max") return "xhigh"
+  return effort
+}
+const GEMINI_SUFFIXED = /^(gemini-[a-zA-Z0-9._-]+)-(low|medium|high|xhigh)$/
+const GEMINI_UNSUFFIXED = /^(gemini-[a-zA-Z0-9._-]+)$/
+function parseGeminiModel(model: string): { family: string; suffix?: AgEffort } | undefined {
+  const suffixed = GEMINI_SUFFIXED.exec(model)
+  if (suffixed) return { family: suffixed[1]!, suffix: suffixed[2] as AgEffort }
+  const unsuffixed = GEMINI_UNSUFFIXED.exec(model)
+  return unsuffixed ? { family: unsuffixed[1]! } : undefined
+}
+function hasGeminiFamilyVariant(family: string, availableModels: readonly string[]): boolean {
+  return (["low", "medium", "high", "xhigh"] as const).some(level => availableModels.includes(`${family}-${level}`))
+}
+function resolveFamilyEffort(family: string, desired: AgEffort, availableModels?: readonly string[]): { model: string; effort: AgEffort } {
+  if (availableModels?.length && hasGeminiFamilyVariant(family, availableModels)) {
+    const matched = EFFORT_FALLBACK[desired].find(level => availableModels.includes(`${family}-${level}`))
+    if (matched) return { model: `${family}-${matched}`, effort: matched }
+  }
+  return { model: `${family}-${desired}`, effort: desired }
+}
 const schema = z.object({
   meridian_tool_grammars: z.record(z.string(), z.object({ syntax: z.enum(['lark', 'regex']), definition: z.string().max(65536) }).strict()).refine(value => Object.keys(value).length <= 16, 'At most 16 custom grammars').optional(),
   meridian_session_key: z.string().max(512).optional(),
@@ -66,7 +97,7 @@ const schema = z.object({
     z.object({ type: z.literal("adaptive"), display: z.enum(["summarized", "omitted"]).optional() }),
   ]).optional(),
   output_config: z.object({
-    effort: z.enum(["low", "medium", "high"]).optional(),
+    effort: EFFORT_INPUT.transform(clampAgEffort).optional(),
     format: outputFormat.optional(),
   }).strict().optional(),
   output_format: outputFormat.optional(),
@@ -216,7 +247,7 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
   }
   return { value: next, droppedTools: Array.from(dropped), steering }
 }
-export function parseAgRequestWithMeta(value: unknown, adaptThinkingBudgets = false): { request: AgRequest; droppedTools: string[] } {
+function validateAgBase(value: unknown, adaptThinkingBudgets: boolean): { request: AgRequest; droppedTools: string[] } {
   const normalized = normalizeAgRequestInput(value)
   const parsed = schema.safeParse(normalized.value)
   if (!parsed.success) throw new AntigravityError("Antigravity supports text, images, documents and adapted media; invalid or unsupported request: " + parsed.error.issues.map(i => i.path.join(".") + " " + i.message).join("; "))
@@ -225,16 +256,8 @@ export function parseAgRequestWithMeta(value: unknown, adaptThinkingBudgets = fa
     const content = request.messages[messageIndex]!.content
     if (Array.isArray(content)) for (const index of indices) syntheticSteering.add(content[index]!)
   }
-  if (request.thinking?.type === "enabled") {
-    if (!adaptThinkingBudgets) throw new AntigravityError("Numeric thinking budgets require MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1; this maps budgets to approximate Gemini effort, not token limits")
-    const family = /^(gemini-[a-zA-Z0-9._-]+)-(low|medium|high)$/.exec(request.model)?.[1]
-    if (!family) throw new AntigravityError("Thinking-budget adaptation requires a Gemini low/medium/high model slug from /v1/models")
-    const budget = request.thinking.budget_tokens
-    const effort = budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high"
-    if (request.output_config?.effort && request.output_config.effort !== effort) throw new AntigravityError("Explicit effort conflicts with the adapted thinking budget")
-    request.model = `${family}-${effort}`
-    request.thinking = { type: "adaptive", ...(request.thinking.display ? { display: request.thinking.display } : {}) }
-    request.output_config = { ...request.output_config, effort }
+  if (request.thinking?.type === "enabled" && !adaptThinkingBudgets) {
+    throw new AntigravityError("Numeric thinking budgets require MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1; this maps budgets to approximate Gemini effort, not token limits")
   }
   if (request.output_format) {
     if (request.output_config?.format) throw new AntigravityError("Use only one of output_format and output_config.format")
@@ -245,7 +268,6 @@ export function parseAgRequestWithMeta(value: unknown, adaptThinkingBudgets = fa
     delete request[key]
   }
   if (request.betas !== undefined) throw new AntigravityError("Antigravity does not support betas")
-  if (request.output_config?.effort && !request.model.endsWith("-" + request.output_config.effort)) throw new AntigravityError("This agy model does not support the requested effort override; select the matching low/medium/high model slug from /v1/models")
   const choice = request.tool_choice
   if (choice?.type === "tool" && !request.tools.some(t => t.name === choice.name)) throw new AntigravityError("tool_choice names an unknown tool")
   if (request.tool_choice?.type === "any" && !request.tools.length) throw new AntigravityError("tool_choice any requires tools")
@@ -274,8 +296,72 @@ export function parseAgRequestWithMeta(value: unknown, adaptThinkingBudgets = fa
   }
   return { request, droppedTools: normalized.droppedTools }
 }
-export function parseAgRequest(value: unknown, adaptThinkingBudgets = false): AgRequest {
-  return parseAgRequestWithMeta(value, adaptThinkingBudgets).request
+function applyAgEffortAndBudget(request: AgRequest, availableModels?: readonly string[]): AgRequest {
+  const gemini = parseGeminiModel(request.model)
+  if (request.thinking?.type === "enabled") {
+    const family = gemini && (gemini.suffix || availableModels === undefined || hasGeminiFamilyVariant(gemini.family, availableModels)) ? gemini.family : undefined
+    if (!family) throw new AntigravityError("Thinking-budget adaptation requires a Gemini low/medium/high/xhigh model slug from /v1/models")
+    const budget = request.thinking.budget_tokens
+    const desired: AgEffort = budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high"
+    if (request.output_config?.effort && request.output_config.effort !== desired) {
+      throw new AntigravityError("Explicit effort conflicts with the adapted thinking budget")
+    }
+    const resolved = resolveFamilyEffort(family, desired, availableModels)
+    request.model = resolved.model
+    request.thinking = { type: "adaptive", ...(request.thinking.display ? { display: request.thinking.display } : {}) }
+    request.output_config = { ...request.output_config, effort: resolved.effort }
+    return request
+  }
+  if (request.output_config?.effort) {
+    let effort = request.output_config.effort
+    if (!gemini && effort === "xhigh") {
+      effort = "high"
+      request.output_config = { ...request.output_config, effort: "high" }
+    }
+    if (gemini) {
+      if (gemini.suffix) {
+        request.output_config = { ...request.output_config, effort: gemini.suffix }
+        return request
+      }
+      if (availableModels === undefined || hasGeminiFamilyVariant(gemini.family, availableModels)) {
+        const resolved = resolveFamilyEffort(gemini.family, effort, availableModels)
+        request.model = resolved.model
+        request.output_config = { ...request.output_config, effort: resolved.effort }
+        return request
+      }
+    }
+    if (!request.model.endsWith("-" + effort)) {
+      throw new AntigravityError("This agy model does not support the requested effort override; select the matching low/medium/high/xhigh model slug from /v1/models")
+    }
+  }
+  return request
+}
+export function parseAgRequestWithMeta(
+  value: unknown,
+  adaptThinkingBudgets = false,
+  availableModels?: readonly string[],
+): { request: AgRequest; droppedTools: string[] } {
+  const result = validateAgBase(value, adaptThinkingBudgets)
+  applyAgEffortAndBudget(result.request, availableModels)
+  return result
+}
+export function parseAgRequest(value: unknown, adaptThinkingBudgets = false, availableModels?: readonly string[]): AgRequest {
+  return parseAgRequestWithMeta(value, adaptThinkingBudgets, availableModels).request
+}
+export async function resolveAgRequest(
+  value: unknown,
+  adaptThinkingBudgets: boolean,
+  discoverModels: () => Promise<readonly string[]>,
+): Promise<{ request: AgRequest; droppedTools: string[]; budgetAdapted: boolean; effortAdapted: boolean }> {
+  const result = validateAgBase(value, adaptThinkingBudgets)
+  const { request } = result
+  const inputModel = request.model
+  const inputEffort = isRecord(value) && isRecord(value.output_config) ? value.output_config.effort : undefined
+  const budgetAdapted = request.thinking?.type === "enabled"
+  const gemini = parseGeminiModel(inputModel)
+  const needsDiscovery = gemini && (budgetAdapted || (!gemini.suffix && request.output_config?.effort !== undefined))
+  applyAgEffortAndBudget(request, needsDiscovery ? await discoverModels() : undefined)
+  return { ...result, budgetAdapted, effortAdapted: request.model !== inputModel || request.output_config?.effort !== inputEffort }
 }
 export function blocks(message: AgMessage): AgBlock[] {
   return typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content
@@ -322,20 +408,29 @@ export function parallelAgTool(request: AgRequest): AgRequest["tools"][number] |
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
-export function toolChoiceInstruction(request: AgRequest): string {
+/** With contractPrimed, the tool definitions were delivered in earlier contract loading steps and are referenced, not inlined. */
+export function toolChoiceInstruction(request: AgRequest, contractPrimed = false): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
-  return instruction + (parallelAgTool(request) ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallelAgTool(request)!.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallelAgTool(request)) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
+  const parallel = parallelAgTool(request)
+  if (contractPrimed) return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.` : "") +
+    "\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools."
+  return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
+}
+/** The client system instructions as one text, as rendered into the prompt. */
+export function agSystemText(request: AgRequest): string {
+  return typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""
 }
 interface AgPromptOptions {
   omitted?: boolean
   continuation?: boolean
+  contractPrimed?: boolean
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
-  const { omitted, continuation } = options
+  const { omitted, continuation, contractPrimed } = options
   const historyScope = continuation
     ? "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
     : "The JSON below is the client's conversation history."
@@ -346,10 +441,10 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request),
+    toolChoiceInstruction(request, contractPrimed),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
-    "Client system instructions:\n" + (typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""),
+    "Client system instructions:\n" + agSystemText(request),
     omitted ? AG_OMIT_NOTE : "",
     "Client conversation:\n" + JSON.stringify(request.messages),
   ].filter(Boolean).join("\n\n")
@@ -378,13 +473,27 @@ export function agPromptByteLimit(env: Record<string, string | undefined> = proc
 function promptTooLong(bytes: number, limit: number): AntigravityError {
   return new AntigravityError(`prompt is too long: ${bytes} bytes > ${limit} maximum that Antigravity accepts without silently dropping the end of the conversation`)
 }
+const attachmentText = new WeakSet<object>()
+/** Records a text block Meridian rendered in place of a client attachment (image, document, media); returns it. */
+export function markAgAttachmentText<T extends AgBlock>(block: T): T {
+  attachmentText.add(block)
+  return block
+}
+/** A text block Meridian rendered in place of a client attachment. */
+export function isAgAttachmentText(block: AgBlock): boolean {
+  return attachmentText.has(block)
+}
+/** A synthetic [system] steering block converted from a client role:"system" message. */
+export function isSyntheticSteering(block: AgBlock): boolean {
+  return syntheticSteering.has(block)
+}
+/** Nonblank user-typed text: neither synthetic steering nor text rendered in place of an attachment. */
+export function isTypedUserText(block: AgBlock): block is Extract<AgBlock, { type: "text" }> {
+  return block.type === "text" && block.text.trim() !== "" && !syntheticSteering.has(block) && !attachmentText.has(block)
+}
 /** The newest user message with typed text: the client's current request. */
-function latestTypedRequest(messages: AgMessage[]): number {
-  for (let at = messages.length - 1; at >= 0; at--) {
-    const { role, content } = messages[at]!
-    if (role === "user" && (typeof content === "string" ? content.trim() : content.some(b => b.type === "text" && b.text.trim() && !syntheticSteering.has(b)))) return at
-  }
-  return -1
+export function latestTypedRequest(messages: AgMessage[]): number {
+  return messages.findLastIndex(message => message.role === "user" && blocks(message).some(isTypedUserText))
 }
 /** Text with its middle replaced by a marker, or undefined when that would not make it shorter. */
 function omitMiddle(text: string, keep: number, min: number): string | undefined {
@@ -403,10 +512,10 @@ function omitDeep(value: unknown, cut: (text: string) => string | undefined): un
   if (value && typeof value === "object") { const entries = Object.entries(value).map(([key, item]) => [key, omitDeep(item, cut)] as const); return entries.some(([key, item]) => item !== (value as Record<string, unknown>)[key]) ? Object.fromEntries(entries) : value }
   return value
 }
-type OmitKind = "result" | "use" | "text"
+export type AgOmitKind = "result" | "use" | "text"
 type Loose = { type?: string; text?: string; content?: unknown; input?: Record<string, unknown> }
 /** One message with one kind of content shrunk (tool results, tool_use arguments or text); the same object when nothing qualified. */
-function omitIn(message: AgMessage, kind: OmitKind, keep: number, min: number, protectSteering = false): AgMessage {
+export function omitAgMessage(message: AgMessage, kind: AgOmitKind, keep: number, min: number, protectSteering = false): AgMessage {
   const cut = (text: string) => omitMiddle(text, keep, min)
   const text = (b: Loose): Loose => { const t = typeof b.text === "string" ? cut(b.text) : undefined; return t === undefined ? b : { ...b, text: t } }
   if (typeof message.content === "string") { const t = kind === "text" ? cut(message.content) : undefined; return t === undefined ? message : { ...message, content: t } }
@@ -446,13 +555,13 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
   let excess = Buffer.byteLength(full) - limit + Buffer.byteLength(AG_OMIT_NOTE) + 2
   const render = () => renderAgPrompt({ ...request, messages }, nativeTools, { omitted: true }) + suffix
   const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i)
-  const phases: Array<{ at: number[]; kinds: readonly OmitKind[]; passes: readonly (readonly [number, number])[] }> = [
+  const phases: Array<{ at: number[]; kinds: readonly AgOmitKind[]; passes: readonly (readonly [number, number])[] }> = [
     { at: range(0, current), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },
     { at: range(current + 1, messages.length).filter(at => !newest.has(at)), kinds: ["result", "use", "text"], passes: [[300, 2000], [0, 200]] },
     { at: [...newest].sort((a, b) => a - b), kinds: ["result", "use"], passes: [[4000, 10000], [1000, 2500]] },
   ]
   for (const { at, kinds, passes } of phases) for (const [keep, min] of passes) for (const kind of kinds) for (const i of at) {
-    const next = omitIn(messages[i]!, kind, keep, min, i > current)
+    const next = omitAgMessage(messages[i]!, kind, keep, min, i > current)
     if (next === messages[i]) continue
     if (!changed) { messages = [...messages]; changed = true }
     excess -= size(messages[i]!) - size(next)
@@ -470,7 +579,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
 export type AgEvent =
   | { kind: "text"; text: string }
   | { kind: "tool"; call: AgCall }
-  | { kind: "usage"; input: number; output: number; cache: number }
+  | { kind: "usage"; input: number; output: number; cache: number; parent: boolean }
   | { kind: "end" }
   | { kind: "error"; error: Error }
 

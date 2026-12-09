@@ -32,6 +32,12 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   request. Bodies are adapted only where the Codex backend requires it; the
   response streams back byte for byte. A GPT model is never answered by Claude
   (`/v1/messages` returns 404 when ChatGPT is configured).
+- **Normalize the observed Responses stream label.** ChatGPT has sent
+  successful Responses streams with no media type or as `text/plain; charset=UTF-8`.
+  Label those bodies `text/event-stream` before inspecting them for seat failover,
+  reasoning-summary filtering or output budget enforcement. Other media
+  types, unsuccessful responses, and Images replies keep their existing
+  handling.
 - **Exactly one program refreshes a seat.** ChatGPT refresh tokens are
   single-use: exchanging one invalidates every other copy and breaks the account
   (`refresh_token_reused`). Hence:

@@ -623,7 +623,7 @@ describe("header active-profile chip", () => {
       setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => undefined,
     })
     await new Promise(resolve => setTimeout(resolve, 0))
-    return byId("mhProfile")
+    return { chip: byId("mhProfile"), routing: byId("mhRouting") }
   }
 
   const claude = (id: string, isActive: boolean) => ({ id, type: "claude-max", isActive })
@@ -631,30 +631,52 @@ describe("header active-profile chip", () => {
   const follow = { url: "http://127.0.0.1:3456", activeProfile: "work", stale: false }
 
   test("names the active profile of each provider, and only those", async () => {
-    const chip = await chipFor({ profiles: [claude("work", true), claude("spare", false), seat("oferty-c487c4", true), seat("damian-989a40", false)], follow: null })
+    const { chip, routing } = await chipFor({ profiles: [claude("work", true), claude("spare", false), seat("oferty-c487c4", true), seat("damian-989a40", false)], follow: null })
     expect(chip.innerHTML).toBe('<span class="mh-profile-name">work</span> <span class="mh-profile-type">claude-max</span> \u00b7 <span class="mh-profile-name">oferty-c487c4</span> <span class="mh-profile-type">chatgpt</span>')
     expect(chip.title).toBe("Active profiles, one per provider — switch from the home page — work, oferty-c487c4")
     expect(chip.classes.has("visible")).toBe(true)
     expect(chip.classes.has("following")).toBe(false)
+    expect(routing.classes.has("visible")).toBe(false)
   })
 
   test("a ChatGPT-only instance shows its active seat", async () => {
-    const chip = await chipFor({ profiles: [seat("oferty-c487c4", false), seat("enriquetrevino1011-e1dde4", true)], follow: null })
+    const { chip, routing } = await chipFor({ routing: "priority", profiles: [seat("oferty-c487c4", false), seat("enriquetrevino1011-e1dde4", true)], follow: null })
     expect(chip.innerHTML).toBe('<span class="mh-profile-name">enriquetrevino1011-e1dde4</span> <span class="mh-profile-type">chatgpt</span>')
     expect(chip.title).toBe("Active profile — switch from the home page — enriquetrevino1011-e1dde4")
+    expect(routing.classes.has("visible")).toBe(false)
   })
 
   test("follow mode labels the Claude profile it follows, never the seat beside it", async () => {
-    const chip = await chipFor({ profiles: [claude("work", true), seat("oferty-c487c4", true)], follow })
+    const { chip } = await chipFor({ profiles: [claude("work", true), seat("oferty-c487c4", true)], follow })
     expect(chip.innerHTML).toBe('<span class="mh-profile-name">work</span> <span class="mh-profile-type">claude-max</span> <span class="mh-profile-follow">following</span> \u00b7 <span class="mh-profile-name">oferty-c487c4</span> <span class="mh-profile-type">chatgpt</span>')
     expect(chip.classes.has("following")).toBe(true)
     expect(chip.title).toContain("Switching here is refused; switch on the followed instance. The ChatGPT seat beside it is not followed and switches from the home page.")
   })
 
   test("follow mode says nothing about following when only a seat is active", async () => {
-    const chip = await chipFor({ profiles: [claude("work", false), seat("oferty-c487c4", true)], follow })
+    const { chip } = await chipFor({ profiles: [claude("work", false), seat("oferty-c487c4", true)], follow })
     expect(chip.innerHTML).toBe('<span class="mh-profile-name">oferty-c487c4</span> <span class="mh-profile-type">chatgpt</span>')
     expect(chip.classes.has("following")).toBe(false)
     expect(chip.title).toBe("Active profile — switch from the home page — oferty-c487c4")
+  })
+
+  test.each([
+    { mode: "priority", label: "Priority routing" },
+    { mode: "sticky", label: "Sticky routing" },
+  ])("$mode shows the Claude routing mode beside an independent ChatGPT seat", async ({ mode, label }) => {
+    const { chip, routing } = await chipFor({ routing: mode, profiles: [claude("work", true), seat("gpt-seat", true)] })
+    expect(routing.textContent).toBe(label)
+    expect(routing.classes.has("visible")).toBe(true)
+    expect(profileBarHtml).toContain('id="mhRouting" href="/settings#routing-card"')
+    expect(chip.innerHTML).not.toContain("work")
+    expect(chip.innerHTML).toContain("gpt-seat")
+  })
+
+  test("active+priority shows the fallback mode and its preferred profile", async () => {
+    const { chip, routing } = await chipFor({ routing: "active+priority", profiles: [claude("work", true)] })
+    expect(routing.textContent).toBe("Active + priority")
+    expect(routing.classes.has("visible")).toBe(true)
+    expect(chip.innerHTML).toContain("work")
+    expect(chip.title).toContain("Preferred Claude profile")
   })
 })

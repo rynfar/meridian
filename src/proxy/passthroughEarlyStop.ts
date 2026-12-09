@@ -387,6 +387,29 @@ export function coalesceCompleteToolResultContinuation(
   return [{ role: "user", content }]
 }
 
+/** Rewind to a tool call when the immediately following saved result has no SDK UUID. */
+export function toolResultUndo(
+  messages: Array<{ role: string; content: unknown }>,
+  prefixOverlap: number,
+  storedUuids: readonly (string | null)[] | undefined,
+): { rollbackUuid: string; delta: Array<{ role: "user"; content: unknown[] }> } | undefined {
+  const resultIndex = prefixOverlap - 1
+  const checkpoint = messages[resultIndex - 1]
+  const rollbackUuid = storedUuids?.[resultIndex - 1]
+  if (!rollbackUuid || checkpoint?.role !== "assistant" || !Array.isArray(checkpoint.content)) return undefined
+  const retainedResult = messages[resultIndex]
+  if (retainedResult?.role !== "user") return undefined
+  const ids = checkpoint.content.flatMap((block: unknown) => {
+    const candidate = block as { type?: unknown; id?: unknown } | null | undefined
+    return candidate?.type === "tool_use" && typeof candidate.id === "string" && candidate.id ? [candidate.id] : []
+  })
+  // The last retained message must settle the checkpoint itself. A new tool
+  // result in the replacement cannot fill a missing slot in the saved batch.
+  if (!findCompleteToolResultCheckpoint([checkpoint, retainedResult], ids)) return undefined
+  const delta = coalesceCompleteToolResultContinuation(messages.slice(resultIndex), ids)
+  return delta ? { rollbackUuid, delta } : undefined
+}
+
 /**
  * The delta settles the checkpoint batch in its first user message, but the
  * history then moved on past it: an assistant turn follows. A stream cut off

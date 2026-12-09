@@ -172,6 +172,13 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `claude auth status` and contributes nothing to duplicate detection, so a
   profile re-logged into another account with `claude login` is never flagged
   from its previous account's record.
+- **A failed check leaves Claude login unverified.** `meridian profile list`
+  distinguishes subprocess and provider failures from an explicit logout.
+  Claude Code can exit 1 with valid `loggedIn: false` JSON. The background
+  cache accepts that answer when neither output stream reports a provider
+  connection failure. On failure it retains the prior status and retries with
+  the existing backoff. An unexplained missing quota observation is an upstream
+  error. A confirmed missing credential stays `no_token`.
 - **Login history is Meridian's own record, per credential.**
   `auth-lifecycle.json` beside settings (Claude Code owns and wipes the
   credential file) keeps, keyed by the credential store's `refreshKey`: when

@@ -35,7 +35,7 @@ External plugins depend on these interfaces. **Changes require project owner app
 | Authenticated `GET` / `PUT /settings/api/transcripts`; `transcriptRetentionDays` setting and `MERIDIAN_TRANSCRIPT_RETENTION_DAYS` | `transcriptRetentionSettings.ts`, `transcriptRetention.ts`, `query.ts` | Owner-approved 2026-10-27 (#1261). Opt-in, default off: unset passes no `cleanupPeriodDays`, so request children get exactly the pre-#1261 settings. 1-3650 passes that period to Claude Code's own cleanup in request children (never `0`); PUT accepts 1-3650, or `0`/`null` to turn it off; env `0` pins off. GET/PUT answer `{saved,effective{days,source},envOverride,envSources{transcriptRetentionDays},default,limits}` with `Cache-Control: no-store`; same-origin browser writes (403 otherwise). Owner-approved 2026-11-20 (#1551): with retention on, a Meridian-owned idle sweep runs Claude Code's cleanup in idle config roots every `MERIDIAN_TRANSCRIPT_SWEEP_INTERVAL_MS` (default 3 h, `0` off), none under `MERIDIAN_FOLLOW_ACTIVE`. No `ProxyServer`/`ProxyInstance` member; [behavior](../../docs/configuration.md#transcript-retention) |
 | `POST /v1/sessions/:key/cache-beat`; `cacheKeepalive` setting value `"client"` and `MERIDIAN_CACHE_KEEPALIVE=client`; `MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS` | `server.ts`, `cacheKeepalive.ts`, `settings.ts` | Owner-approved 2026-11-19 (#1518). Operator-chosen client mode: Meridian tracks keepalive-eligible sessions but beats only when a client asks. Answers `{session,outcome}` with `reached`, `retry`, `busy`, `stop`, `early`, `expired`, `untracked` or `disabled` (any mode other than `client`). Same per-period cap as automatic mode (default 3, `MAX_BEATS` at least 1), at least 20 minutes after the latest turn or beat, and the retry backoff after a failed beat. The session key must match exactly; [behavior](../../docs/configuration.md#client-requested-beats) |
 | `GET /build-status` | `buildRuntime.ts` | Local/dev runtime versus disk provenance (#1170); optional API-key protection, npm returns 404 |
-| `POST /v1/messages` request/response format | `server.ts` | All agents (Anthropic API contract) |
+| `POST /v1/messages` request/response format | `server.ts`, `backends/antigravity.ts` | All agents (Anthropic API contract; Antigravity deviates on multi-call `usage`, see below) |
 | `GET /v1/usage/quota/all` `bankedResets`; `POST /v1/usage/quota/reset` | `server.ts`, `oauthUsage.ts` | Owner-approved 2026-10-26 (#1429). Inventory: per profile `bankedResets{eligible,nextGrantId,ineligibleReason,grants[{id,resetsLeft,expiresAt,startsAt,paused,usableNow}]}` (epoch ms, unreadable values `null`; `null` block when unavailable or not OAuth). Redemption is explicit-only, never automatic or retried: body `{profile,grantId,requestId}` (all required, strict), API-key auth, same-origin browser writes, `Cache-Control: no-store`. 200 returns the IDs plus `result,reason,resetsLeft,cleared,weeklyResetsAt,cooldownUntil,replayed`; failures return `{code,error,indeterminate}`, plus `replayed` on every failure from a redemption attempt (validation, not-found, origin and 409 responses omit it; `replayed: true` only for a remembered outcome) with codes `invalid_request`, `profile_not_found`, `not_oauth`, `forbidden_origin`, `no_token`, `no_organization`, `upstream_auth`, `rate_limited`, `upstream_error`, `reset_indeterminate`, `invalid_response`, 409 `reset_in_progress` (another redemption for the profile in flight, nothing sent), 409 `request_id_conflict` (same requestId, different grantId). `indeterminate: true` means the grant may have been spent. Dispatched outcomes, uncertain ones included, are remembered per (profile, requestId) for 15 min (256 max) and replayed with `replayed: true` without an upstream call. Behavior corrections: inferred/mislabelled token profiles report type `oauth-token` / `not_oauth` on quota routes, and `/v1/usage/quota` returns `oauth: null` for non-`claude-max` targets; [contract](../../MONITORING.md#redeeming-a-banked-reset) |
 | `GET /v1/usage/quota/all` per-grant scope metadata | `oauthResetGrants.ts`, `oauthUsage.ts` | Additive inventory fields: `kind` (`full`, `fable` or `unknown`), `providerType` (raw `type`), `clears` (provider window IDs), `givesBackWeekly` (raw flag), `description` (raw `label`) and `percentUsed` (per-window numbers in 0..100, not ratios). Provider fields are omitted when absent or unreadable; older followed instances may omit all six fields. See [banked reset scope](../../src/proxy/profiles-routing.spec.md#banked-reset-scope). Redemption and eligibility are unchanged. |
 | `GET /v1/usage/quota/all` and `GET /v1/usage/quota` `extraUsage` amounts | `oauthUsage.ts`, `followUsage.ts`, `server.ts` | **Awaiting owner approval.** `monthlyLimit` and `usedCredits` are major units of `currency` (dollars for USD), converted from Anthropic's minor units; the added `exponent` (decimal places applied, normally 2) marks the converted shape, so a consumer that finds no `exponent` is reading an older Meridian that served cents. `usedCredits` may exceed `monthlyLimit`. |
@@ -111,11 +111,20 @@ contracts. Persistence is opt-in and bounded; background jobs are not restart
 resumable. `AntigravityPlugin` request results are revalidated and response/telemetry
 observers cannot mutate saved responses. Owner authorization is tracked in #1073.
 
-`antigravity.adaptThinkingBudgets` (environment
-`MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1`) explicitly enables approximate mapping
-of Anthropic numeric thinking budgets to Gemini effort variants. Response headers
-and health expose adaptation; effective model IDs appear in responses and telemetry.
-Strict rejection remains the default; this does not provide native token limits.
+`antigravity.adaptThinkingBudgets` (default `false`; opt in via `true` or
+`MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1`) enables approximate mapping of
+Anthropic numeric thinking budgets to the closest discovered Gemini effort
+variant (preferring `-high` over `-low` when `-medium` is absent). Without
+enabled numeric thinking, explicit `-low`/`-medium`/`-high`/`-xhigh` suffixes in the
+requested Gemini model remain authoritative over `output_config.effort` and set
+effective effort to the suffix; for unsuffixed Gemini models, explicit effort
+levels (`minimal` -> `low`, `xhigh`/`max` -> discovered `-xhigh` or `-high`) map and select the
+closest discovered Gemini effort variant even when numeric budget adaptation is
+off. Responses emit `x-meridian-thinking-budgets: approximate-effort` only when
+numeric budget adaptation occurred, and `x-meridian-effective-model` /
+`x-meridian-effective-effort` only when model or effort adaptation occurred;
+health exposes `thinkingBudgets`, and effective model IDs appear in responses
+and telemetry. This does not provide native token limits.
 
 Antigravity token counts are planning estimates. `estimation.method` now
 identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
@@ -182,6 +191,29 @@ unresolved guard. This is not active-process restoration or client-tool executio
 journaling. Failed official read-only probes impose a five-second readiness
 cooldown with HTTP 503 and Retry-After. Both changes are within #1073's recovery
 and failure-handling scope.
+
+On Antigravity, top-level response `usage` (JSON, SSE `message_delta`,
+`onResponse` observers, saved-answer replay, and OpenAI Chat Completions /
+Responses translations) reports the `input_tokens`, `cache_read_input_tokens`,
+and `output_tokens` of the latest parent `agent_response` model call consumed by
+that response (`cache_creation_input_tokens` is always `0`), deliberately
+departing from Anthropic's summed-iterations convention so context-reading
+clients do not double-count multi-call turns. Child `tool`/`subagent` usage
+frames do not overwrite response `usage`. Within a turn, a response that consumes
+no new parent model call (such as a separately delivered queued tool call)
+repeats the current turn's latest parent call; a new warm turn resets this state
+and reports zeros if no parent call reports in that turn. `/telemetry/*`,
+`onTelemetry`, and totals still sum every emitted model-call usage frame consumed
+by the request plus emitted history priming (#1652).
+
+Streaming Antigravity Messages responses (and foreground OpenAI translations)
+hold committing HTTP `200 text/event-stream` until the first validated
+deliverable output or `MERIDIAN_AGY_STREAM_HOLD_MS` (default `45000`, capped at
+`90000`, `0` disables; invalid or whitespace-only values fall back to default) so
+pre-output failures return real HTTP status codes and `Retry-After` instead of
+`200` + SSE `event: error`. Usage events, discarded forced-tool text, and
+pre-validation errors never commit the stream; failures after commit or hold
+timeout continue to emit SSE `event: error` (#1073).
 
 The owner approved #1281's corrected full reachability contract on 2026-10-05.
 Claude/combined health adds aggregate `upstream.claude` observations without raw
