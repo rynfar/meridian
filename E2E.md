@@ -12,7 +12,7 @@ Review all state-root isolation before starting; never target a managed service.
 
 ## Zed adapter
 
-Real SDK/model gate for `adapters/zed.ts`: detection by the `Zed/` User-Agent, session identity from `prompt_cache_key`, a streamed tool call forwarded to the client and its `tool` message fed back into the resumed session, the neutral SDK working directory under the config dir, and a title one-shot (same thread id, no agent system prompt) that runs in its own session without disturbing the thread's.
+Real SDK/model gate for `adapters/zed.ts`: detection by the `Zed/` User-Agent, session identity from `prompt_cache_key`, a streamed tool call forwarded to the client and its `tool` message fed back into the resumed session, the neutral SDK working directory under the config dir, a title one-shot (same thread id, no agent system prompt) that runs in its own session without disturbing the thread's, a fourth tool round (with opt-in `MERIDIAN_MAX_TOOL_RESULT_PCT=5` and `MERIDIAN_TOOL_RESULT_NOTE=1`) whose ~300 KB `tool` message is withheld with `x-meridian-tool-results-withheld*` headers on a warm continuation (accepting either a narrowed `terminal` retry whose command differs from `cat build.log` — prose-free when silent, or prefixed with the opt-in `[meridian] Withheld …` note when narrated — followed by a cached narrowed-result completion, or a direct prose answer carrying the opt-in note), and a fifth tool-free prose turn deterministically verifying the opt-in `[meridian] Withheld …` note and out-of-band headers.
 
 ```bash
 npm run build && node scripts/e2e-zed-client.mjs          # dist/, under node

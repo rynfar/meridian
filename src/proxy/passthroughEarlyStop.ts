@@ -387,12 +387,17 @@ export function coalesceCompleteToolResultContinuation(
   return [{ role: "user", content }]
 }
 
-/** Rewind to a tool call when the immediately following saved result has no SDK UUID. */
-export function toolResultUndo(
+/** Rewind to a tool call when the immediately following saved result has no SDK UUID (preserving raw delta and expected batch IDs). */
+export function toolResultUndoPlan(
   messages: Array<{ role: string; content: unknown }>,
   prefixOverlap: number,
   storedUuids: readonly (string | null)[] | undefined,
-): { rollbackUuid: string; delta: Array<{ role: "user"; content: unknown[] }> } | undefined {
+): {
+  rollbackUuid: string
+  delta: Array<{ role: "user"; content: unknown[] }>
+  rawDelta: Array<{ role: string; content: unknown }>
+  expectedIds: string[]
+} | undefined {
   const resultIndex = prefixOverlap - 1
   const checkpoint = messages[resultIndex - 1]
   const rollbackUuid = storedUuids?.[resultIndex - 1]
@@ -406,8 +411,19 @@ export function toolResultUndo(
   // The last retained message must settle the checkpoint itself. A new tool
   // result in the replacement cannot fill a missing slot in the saved batch.
   if (!findCompleteToolResultCheckpoint([checkpoint, retainedResult], ids)) return undefined
-  const delta = coalesceCompleteToolResultContinuation(messages.slice(resultIndex), ids)
-  return delta ? { rollbackUuid, delta } : undefined
+  const rawDelta = messages.slice(resultIndex)
+  const delta = coalesceCompleteToolResultContinuation(rawDelta, ids)
+  return delta ? { rollbackUuid, delta, rawDelta, expectedIds: ids } : undefined
+}
+
+/** Rewind to a tool call when the immediately following saved result has no SDK UUID. */
+export function toolResultUndo(
+  messages: Array<{ role: string; content: unknown }>,
+  prefixOverlap: number,
+  storedUuids: readonly (string | null)[] | undefined,
+): { rollbackUuid: string; delta: Array<{ role: "user"; content: unknown[] }> } | undefined {
+  const plan = toolResultUndoPlan(messages, prefixOverlap, storedUuids)
+  return plan ? { rollbackUuid: plan.rollbackUuid, delta: plan.delta } : undefined
 }
 
 /**

@@ -66,6 +66,11 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_PRICING_CONFIG` | `CLAUDE_PROXY_PRICING_CONFIG` | `~/.config/meridian/model-pricing.json` | Path to the model pricing overrides file used by cost estimation |
 | `MERIDIAN_PROFILES` | — | unset | JSON array of profile configs (overrides disk discovery). See [Multi-Profile Support](profiles.md). |
 | `MERIDIAN_DEFER_TOOL_THRESHOLD` | — | `15` | Number of tools before non-core tools are deferred via ToolSearch. A client that marks any tool `defer_loading: true` manages deferral itself and is never auto-deferred. Set to `0` to disable. |
+| `MERIDIAN_MAX_TOOL_RESULT_PCT` | — | unset (off) | **Opt-in.** Largest client tool result passed to the model, as a percentage of the model's context window (tokens estimated at 2 bytes each: e.g. `5` sets 100 KB on a 1M window, 20 KB on 200k). Counts text, non-text/media blocks, and emitted notices. `0` disables. See [Oversized tool results](#oversized-tool-results). |
+| `MERIDIAN_MAX_TURN_RESULTS_PCT` | — | unset (off) | **Opt-in.** Same, as a strict per-turn byte cap across all results and notices in one turn (applied independently per turn so fresh replays match live history). `0` disables. |
+| `MERIDIAN_MAX_TOOL_RESULT_BYTES` | — | unset | **Opt-in.** Absolute per-result limit in bytes; overrides `MERIDIAN_MAX_TOOL_RESULT_PCT`. `0` disables. |
+| `MERIDIAN_TOOL_RESULT_NOTE` | — | unset (off) | Set to `1` (or `true`) to also prepend a one-line `[meridian] Withheld …` note into the first real assistant text block for live-turn cuts. Disabled by default; out-of-band `x-meridian-tool-results-withheld*` headers are always emitted instead. |
+| `MERIDIAN_NO_TOOL_RESULT_NOTE` | — | unset | Set to `1` (or `true`) as a kill-switch to suppress `[meridian] Withheld …` notes even if `MERIDIAN_TOOL_RESULT_NOTE=1` is set. Out-of-band headers, model notices, and logs stay. |
 | `MERIDIAN_TELEMETRY_PERSIST` | `CLAUDE_PROXY_TELEMETRY_PERSIST` | unset | Enable SQLite telemetry persistence. Data survives proxy restarts. |
 | `MERIDIAN_TELEMETRY_DB` | `CLAUDE_PROXY_TELEMETRY_DB` | `~/.config/meridian/telemetry.db` | SQLite database path (when persistence is enabled) |
 | `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `7` | Days to retain telemetry data before cleanup |
@@ -1871,6 +1876,14 @@ A lifted budget still stops at the tool boundary. Deferred tools and an advisor 
 > safe precisely because nothing had reached the client yet. An explicit
 > `MERIDIAN_PASSTHROUGH_MAX_TURNS` suppresses the reissue too: the budget is
 > then the operator's, and a second identical attempt would only spend a turn.
+
+### Oversized tool results
+
+A client that runs its own tools sends every result back verbatim, and some tools have no ceiling of their own: Zed's `grep` paginates by match count, not size, so a few matches on a file with multi-megabyte lines come back as one multi-megabyte result. Observed live: a 3.8 MB `grep` result landed on a 176k-token thread and every retry failed with `Prompt is too long`, because the client resends its history on each turn — the replay budget can drop earlier history, but never the live turn that carries the result.
+
+Tool-result limits are **opt-in and disabled by default** (unset leaves all client results unchanged). When configured via `MERIDIAN_MAX_TOOL_RESULT_PCT` (e.g. `5` -> 100 KB on a 1M window, 20 KB on 200k at 2 bytes/token), `MERIDIAN_MAX_TURN_RESULTS_PCT` (e.g. `20` for a turn total), or `MERIDIAN_MAX_TOOL_RESULT_BYTES` (absolute per-result bytes, overriding `MERIDIAN_MAX_TOOL_RESULT_PCT`; `0` in any disables), Meridian bounds each client `tool_result` before it reaches the model on both resumed continuations and fresh replays. Size accounting counts text, non-text/media blocks (such as images), and emitted notices, and replaces the entire withheld `tool_result.content` with a UTF-8/code-point-safe `[Tool result withheld by the proxy]` `is_error` notice bounded within the remaining allowance (including a sample of at most 2 KB when budget permits). Every turn is bounded independently so a fresh replay reproduces live cuts without withholding later turns; the model treats the call as failed and narrows it while the client retains its full original output.
+
+Every cut is logged as `tool_result_withheld` in `/telemetry/logs` and `session.tool_result_withheld` in structured logs, and responses carry out-of-band `x-meridian-tool-results-withheld`, `x-meridian-tool-results-withheld-live`, and `x-meridian-tool-results-withheld-tools` headers on `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` without altering assistant prose. Set `MERIDIAN_TOOL_RESULT_NOTE=1` to also prepend a one-line `[meridian] Withheld …` note into the first real assistant text block of a live-cut turn; structured output, auxiliary/keyless one-shots (such as Zed title requests), tool-only turns, empty/silent turns, and `MERIDIAN_NO_TOOL_RESULT_NOTE=1` always suppress the inline note.
 
 ### Silent turns
 
