@@ -221,14 +221,15 @@ export function allForwardedCallsResolved(tracker: EarlyStopTracker): boolean {
  */
 export interface CompleteToolResultContinuationOptions {
   /**
-   * NOTE: agent-specific (claude-code, pi, opencode) — with its
+   * NOTE: agent-specific (claude-code, pi, opencode, passthrough) — with its
    * `mid-conversation-system` feature on (beta
    * `mid-conversation-system-2026-04-07`; seen on 2.1.259 and 2.1.261),
    * claude-cli ends a tool-result delta with one trailing `system` reminder
    * turn; Oh My Pi upgrades developer-origin notes to the same turn, and
    * OpenCode 2 (seen on 2.0.21) sends instruction updates (a changed
    * AGENTS.md, a date rollover, an MCP or skill catalog change) the same way
-   * on models with native system updates. The Messages contract has no system
+   * on models with native system updates. LiteLLM can relay this shape from
+   * a client-owned tool loop. The Messages contract has no system
    * role, so the turn is admitted only here, only as the final message, only
    * behind a single echo of the complete expected ID set, and is delivered as
    * unprivileged user text after the results — never as an SDK system prompt.
@@ -384,6 +385,29 @@ export function coalesceCompleteToolResultContinuation(
   // Reminder last, as on the wire.
   if (systemTextBlocks.length > 0) content.push(...systemTextBlocks)
   return [{ role: "user", content }]
+}
+
+/** Rewind to a tool call when the immediately following saved result has no SDK UUID. */
+export function toolResultUndo(
+  messages: Array<{ role: string; content: unknown }>,
+  prefixOverlap: number,
+  storedUuids: readonly (string | null)[] | undefined,
+): { rollbackUuid: string; delta: Array<{ role: "user"; content: unknown[] }> } | undefined {
+  const resultIndex = prefixOverlap - 1
+  const checkpoint = messages[resultIndex - 1]
+  const rollbackUuid = storedUuids?.[resultIndex - 1]
+  if (!rollbackUuid || checkpoint?.role !== "assistant" || !Array.isArray(checkpoint.content)) return undefined
+  const retainedResult = messages[resultIndex]
+  if (retainedResult?.role !== "user") return undefined
+  const ids = checkpoint.content.flatMap((block: unknown) => {
+    const candidate = block as { type?: unknown; id?: unknown } | null | undefined
+    return candidate?.type === "tool_use" && typeof candidate.id === "string" && candidate.id ? [candidate.id] : []
+  })
+  // The last retained message must settle the checkpoint itself. A new tool
+  // result in the replacement cannot fill a missing slot in the saved batch.
+  if (!findCompleteToolResultCheckpoint([checkpoint, retainedResult], ids)) return undefined
+  const delta = coalesceCompleteToolResultContinuation(messages.slice(resultIndex), ids)
+  return delta ? { rollbackUuid, delta } : undefined
 }
 
 /**

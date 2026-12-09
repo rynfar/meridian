@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 // Deterministic official-CLI protocol fixture. Never contacts a model service.
 const { spawnSync } = require('node:child_process')
-const { readFileSync } = require('node:fs')
+const { readFileSync, appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n')
+let contextFrameIndex
+const emit = value => {
+  if (contextFrameIndex !== undefined && value.step_update) {
+    value = { ...value, step_update: { step_index: contextFrameIndex + 1, ...value.step_update } }
+  }
+  process.stdout.write(JSON.stringify(value) + '\n')
+}
 const nativePrompts = []
 async function main(inputPrompt) {
   if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.13')
@@ -11,6 +17,52 @@ async function main(inputPrompt) {
   let prompt = args[args.indexOf('-p') + 1]
   if (inputPrompt !== undefined) prompt = inputPrompt
   nativePrompts.push(prompt)
+  if (inputPrompt !== undefined && process.env.AGY_FIXTURE_CONTEXT_LOG) {
+    contextFrameIndex = (nativePrompts.length - 1) * 2
+    const primingMode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
+    const skipMarker = primingMode === 'no-marker' ||
+      (primingMode === 'live-input-tool-no-marker' && prompt.startsWith('Request loading step.'))
+    if (!skipMarker) {
+      emit({ event: 'step_update', step_update: { step_type: 'user_input', step_index: contextFrameIndex } })
+    }
+    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt }) + '\n')
+    if (/^(History|Contract|Request) loading step\./.test(prompt)) {
+      const result = spawnSync(process.execPath, ['policy.cjs'], {
+        input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
+        encoding: 'utf8',
+      })
+      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('History loading allowed a client tool')
+      const mode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
+      if (mode === 'tool-frame') {
+        emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'lookup' } })
+      }
+      // agy 1.5.13 lets the model attempt a tool on a live request part; the hook denies it and the result lists the denial.
+      const deniedEarly = (mode === 'live-input-tool' || mode === 'live-input-tool-no-marker') && /^(Contract|Request) loading step\./.test(prompt)
+      if (deniedEarly) emit({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'call_mcp_tool', state: 'ACTIVE' } })
+      if (mode === 'rpc') {
+        const config = JSON.parse(readFileSync('.agents/mcp_config.json', 'utf8'))
+        const response = await fetch(config.mcpServers.meridian_client.serverUrl, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 770, method: 'tools/call', params: { name: 'lookup', arguments: { key: 'priming' } } }),
+        })
+        const reply = await response.json()
+        if (!reply.error?.message.includes('disabled during Antigravity history loading')) {
+          throw new Error('Priming MCP dispatch was not denied')
+        }
+      }
+      if (mode !== 'silent') emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'PRIMING_ACK' } })
+      emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 1, cache_read_tokens: Number(process.env.AGY_FIXTURE_PRIMING_CACHE || 0) } } })
+      return emit({ event: 'result', result: { status: 'SUCCESS', ...(deniedEarly ? { denied_actions: [{ action: 'call_mcp_tool' }] } : {}) } })
+    }
+    if (prompt.startsWith('The earlier input steps')) {
+      emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'STALE_ACK', step_index: contextFrameIndex - 1 } })
+      const policy = spawnSync(process.execPath, ['policy.cjs'], {
+        input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
+        encoding: 'utf8',
+      })
+      if (JSON.parse(policy.stdout).decision !== 'allow') throw new Error('Final input did not restore client tool policy')
+    }
+  }
   if (prompt === '/config' && process.env.AGY_FIXTURE_CONFIG_EXIT) return process.exit(2)
   if (prompt === '/config') return emit({ conversation_id: '', status: 'SUCCESS', duration_seconds: 0, num_turns: 0, response: 'customModelsConfig\t' + (process.env.AGY_FIXTURE_CUSTOM ? '{"fixture":{}}' : '') + '\nmodelProvider\t' + (process.env.AGY_FIXTURE_API ? 'gemini' : '') + '\nuseG1Credits\tfalse' })
   if (prompt === '/usage') return emit({command:{data:{groups:[{name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:0.75,reset_time:'2099-01-01T00:00:00Z'}]}]}}})
@@ -29,13 +81,30 @@ async function main(inputPrompt) {
   if (prompt.includes('IMAGE_PROBE')) {
     const paths = JSON.parse(readFileSync('attachment-paths.json', 'utf8'))
     if (paths.length !== 1 || !prompt.includes(paths[0]) || prompt.includes('iVBORw0KGgo')) throw new Error('Image reference missing or bytes leaked')
+    // agy 1.5 exposes the viewer as read_file({Path}); older builds used view_file({AbsolutePath}).
     for (const [path, decision] of [[paths[0], 'allow'], ['/etc/passwd', 'deny'], [paths[0] + '/../policy.cjs', 'deny']]) {
-      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall: { name: 'view_file', args: { AbsolutePath: path } } }), encoding: 'utf8' })
-      if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch')
+      for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+        const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+        if (JSON.parse(result.stdout).decision !== decision) throw new Error('Image policy mismatch: ' + toolCall.name)
+      }
+    }
+    // The parameter names stay tool-specific: an attachment path under the other tool's key is not accepted.
+    for (const toolCall of [{ name: 'read_file', args: { AbsolutePath: paths[0] } }, { name: 'view_file', args: { Path: paths[0] } }]) {
+      const result = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+      if (JSON.parse(result.stdout).decision !== 'deny') throw new Error('Image policy accepted a mismatched argument: ' + toolCall.name)
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
-  emit({ event: 'init' })
+  emit({ event: 'init', ...(prompt.includes('INIT_CID') ? { conversation_id: 'parent-conv' } : {}) })
+  if (prompt.includes('USAGE_THEN_RATE_LIMIT')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 50, output_tokens: 0, cache_read_tokens: 0 } } })
+    return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
+  }
+  if (prompt.includes('SLOW_RATE_LIMIT')) {
+    await new Promise(resolve => setTimeout(resolve, 120))
+    return emit({ event: 'result', result: { status: 'ERROR', error: 'Quota exhausted; retry in 45 seconds' } })
+  }
+  if (prompt.includes('EMPTY_SUCCESS')) return emit({ event: 'result', result: { status: 'SUCCESS' } })
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
@@ -46,10 +115,12 @@ async function main(inputPrompt) {
   const rpc = async (method, params, retryId) => {
     const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: retryId ?? ++nextId, method, params }) })
     const value = await response.json()
+    if (process.env.AGY_FIXTURE_MCP_LOG && method === 'tools/call') appendFileSync(process.env.AGY_FIXTURE_MCP_LOG, JSON.stringify(value.error ? { error: value.error.message } : { result: true }) + '\n')
     if (value.error) throw new Error(value.error.message)
     return value.result
   }
   const { tools } = await rpc('tools/list')
+  if (prompt.includes('MODEL_DELAY')) await new Promise(resolve => setTimeout(resolve, 3100))
   if (prompt.includes('CLIENT_LEDGER_BOUNDARY')) {
     for (let at = 0; at < 2; at++) {
       try {
@@ -144,32 +215,118 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: JSON.stringify(results) } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
+  const batchCount = prompt.match(/BATCH_TOOL(\d+)/)
+  if (batchCount) {
+    const batch = tools.find(tool => tool.name === 'meridian_parallel')
+    const result = await rpc('tools/call', { name: batch.name, arguments: { calls: Array.from({ length: Number(batchCount[1]) }, (_, n) => ({ name: 'lookup', arguments: { key: `probe${n}` } })) } })
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: mcpValue(result) } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('DELAYED_DONE')) {
+    // The DONE frame of the call that requested a tool arrives only after Meridian accepted its result.
+    const logResult = result => appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, result: mcpValue(result).slice(0, 20) }) + '\n')
+    logResult(await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } }))
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5, cache_read_tokens: 30000 } } })
+    await Promise.all(['b1', 'b2'].map(async key => logResult(await rpc('tools/call', { name: tools[0].name, arguments: { key } }))))
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'DELAYED_DONE_COMPLETE' } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5, cache_read_tokens: 30000 } } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('LATE_DONE_THINKING')) {
+    // As LATE_DONE_NO_FINAL, but the final call streams only thinking (stripped by Meridian) and reports no usage.
+    await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 500, cache_read_tokens: 40000 } } })
+    emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 2, state: 'ACTIVE', step_type: 'agent_response', thinking_delta: 'checking' } })
+    emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 2, state: 'DONE', step_type: 'agent_response' } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('LATE_DONE_NO_FINAL')) {
+    // The requesting call reports after its result was accepted; the final call reports nothing.
+    await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 500, cache_read_tokens: 40000 } } })
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'LATE_DONE_COMPLETE' } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  // USAGE_<input>_<cache>_<output> sets the usage each call reports; NO_FINAL_USAGE drops the final call's.
+  const marked = prompt.match(/USAGE_(\d+)_(\d+)_(\d+)/)?.slice(1).map(Number)
+  const convIdx = args.indexOf('--conversation')
+  const reportCid = prompt.includes('MATCH_ARG_CID') && convIdx >= 0 ? { conversation_id: args[convIdx + 1] } : {}
+  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', ...reportCid, usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5 } } })
-    const calls = Array.from({ length: prompt.includes('PARALLEL2') ? 2 : 1 }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
+    // The live-input-tool case checks a tool response that carries no live usage of its own.
+    if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'live-input-tool') report(marked ?? [100, 0, 5])
+    const calls = Array.from({ length: Number(prompt.match(/PARALLEL(\d+)/)?.[1] ?? 1) }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
+    if (prompt.includes('FAIL_CONTINUATION_504')) { setInterval(() => {}, 1000); return }
+    if (prompt.includes('FAIL_CONTINUATION')) {
+      const error = prompt.includes('_503') ? 'Service unavailable' : prompt.includes('_429') ? 'Quota exhausted; retry in 1 seconds' : prompt.includes('_401') ? 'Authentication required' : 'Fixture process lost after receiving tool results'
+      return emit({ event: 'result', result: { status: 'ERROR', error } })
+    }
+    if (prompt.includes('LARGE_NEXT_TOOL')) await Promise.all([0, 1].map(() => rpc('tools/call', { name: tools[0].name, arguments: { key: 'x'.repeat(700000) } })))
+
+    if (prompt.includes('MODEL_DELAY')) await new Promise(resolve => setTimeout(resolve, 3100))
     if (prompt.includes('NEXT_TOOL')) await rpc('tools/call', { name: tools[0].name, arguments: { key: 'next' } })
     if (prompt.includes('STEERING')) {
       const followup = JSON.parse(results[0].content[0].text).meridian_client_followup
       answer = JSON.stringify(followup)
-    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + ((value) => typeof value === 'string' ? value : value.map(b => b.text).join(''))(JSON.parse(result.content[0].text).meridian_client_result)).join('|')
+    } else answer = results.map(result => (result.isError ? 'FAILED:' : '') + mcpValue(result)).join('|')
+    if (prompt.includes('FOLLOWUP_FILE')) answer += '\n' + JSON.stringify(results.map(mcpFollowupFile))
   }
   if (prompt.includes('NATIVE_SECOND')) {
     if (nativePrompts.length !== 2 || prompt.includes('NATIVE_FIRST')) throw new Error('Native continuation replayed history or spawned another process')
     answer = 'NATIVE_REUSED'
   }
+  // An earlier model call in the same response with a larger prompt, like agy's extra read_file call.
+  if (prompt.includes('TWO_MODEL_CALLS')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 4000, output_tokens: 7, cache_read_tokens: 500 } } })
   emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: answer } })
-  emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 120, output_tokens: 10, cache_read_tokens: 20 } } })
+  if (!prompt.includes('NO_FINAL_USAGE')) report(marked ?? [120, 20, 10])
+  if (prompt.includes('SUBAGENT_SMALL_USAGE')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'tool', usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 5 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 5, output_tokens: 1, cache_read_tokens: 2 } } })
+  }
+  if (prompt.includes('FOREIGN_CHILD_AFTER_PARENT') || answer.includes('FOREIGN_CHILD_AFTER_PARENT')) {
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+  }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))
   emit({ event: 'result', result: { status: 'SUCCESS', ...(schemaPath && !prompt.includes('MISSING_STRUCTURED') ? { structured_output: prompt.includes('BAD_STRUCTURED') ? { output: { answer } } : { answer } } : {}) } })
   if (prompt.includes('BAD_EXIT')) process.exitCode = 1
   if (prompt.includes('LINGER')) setInterval(() => {}, 1000)
+}
+// agy 1.5.17 spills MCP text above ~10 KB to a harness file the model cannot read.
+function mcpValue(result) {
+  const text = result.content[0].text
+  const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)
+  if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
+  const envelope = JSON.parse(text)
+  if (envelope.meridian_client_result_file) {
+    const raw = readAllowed(envelope.meridian_client_result_file)
+    if (envelope.meridian_client_result_file_encoding !== 'json') return raw
+    return JSON.stringify(JSON.parse(raw))
+  }
+  const value = envelope.meridian_client_result
+  return typeof value === 'string' ? value : value.map(b => b.text).join('')
+}
+// The followup a reply moved to a file: null when absent, 'INLINE' when it stayed in the reply.
+function mcpFollowupFile(result) {
+  const envelope = JSON.parse(result.content[0].text)
+  if (envelope.meridian_client_followup_file) return JSON.parse(readAllowed(envelope.meridian_client_followup_file))
+  return envelope.meridian_client_followup ? 'INLINE' : null
+}
+function readAllowed(path) {
+  for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {
+    const child = spawnSync(process.execPath, ['policy.cjs'], { input: JSON.stringify({ toolCall }), encoding: 'utf8' })
+    if (JSON.parse(child.stdout).decision !== 'allow') throw new Error('Policy denied a Meridian result file')
+  }
+  return readFileSync(path, 'utf8')
 }
 async function run() {
   if (!args.includes('--input-format')) return main()

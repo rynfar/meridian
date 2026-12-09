@@ -10,6 +10,18 @@ to finish admitted work while refusing new turns with 503. This qualifies the
 provider/error policy, not Pi's outer automatic retry loop or interactive UI.
 Review all state-root isolation before starting; never target a managed service.
 
+## Zed adapter
+
+Real SDK/model gate for `adapters/zed.ts`: detection by the `Zed/` User-Agent, session identity from `prompt_cache_key`, a streamed tool call forwarded to the client and its `tool` message fed back into the resumed session, the neutral SDK working directory under the config dir, and a title one-shot (same thread id, no agent system prompt) that runs in its own session without disturbing the thread's.
+
+```bash
+npm run build && node scripts/e2e-zed-client.mjs          # dist/, under node
+bun scripts/e2e-zed-client.mjs                             # src/, under bun
+E2E_MODEL=claude-opus-5-5 node scripts/e2e-zed-client.mjs  # a different model
+```
+
+Passes when the final line is `{"pass":true,...}`. Each turn prints its telemetry row: `adapter` must be `zed` throughout; `lineage` is `new` on turn 1, anything but `continuation` on the title one-shot (a different `session`), and `continuation` on turns 2 and 3 (each resumed turn runs as a managed fork with a `session` of its own, so continuity shows as `lineage` plus cache reuse, not as one id); turn 2 must finish with `tool_calls` naming `terminal` with a string `command` and, when present, a numeric `timeout_ms` (the nullable schema is advertised with its type); the continuation reports more than 1000 cached prompt tokens. The proxy instance is isolated (ephemeral port, temp config dir); only the host's Claude credentials are shared.
+
 ## Pi extension (#1408)
 
 Three harnesses use the actual Pi CLI with the extension that
@@ -147,7 +159,8 @@ cache_read 16k, cache_write 46).
 real omp client against a running Meridian set up as for the regrouped-messages
 harness above. A scratch hook runs one side call through omp's own
 `runEphemeralTurn` (the path of its idle recap and composer predictions) after
-the first turn, then `omp -c` sends the second turn. With `fork` (the default)
+the first turn. The harness keeps omp running in headless RPC mode until the
+side reply is received, then `omp -c` sends the second turn. With `fork` (the default)
 it asserts the side call is served as `lineage=continuation … auxiliary=fork`,
 reads more cache than it writes, and that the second turn resumes the same
 session the side call forked. `auxiliary` asserts a fresh-replay side call,
@@ -159,6 +172,40 @@ Recorded 2026-11-16 on Linux x64, Node 24.22.3, omp 18.20.3, Claude Code
 fresh replay before); the second turn started while the side call was still
 answering and resumed the first turn's session (`lineage=continuation`, read
 15k, wrote 63). [Evidence](docs/maintenance/evidence/1553-omp-side-call-fork-20261116/README.md).
+
+`--reminder` adds a second hook whose `context` handler gives the first user
+message of the conversation's turns, but not of the side call, one extra
+reminder-only block: the regrouped shape a production side call had on
+2026-11-26. The harness checks the side call's first message has one block
+fewer. With `--expect=auxiliary` it is the baseline for builds before
+regrouped side calls forked (up to `d065fb02`) and asserts
+`auxiliary=replay:regrouped`, a reason later builds never log. Recorded
+2026-11-26 on Linux x64, Node 24.22.3,
+omp 19.2.1, Claude Code 2.1.322, `opus`: on main the side call replayed fresh
+(`auxiliary=replay:regrouped`); with the regrouped fork it was
+`auxiliary=fork`, read 17k and wrote 127, and the second turn continued the
+same session. [Evidence](docs/maintenance/evidence/omp-side-call-regrouped-20261126/README.md).
+
+`node scripts/e2e-omp-side-call-in-flight.mjs --omp=<omp> --agent-dir=<dir>
+--log=<meridian log> [--model=opus] [--expect=fork|replay]` covers side calls
+sent while a turn is in flight, as omp's completion probes and `/btw` are. Same
+setup. After a first turn, `omp -c --mode=rpc` runs a turn that calls one
+`sleep` tool and then writes a paragraph. The hook sends side call A when the
+tool starts (omp fills in `No result provided` for it) and side call B once the
+reply after the tool has streamed some text. The harness keeps RPC open until
+the main turn ends and both side calls return completed answers. With `fork`
+it asserts A is
+`auxiliary=fork:checkpoint`, B `auxiliary=fork:in-flight` (with `checkpoint+`
+while the turn has not published yet), both read more cache than they write,
+and the next turn continues right after the hooked turn. `replay` asserts both
+replay fresh, the behaviour before.
+
+Recorded 2026-11-25 on Linux x64, Node 24.22.3, omp 19.1.1, Claude Code
+2.1.322, `opus`: on upstream main both side calls replayed fresh
+(`auxiliary=replay:pending-tool`, the first wrote 7k); with the change A forked
+with `checkpoint` and B with `checkpoint+in-flight`, each reading 16k and
+writing 270 and 77 cache tokens on the final head, and the next turn continued.
+[Evidence](docs/maintenance/evidence/omp-side-call-in-flight-20261125/README.md).
 
 ## Priority affinity across a restart
 
@@ -2159,8 +2206,16 @@ The gate proves ordinary undo uses a real fork, shortened history with edited
 intermediate turns reaches the SDK and the answer in full, and the source stays
 unchanged. A third case removes the adjacent UUID from the stored mapping and
 checks that fresh replay preserves facts after an older known checkpoint.
-It inspects history only through `getSessionMessages()` and isolates
-Meridian configuration/session storage in a temporary directory.
+A Pi arm replaces the turn with a separate reminder and question. It verifies
+both reach the SDK, the revoked suffix stays out, and the answer contains the
+new value. Use `--expect-split-replay` when running this gate on the baseline.
+Set `E2E_OMP_BIN` to the installed Oh My Pi executable and `E2E_OMP_PACKAGE`
+to its package directory for the actual client arm. Run with the Bun version
+required by that client and set `E2E_MODEL=claude-sonnet-5`. The arm branches a
+scratch Oh My Pi session, submits the replacement through its Anthropic
+provider, and checks that its separate reminder and question arrive unchanged.
+Both arms inspect SDK history through `getSessionMessages()` and isolate
+Meridian configuration and session storage in a temporary directory.
 
 **Prerequisite:** Run E4 first (builds a 3+ message session with `e2e-cont-001`).
 
@@ -2186,6 +2241,15 @@ curl -s http://127.0.0.1:3456/v1/messages \
 - Proxy log: `lineage=undo session=<same-id> rollback=<uuid>`
 - `Undo detected` message in proxy stderr
 - Response is valid (not an error)
+
+For an undo immediately after a retained tool result (#1508), run
+`bun scripts/e2e-undo-tool-result.mjs` with Sonnet 5 credentials, then repeat
+with `--stream`. Run the affected-client arm with `E2E_OMP_BIN` and
+`E2E_OMP_PACKAGE` as in the split-turn test and the Bun version required by
+Oh My Pi. The gate uses an actual SDK tool batch and an isolated Oh My Pi
+rewind. It requires exactly one native result for the retained call, the new
+question and answer, and an unchanged source transcript. Add `--expect-replay`
+on the baseline to assert the fresh replay without a native result.
 
 ---
 
@@ -6016,6 +6080,34 @@ leaving 2 requests open 20 s later before the fix and closing 28 ms after it.
 - Live accounts: the gate shows the SDK child's API request closed, not an
   account's usage.
 
+### Native safeguard refusal delivery and explicit model pin
+
+`scripts/e2e-native-refusal.mjs` uses the actual Agent SDK and Claude Code with
+a credential-free loopback Anthropic fixture. On Linux x64 with Claude Code
+2.1.333 and Agent SDK 0.2.141, the fixture's refusal produces the SDK assistant
+row before the result. The three streaming cases verify `refusal` and
+`stop_details` for Messages, `content_filter` for Chat Completions, and an
+incomplete Responses result with `content_filter`. A normal answer still
+finishes with `end_turn`.
+
+The non-streaming `versioned` case verifies that an explicit Opus 5.5 request
+stays on 5.5 through the native retry and surfaces the refusal. The `alias`
+control records the installed CLI's inherited fallback against the local
+fixture. The fixture's alternate-model answer is synthetic; this gate submits
+no requests to Anthropic or to a live coding client.
+
+```sh
+for case in messages chat responses answer versioned alias; do
+  E2E_NATIVE_BIN=/absolute/path/to/claude bun scripts/e2e-native-refusal.mjs --case="$case"
+done
+```
+
+Set `E2E_MERIDIAN_ROOT` to a baseline checkout with its dependencies installed.
+Pass `--expect-legacy` with `--case=messages` before #1513 to require the old
+`max_tokens` ending, or with `--case=versioned` before #1505 to require the
+native model switch. The real-client qualification for #1511 and the original
+macOS case in #1461 remain separate evidence.
+
 ## E45: Codex auto-defer
 
 **What it proves:** a Codex request past the auto-defer threshold keeps its
@@ -6989,6 +7081,42 @@ turn, which is what the loop arm would cost on the bypass. The script exits 0,
 closes its proxy, removes its scratch state directory and the SDK transcripts it
 created (`~/.claude/projects/<scratch-cwd>`), and leaves the port free.
 
+### Concurrent packed first turns
+
+On a local filesystem or tmpfs, point `MERIDIAN_E2E_SCRATCH` at a private
+scratch directory. Run with the installed Claude Code executable:
+
+```bash
+bun scripts/e2e-wire-matrix.mjs --claude="$claude"
+```
+
+The `unkeyed-chat-parallel` row waits for three overlapping, headerless
+Chat Completions requests at a loopback Anthropic fixture. The three chats
+have different prior history but the same last user message. Each must
+receive its own capped tool handoff without publishing a fingerprint. Each
+second round starts a separate derived tool-loop mapping; each third round
+continues it. R1 compares the bytes of the recorded system, tools and
+message prefix after normalizing only moving `cache_control` markers and
+the CLI's string/single-text-block representation. The report contains byte
+counts and matching digests, not request bodies. The first-to-second-round
+transition is a fresh replay and has no prefix claim. No model is called.
+Pass `--source-root=/absolute/path/to/unchanged-main` to repeat the failure
+control with the same harness and the baseline's locked dependencies.
+
+For live acceptance, build the branch and run the same Chat Completions
+fixture against Claude Max with the same scratch setting and production
+Fable model pin, if set:
+
+```bash
+node scripts/e2e-unkeyed-chat.mjs --claude="$claude" --credentials="$credentials_file"
+```
+
+The driver uses private, read-only credential copies and its own loopback
+listener. All first turns must be independent; all three third rounds must
+continue, read at least 90% of the prior prompt and write no more than 10%.
+Keep only lineage and usage as evidence. Do not retry an account that is out
+of usage credits or substitute another model for the acceptance result.
+
 ## E59: Node socket activation and idle exit
 
 Build first with `npm run build`, then run `python3 scripts/e2e-socket-activation.py --live` on a host with Claude Max authentication. The probe launches the built CLI under Node with the systemd `LISTEN_FDS=1`/`LISTEN_PID` contract and an inherited fd 3; the parent keeps the socket open as a `.socket` unit would. It confirms a real model response, that a short model-route request restarts the two-second idle period, that `/health` polling does not, and that the proxy exits cleanly and can be reactivated on the same listener. Without `--live`, it verifies the process behavior without an authenticated model call, suitable for Linux containers. Use isolated config, sessions, workdir, and port; the resulting log path is printed by the probe.
@@ -7629,6 +7757,8 @@ Run the direct gate with `--blank-reminder` in both response modes, with and wit
 Repeat every case above with `--agent pi`. Oh My Pi upgrades developer-origin notes (advisor, async results, todo nudges) to a mid-conversation `system` turn after tool results, producing the same tail. The gate sends `x-meridian-agent: pi` and additionally requires telemetry to record `adapter=pi`, so a pass cannot come from Claude Code detection.
 
 Repeat every case above with `--agent opencode`. This protocol gate requires `E2E_CLIENT_PLUGIN_PATH` pointing to an installed `dist/meridian-v2/index.js` and `E2E_PLUGIN_PATH` pointing to the installed OpenCode server scrub. It executes the real V2 HTTP hook in an owned host fixture and verifies server scrub loading before inference, then hook invocation/error counts afterward. This does not replace the actual OpenCode 2.0.21 client before/after gate or E41/E42 acceptance. OpenCode 2 sends instruction updates (a changed `AGENTS.md`, a date rollover, an MCP or skill catalog change) as a native mid-conversation `system` turn after tool results on models that accept system updates, producing the same tail. The gate sends `x-meridian-agent: opencode`, an OpenCode user agent and an `x-opencode-session` key, and requires telemetry to record `adapter=opencode`.
+
+For LiteLLM, set `E2E_LITELLM_BIN` to the executable from `litellm[proxy]==1.108.0` and run the gate with `--agent passthrough` in both response modes. The real gateway forwards the fixture's stable `x-litellm-session-id` and Messages payload to Meridian. Require `adapter=passthrough`, checkpoint resume and delivery of the result and reminder through the real SDK. Repeat with `--revise-history` to verify replay, or use `--expect-replay` on the unfixed baseline.
 
 Run `bun scripts/e2e-claude-code-client.mjs` for the full installed Claude Code 2.1.259 → Meridian → real SDK loop. `E2E_CLAUDE_CLIENT` can name that exact client binary. The fixture isolates the outer client's settings and enables its `CLAUDE_CODE_FORCE_MID_CONVERSATION_SYSTEM` flag; `--bare` suppresses the shape and is unsuitable. The real CLI reads a disposable fixture, sends its native `<total_tokens>` system reminder, then resumes for an ordinary follow-up. Require both proxy continuations to resume, delivery of both reminders to SDK user history, correct answers, and unchanged source history.
 

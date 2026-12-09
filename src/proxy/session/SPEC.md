@@ -42,6 +42,10 @@ Code: `src/proxy/session/`, plus `sessionStore.ts`, `sessionLifecycle.ts` and
   `recoveryClaim`).
 - JSON bookkeeping is the default; `MERIDIAN_BOOKKEEPING=sqlite` is explicit and
   a SQLite directory never falls back to JSON.
+- SQLite bootstrap inspection uses the bounded startup retry when a listed
+  retirement intent disappears, or either the public hardlink or the directory
+  listing changes before ownership can be established. A stable hardlink without
+  matching provenance still fails closed.
 - JSON durable mutations serialize per store path in invocation order and return
   promises. Callers await completion before reading their result or releasing
   publication ownership. Inputs are owned before the first yield, and the
@@ -61,15 +65,28 @@ Code: `src/proxy/session/`, plus `sessionStore.ts`, `sessionLifecycle.ts` and
   the published mapping retains the source, and if another process retires it
   anyway the beat only fails and is retried or stopped.
 - An auxiliary fork (an adapter's `forksAuxiliaryRequests` side call that
-  `auxiliaryLineage` accepts: user text after a completed turn) also only
+  `auxiliaryLineage` accepts: a side prompt of user text and system notes
+  after the stored or realigned session, optionally after the turn in flight)
+  also only
   **reads** the mapping. It resumes the mapping's current transcript into a
   managed fork target, holds no turn lease, takes the writer lease on its
   target alone (the conversation's own turn may hold the source's), neither
   attaches nor re-registers the source, writes no mapping, and abandons the
-  target when it ends. Like a beat, its source is pinned only against this
-  process's GC; a source retired meanwhile is refused by the SDK and the side
-  call replays fresh without evicting anything. A legacy mapping without a
-  transcript locator, or any other shape, is answered from a fresh replay.
+  target when it ends. Over a pending tool checkpoint it resumes at that
+  checkpoint only when passthrough is enabled, the checkpoint has an assistant
+  UUID, and the results settle exactly its calls;
+  the checkpoint and `passthroughToolCallIds` stay on the mapping, so the
+  conversation's next turn still settles them with the real results. A reply
+  still streaming when the side call started, and the results the client
+  filled in for its calls, never reached the session: the fork omits them, as
+  every resume omits the assistant messages of its delta. Like a beat, its
+  source is pinned only against this process's GC; a source retired meanwhile
+  is refused by the SDK and the side call replays fresh without evicting
+  anything. A legacy mapping without a transcript locator, a checkpoint delta
+  the checkpoint resume would not accept (`checkpoint-delta`), a structured
+  delta (media) with a system note before its last message, which a
+  structured resume would drop (`structured-system-note`), or any other
+  shape, is answered from a fresh replay.
 - Transcript GC here is the only Meridian-owned transcript deletion. Opt-in
   transcript retention (`proxy/transcriptRetention.ts`, off by default) hands
   Claude Code's own cleanup a period; that cleanup is outside this module's
@@ -83,6 +100,25 @@ Detailed contracts live in [`architecture`](../../../ARCHITECTURE.md): *Session
 Management*, *Lineage Verification*, *SQLite bookkeeping boundary*, *Transcript
 publication lifetime*, *Session store write cost*, *Lineage hash encoding* and
 *Appended content and transient hooks*.
+
+## Packed chat identity
+
+The trusted internal Chat Completions hop in unkeyed, packed-history mode
+runs as `independent-request:packed-chat`. It neither looks up nor publishes
+fingerprint mappings, including when it recovers tool calls at the SDK turn
+cap. A later request carrying a derived tool-loop key can start a resumable
+lineage. Mapping generation checks for resumable requests and the direct
+Messages fingerprint fallback are unchanged.
+
+## Undo after a retained tool result
+
+In passthrough, undo normally forks at the adjacent SDK UUID. A saved client
+tool-result message has no SDK UUID of its own. When the preceding assistant
+has a UUID and that one retained user message settles its exact tool batch,
+Meridian may fork at the assistant and send the native tool results followed
+by the replacement user input. This keeps the tool outcome without retaining
+the rewound turns. Use fresh replay for missing UUIDs, unsettled batches,
+additional results or a partially regrouped prefix.
 
 ## Interrupted turns
 
@@ -212,16 +248,20 @@ wrote it. Its heartbeat had stopped and its turn was over, but no process could
 prove the owner dead, so every later turn on that conversation waited behind it
 until the proxy restarted.
 
-So a release that fails still ends the lease, and the coordinator keeps the
-tokens of the leases this process holds. A lock stamped with this process's
-incarnation whose token is not among them is abandoned: an acquire in this
-process reclaims it at once through the normal recovery claim, with no
+So a release that fails still ends the lease, and this process keeps the
+tokens its registry holds (`liveLockTokens.ts`). A lock whose owner record
+matches the process incarnation and registry ID is abandoned if the registry
+no longer holds the token. An acquire in that context reclaims it at once through the normal recovery claim, with no
 staleness wait. This grants nothing a successful release would not have; the
 lease had already been released. A lease that is never released (the turn
 watchdog's abort, or the fence kept after a mandatory cleanup failure) still
-holds its token and is never reclaimed this way. The token set lives on
-`globalThis`, so a second copy of the module in one process cannot read the
-other copy's live leases as abandoned.
+holds its token and is never reclaimed this way. The token is held from before
+the lock directory is published, so no acquire in this process can see a live
+lease's lock without its token. Copies of the module in one context share
+the registry on `globalThis`. Each worker or other JavaScript context has a
+distinct registry ID even when it shares a PID. Reader contexts with different
+registry IDs, or older owner records without an ID, use the existing stale
+and dead-owner rules.
 
 Another process cannot prove the lock abandoned, so the owning process also
 keeps clearing it in the background (`releaseRetryDelaysMs`, whose last delay
@@ -230,6 +270,43 @@ That retry goes through the same recovery claim and identity recheck as a
 reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
+
+## Abandoned lifecycle and store locks
+
+The same failure wedges the session-lifecycle lock (`session-gc.json.lock`,
+every `withSidecarLock` caller, including `reconcile` and transcript
+publication) and the session-store lock (`sessions.json.lock`, the async
+`acquireLock` and the offline `withLegacyStoreMaintenanceLock`). Releasing
+either unlinks the lock file; when that fails, for example with EACCES after a
+permissions change on the store directory, the file is left behind with this
+process's own owner record. Stale recovery required a dead owner, the owner was
+alive, and every later bookkeeping call waited out its deadline and failed
+until a restart, however briefly the permission problem lasted.
+
+Both locks and the recovery claims of all three protocols (lifecycle, store,
+turn) now follow the turn-lock rule, through the same token set:
+
+- The owner token is held from before the lock (or claim) can be published
+  until its release attempt is over, whatever the outcome. A claim whose
+  publication fails partway is dropped at once, since nothing then holds it.
+- A lock or claim owned by this registry whose token is no longer held is
+  retired at once. Locks owned elsewhere still require staleness and a proven
+  dead owner. Recovery claims owned elsewhere still require a proven dead
+  owner. For the lifecycle lock, an unparseable owner still requires a lock
+  that predates the current boot (#1548). The store lock still fails closed
+  without a parseable owner.
+- A failed release of the lifecycle or async store lock is retried in the
+  background on the same schedule as turn locks (1 s, 5 s, 30 s, then every
+  60 s, `DEFAULT_RELEASE_RETRY_DELAYS_MS`), so other processes sharing the store
+  are unblocked once the error clears. The retry goes through stale recovery,
+  with its claim and identity recheck, and stops once the file is gone or
+  holds another owner. The offline maintenance lock has no background retry:
+  its token is dropped, so the next maintenance call in this process reclaims
+  it.
+
+Release paths that find a different owner (a successor, or a migration
+barrier that replaced the lock) do not retry, and drop the token like any
+other finished release.
 
 ## Process-lifetime files
 
@@ -247,12 +324,22 @@ one: it writes the candidate completely before linking it. Stale recovery
 therefore reclaims an unparseable lock once its mtime predates the current
 boot (`predatesBoot` in `processIncarnation.ts`); one written during this boot
 still fails closed. A parseable lock is still recovered only from a proven
-dead owner.
+dead owner, or from the same registry when its own release failed (above).
 
 Kept fsynced: recovery claims, since an unreadable claim would block recovery
 of its generation even after a reboot; `session-gc.json` and the store files;
 and turn locks, whose ownerless recovery fails closed (#1223), so an owner
 record a power loss tore would wedge its conversation for good.
+
+## Split replacement user turns
+
+When a shortened or same-length history preserves a positional prefix, an
+undo can fork at the SDK UUID covering that prefix and submit an all-user
+replacement suffix as one turn. This retains separate Oh My Pi context
+messages alongside the new user prompt. An assistant edit in the suffix or
+an absent adjacent UUID requires a fresh replay. After a partial regroup,
+keep the existing single-message rollback rule. A split replacement in the
+Oh My Pi background-turn incident still replays.
 
 ## Regrouped user messages
 
@@ -297,6 +384,12 @@ A turn that resumed a realigned session and was stopped mid-stream is not
 marked interrupted (`interruptCandidateOf` skips it): the marking keeps the
 durable mapping's hashes, which are in stored positions. It evicts, and the
 next request replays, as main's fresh replay of that turn would have.
+
+An auxiliary fork forks a realigned session as it forks a plain one. An Oh My
+Pi side call can lack a reminder-only block the conversation's turns carry
+(seen in production 2026-11-26; its cause in omp is not known). The fork
+writes nothing back and is never marked interrupted (`interruptCandidateOf`
+skips side requests), so the positions it resumed in never reach the mapping.
 
 ## Known limitations
 

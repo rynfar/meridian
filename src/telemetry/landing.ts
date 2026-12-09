@@ -511,7 +511,7 @@ function introSection(h,pl){
   }
   return '<div class="intro">'
     +'<h2>'+(chatgpt?'Claude, ChatGPT &amp; Antigravity':'Claude &amp; Antigravity')+', in your tools.</h2>'
-    +'<p>This page manages '+(chatgpt?'Claude accounts and ChatGPT seats':'Claude accounts')+'. Use <a href="/providers">Providers</a> to connect Claude or Antigravity. For Claude, point your supported client’s <code>ANTHROPIC_BASE_URL</code> at <code>'+esc(base)+'</code> and every request routes through the active account below.'
+    +'<p>This page manages '+(chatgpt?'Claude accounts and ChatGPT seats':'Claude accounts')+'. Use <a href="/providers">Providers</a> to connect Claude or Antigravity. For Claude, point your supported client’s <code>ANTHROPIC_BASE_URL</code> at <code>'+esc(base)+'</code>.'
     +(chatgpt?chatgptLine:'')
     +' Setup guides for each agent live in the <a href="https://github.com/rynfar/meridian/blob/main/docs/agents.md">Agent Setup guide</a>.</p>'
     +'<div class="intro-meta">'+meta.join(' · ')+'</div>'
@@ -668,7 +668,10 @@ function profileSection(q,s,pl,h){
     var switchable=multi&&p.configured&&!p.isActive&&(chat||(!isPriority&&!follow));
     var showsActive=p.isActive&&!(isPriority&&!chat);
     var badge='';
-    var cardStrip=showsActive?'<div class="card-strip">Active</div>':switchable?'<div class="card-strip strip-hint">Click to activate</div>':'';
+    var selectedLabel = 'Active';
+    if (!chat && isActivePriority) selectedLabel = 'Preferred';
+    else if (!chat && pl && pl.routing === 'sticky') selectedLabel = 'Default';
+    var cardStrip=showsActive?'<div class="card-strip">'+selectedLabel+'</div>':switchable?'<div class="card-strip strip-hint">Click to activate</div>':'';
     if(follow&&p.isActive&&!chat)badge+=' <span class="pool-chip">'+(follow.activeProfile?'following '+esc(follow.url):'local — '+esc(follow.url)+' unreachable')+(follow.stale?' · stale':'')+'</span>';
     // Sits beside the name because it qualifies the percentages below it: 70%
     // of a 20x account is several times the work left in 70% of a 5x one.
@@ -724,7 +727,7 @@ function profileSection(q,s,pl,h){
       :spend.fraction!=null&&spend.fade>0?' title="'+Math.round(spend.fraction*100)+'% of this '+(chat?'seat\u2019s allowance':'account\u2019s 5h / 7d allowance')+' is used"':'';
     // A provider's only card has nowhere to move, so it gets no handle.
     var draggable=reorderable&&p.configured&&slot.size>1;
-    cards+='<div class="profile-card provider-'+esc(slot.provider)+(p.isActive?' active':'')+(switchable?' switchable':'')+spendClass+(updating?' updating" aria-busy="true':'')+'"'+spendStyle+spendTip
+    cards+='<div class="profile-card provider-'+esc(slot.provider)+(showsActive?' active':'')+(switchable?' switchable':'')+spendClass+(updating?' updating" aria-busy="true':'')+'"'+spendStyle+spendTip
       +' data-key="card:'+esc(p.id)+'"'
       +' data-group="'+esc(slot.provider)+'" data-login-state="'+esc(loginStates[i])+'"'+(cardHidden?' hidden':'')
       +(p.configured?' data-id="'+esc(p.id)+'" data-index="'+pos+'"':'')

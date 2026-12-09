@@ -7,7 +7,7 @@ This guide covers Claude client setup. For the Antigravity preview, use the
 
 Client configurations and existing verification notes. Examples use a local proxy with authentication disabled; replace placeholder keys with your `MERIDIAN_API_KEY` when enabled. Model lists are examples, not account entitlements: inspect `GET /v1/models` and match the client context window to the proxy's configured window.
 
-[OpenCode](#opencode) · [Crush](#crush) · [Droid](#droid-factory-ai) · [Cline](#cline) · [Aider](#aider) · [Codex](#codex-cli) · [OpenAI clients](#openai-compatible-tools-open-webui-continue-etc) · [Jcode](#jcode) · [Letta Code](#letta-code) · [Cherry Studio](#cherry-studio) · [ForgeCode](#forgecode) · [Pi](#pi) · [Prime Agent](#prime-agent) · [Claude Code](#claude-code) · [Polytoken](#polytoken) · [Hermes](#hermes-agent)
+[OpenCode](#opencode) · [Crush](#crush) · [Droid](#droid-factory-ai) · [Cline](#cline) · [Aider](#aider) · [Codex](#codex-cli) · [OpenAI clients](#openai-compatible-tools-open-webui-continue-etc) · [Jcode](#jcode) · [Letta Code](#letta-code) · [Zed](#zed) · [Cherry Studio](#cherry-studio) · [ForgeCode](#forgecode) · [Pi](#pi) · [Prime Agent](#prime-agent) · [Claude Code](#claude-code) · [Polytoken](#polytoken) · [Hermes](#hermes-agent)
 
 Shell environment examples use POSIX syntax. In PowerShell, set variables with `$env:NAME = "value"` before launching the client.
 
@@ -371,6 +371,47 @@ Only a `conv-<uuid>` value is accepted. The literal `default` is the id Letta as
 
 A request body without such a reminder is not a Letta request; it falls through to the `openai` adapter with unchanged behaviour. There is deliberately no User-Agent match, since Letta shares the generic OpenAI SDK User-Agent with other clients.
 
+### Zed
+
+Zed's agent panel reaches Meridian over `POST /v1/chat/completions` as an `openai_compatible` provider. Add a provider to Zed's `settings.json` (any API key value, or the shared key when `MERIDIAN_API_KEY` is set), then pick one of its models in the agent panel:
+
+```json
+"language_models": {
+  "openai_compatible": {
+    "Meridian": {
+      "api_url": "http://127.0.0.1:3456/v1",
+      "available_models": [
+        {
+          "name": "claude-opus-5-5",
+          "max_tokens": 1000000,
+          "max_output_tokens": 64000,
+          "max_completion_tokens": 64000,
+          "reasoning_effort": "high",
+          "capabilities": {
+            "tools": true,
+            "images": true,
+            "parallel_tool_calls": true,
+            "prompt_cache_key": true,
+            "chat_completions": true,
+            "interleaved_reasoning": true
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+Meridian detects Zed by its `Zed/<version>` User-Agent. A Chat Completions client can also select the adapter with `x-meridian-agent: zed`.
+
+- **Passthrough.** Zed executes its own tools: Meridian forwards each tool call and feeds the `tool` message Zed sends back into the resumed session. Zed's catalog is not deferred behind ToolSearch.
+- **Session key.** Zed sends its thread id as `prompt_cache_key` when the model's `prompt_cache_key` capability is on (keep it on). That id keys the session, so the full turn list stays as real messages, turns resume the SDK session and prompt caching carries across them. Without the capability the conversation falls back to the fingerprint (first message plus project root).
+- **Title and summary one-shots.** Zed generates the thread title and a summary with extra requests that carry the same thread id and the thread's messages but no agent system prompt. They are auxiliary: a fresh session each, never stored or resumed, so they cannot share a session with the thread.
+- **Nothing from the proxy host.** Zed ships your personal `AGENTS.md` and the open project's rules inside its own system prompt, so the Claude Code preset and host `CLAUDE.md` stay off, and the SDK subprocess runs in an empty directory under Meridian's config dir (`workdir`), on any host, including a container. The model is told the project root Zed reports through the working-directory note.
+- **Thinking.** On by default and forwarded as `reasoning_content`, which the panel renders. Effort defaults to `high` when Zed omits a supported effort. Turning thinking off in Zed sends `reasoning_effort: "none"` and disables SDK thinking. Change the default under **Default Effort** at `/settings` (`defaultEffort` in `sdk-features.json`).
+- **No `Files changed:` summary.** Zed's panel already shows every `create_file` and `edit_file` call as a tool card, so Meridian does not append its synthetic list of edited files to the answer, as for OpenCode and Claude Code.
+- **Failed turns show their error.** A turn that fails after it started streaming (a stalled upstream, an API error) is closed for other OpenAI clients with `finish_reason: "length"` followed by an in-band error. Zed stops at the `length` finish and shows "Output Limit Reached", so for Zed the finish is left out and the panel shows "Request Failed" with the actual error. A turn that really ran out of output still ends with `length`.
+
 ### Cherry Studio
 
 [Cherry Studio](https://github.com/CherryHQ/cherry-studio) is a desktop chat client. Point it at Meridian by setting the Anthropic API base URL to `http://127.0.0.1:3456` (any API key value works).
@@ -440,7 +481,8 @@ from your extra usage, not your plan limits") with or without the extension.
 On a Max account in October 2026, every Pi 1.4 request was refused without the
 scrub and answered with it. The extension and the scrub do different jobs: the extension
 carries Pi's session identity; the scrub removes Pi's fingerprint from the
-prompt Meridian sends.
+prompt Meridian sends. The proxy logs a warning the first time it handles a
+Pi request without an active server plugin.
 
 Setup copies the extension to `~/.pi/agent/extensions/meridian` (or
 `$PI_CODING_AGENT_DIR/extensions/meridian`) and creates the shared
@@ -595,12 +637,27 @@ its own session key as an auxiliary request, and leaves the conversation's
 mapping alone, so the next main turn still continues the conversation. The key
 may extend the header's session id after `~`, as an omp extension that rotates
 accounts does (`<session>~<suffix>`). omp runs a side call on the
-conversation's own system prompt and tools, so one that only adds user text
-after a completed turn resumes the conversation's SDK session as a fork that is
-never published (`lineage=continuation … auxiliary=fork`). It reads the
-conversation's prompt cache and writes only its own prompt. A side call over a
-pending tool call, or carrying a snapshot of a reply still in flight, is answered
-from a fresh replay (`diverged=independent-request:auxiliary-request`).
+conversation's own system prompt and tools, so it resumes the conversation's
+SDK session as a fork that is never published (`lineage=continuation …
+auxiliary=fork`). It reads the conversation's prompt cache and writes only what
+the session lacks. A side call starts at once, whatever the conversation is
+doing, and still forks:
+
+- when user messages have been regrouped, including when a side call lacks
+  a reminder-only block present in the conversation, the fork resumes from
+  the realigned request history;
+- over a pending tool call whose results omp filled in (a completion probe
+  while a tool runs gets `No result provided`), the fork resumes that tool
+  checkpoint with those results (`auxiliary=fork:checkpoint`); the
+  conversation's next turn still resumes the same checkpoint with the real
+  results;
+- while the next turn streams, the fork gets that turn's prompt and leaves out
+  the reply streamed so far and any results omp filled in for its calls, since
+  the session never received them (`auxiliary=fork:in-flight`).
+
+Any other shape is answered from a fresh replay
+(`diverged=independent-request:auxiliary-request`, with the reason in
+`auxiliary=replay:<reason>`).
 
 Fresh side requests use their own tool declarations. Tool definitions omitted
 on a continuation can be inherited only from that same published SDK branch;

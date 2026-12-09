@@ -140,7 +140,7 @@ installMcpToolsMock(() => ({
 
 const { createProxyServer } = await import("../proxy/server")
 const { clearSessionCache } = await import("../proxy/session/cache")
-const { evictSharedSession, lookupSharedSession, storeSharedSession, setSessionStoreDir } = await import("../proxy/sessionStore")
+const { evictSharedSession, lookupSharedSession, readSessionStoreSnapshot, storeSharedSession, setSessionStoreDir } = await import("../proxy/sessionStore")
 const { diagnosticLog, telemetryStore } = await import("../telemetry")
 
 function userDenyMessage(toolUseId: string) {
@@ -1392,19 +1392,21 @@ describe("Integration: passthrough early stop", () => {
   // system[text]); the generic helpers reject role=system and forced a fresh
   // replay. Oh My Pi (adapter pi) produces the same tail when it upgrades a
   // developer-origin note to a mid-conversation system turn, and OpenCode 2
-  // for an instruction update. The opt-in must resume and
-  // deliver the reminder as user text; Crush stands for every other adapter.
+  // for an instruction update. A keyed LiteLLM tool loop can send the same
+  // tail. Supported adapters resume and deliver the reminder as user text.
   const reminderCases = [false, true].flatMap(stream =>
-    ["claude-code", "pi", "opencode", "crush"].flatMap(adapter =>
+    ["claude-code", "pi", "opencode", "passthrough", "crush"].flatMap(adapter =>
       ["unchanged", "revised", "inserted"].flatMap(historyChange =>
         [false, true].map(image => ({ stream, adapter, historyChange, image })))))
   for (const { stream, adapter, historyChange, image } of reminderCases) {
-    it(`scopes trailing reminder checkpoint resume to Claude Code, pi and OpenCode (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
+    it(`scopes trailing reminder checkpoint resume to supported adapters (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
       const sessionId = `cc-delta-${adapter}-${stream}-${historyChange}-${image}-${TEST_RUN_ID}`
       const resultContent = image
         ? [{ type: "text", text: "hi" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "test-image" } }]
         : "hi"
-      const headers = { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
+      const headers: Record<string, string> = adapter === "passthrough"
+        ? { "user-agent": "litellm/1.108.0", "x-litellm-session-id": sessionId }
+        : { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
       const initialSystemText = "You are Claude Code, Anthropic's official CLI for Claude."
       const trailingSystemText = "<system-reminder>Total tokens: 4151</system-reminder>"
       const toolTurn = assistantMessage([
@@ -1519,6 +1521,7 @@ describe("Integration: passthrough early stop", () => {
         if (!row) await new Promise((resolve) => setTimeout(resolve, 10))
       }
       expect(row).toBeDefined()
+      expect(row!.adapter).toBe(adapter)
       expect(row!.isResume).toBe(true)
     })
   }
@@ -4851,6 +4854,82 @@ describe("Integration: passthrough early stop", () => {
     // The old source must therefore be absent before message_stop is received,
     // forcing the client's next tool-result request to replay in full.
     expect(lookupSharedSession(`${sessionHeader}-${TEST_RUN_ID}`)).toBeUndefined()
+  })
+
+  it("stream: concurrent unkeyed packed chat completions recover their own capped tool calls", async () => {
+    const toolIds = ["unkeyed-chat-a", "unkeyed-chat-b", "unkeyed-chat-c"]
+    const allAtCap = Promise.withResolvers<void>()
+    let arrivals = 0
+    mockBeforeTerminalError = () => {
+      if (++arrivals === toolIds.length) allAtCap.resolve()
+      return allAtCap.promise
+    }
+    mockAttemptScripts = toolIds.map(id => ({
+      messages: [
+        assistantMessage([{ type: "tool_use", id, name: "read", input: { file_path: "x" } }]),
+        userDenyMessage(id),
+        { type: "result", subtype: "error_max_turns", is_error: true },
+      ],
+      terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+    }))
+
+    const mappingsBefore = readSessionStoreSnapshot()
+    const outputs = await Promise.all(toolIds.map(async (_, index) => {
+      const response = await app.fetch(new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-api-key": "dummy" },
+        body: JSON.stringify({
+          model: "fable[1m]", max_tokens: 400, stream: true,
+          tools: [{ type: "function", function: { name: READ_TOOL.name, description: READ_TOOL.description, parameters: READ_TOOL.input_schema } }],
+          messages: [
+            { role: "user", content: "Conversation " + index + " is independent." },
+            { role: "assistant", content: "Understood." },
+            { role: "user", content: "Read x with the read tool." },
+          ],
+        }),
+      }))
+      expect(response.status).toBe(200)
+      return readNaturallyClosedStream(response)
+    }))
+    const frames = outputs.map(output => output.split("\n").filter(line => line.startsWith("data: {"))
+      .map(line => JSON.parse(line.slice(6))))
+    expect(frames.map(chunks => chunks.flatMap(chunk => chunk.error ? [chunk.error] : [])))
+      .toEqual([[], [], []])
+    expect(arrivals).toBe(3)
+    expect(capturedQueryParamsAll.map(params => params.options.maxTurns)).toEqual([1, 1, 1])
+    for (const output of outputs) {
+      expect(output).toContain('"finish_reason":"tool_calls"')
+      expect(output).toContain("data: [DONE]")
+    }
+    const returnedIds = frames.map(chunks => chunks.flatMap(chunk =>
+      chunk.choices?.[0]?.delta?.tool_calls?.flatMap((call: { id?: string }) => call.id ? [call.id] : []) ?? [],
+    ))
+    expect(returnedIds.map(ids => ids.length)).toEqual([1, 1, 1])
+    expect(returnedIds.flat().sort()).toEqual(toolIds)
+    expect(readSessionStoreSnapshot()).toEqual(mappingsBefore)
+  })
+
+  it("does not trust a public Messages request's packed-chat marker", async () => {
+    mockMessages = [assistantMessage([{ type: "text", text: "first answer" }])]
+    const messages = [{ role: "user", content: "A fingerprint-keyed Messages conversation." }]
+    const postMessages = (history: typeof messages) => app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json", "x-api-key": "dummy", "x-meridian-agent": "openai",
+        "x-meridian-packed-chat": "1", "x-meridian-internal-hop": "public-forgery",
+      },
+      body: JSON.stringify({ model: "fable[1m]", max_tokens: 400, stream: false, messages: history }),
+    }))
+    const first = await postMessages(messages)
+    expect(first.status).toBe(200)
+    await first.json()
+    mockMessages = [assistantMessage([{ type: "text", text: "second answer" }])]
+    const second = await postMessages([...messages,
+      { role: "assistant", content: "first answer" }, { role: "user", content: "A follow-up question." },
+    ])
+    expect(second.status).toBe(200)
+    await second.json()
+    expect(capturedQueryParamsAll[1].options.resume).toBe(initialManagedSessionId())
   })
 
   it("non-stream: a session-keyed chat completions tool loop stores the checkpoint and resumes it", async () => {

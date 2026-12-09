@@ -61,6 +61,11 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   conversations drain back to a recovered preferred account
   (`priorityFailback: next-user-turn` additionally allows an attested human turn
   to fail back).
+- A durable priority attempt is released after an explicit Haiku thinking
+  validation rejection before SDK execution. The router settles the exact
+  claim before returning the validation error. The client can then correct
+  and retry the same attested turn. Other validation or runtime errors do
+  not by themselves authorize relinquishing the claim.
 - **`active+priority`** puts the manually active profile first and the priority
   order behind it, and the active profile **outranks** an existing session
   assignment: here the head moves only because a human or supervisor moved it,
@@ -107,6 +112,26 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   alternative is failing it. Cache-keepalive beats skip held profiles. Pins and
   the `active` / `sticky` modes ignore the reserve. Invalid values and reserves
   naming no profile are logged once and ignored.
+- **Extra Usage is a last resort under pool routing** (`claudeExtraUsage` /
+  `MERIDIAN_CLAUDE_EXTRA_USAGE`, default `reserve`). An account whose next
+  turn would be paid with Extra Usage moves behind every account with plan
+  allowance and is no home for an existing assignment, so a conversation on
+  it moves on its next turn; when no account with plan allowance can take
+  work, the pool keeps its order. The evidence is already observed, never
+  fetched (the usage endpoint rate-limits): the newest of the SDK's
+  `isUsingOverage` from an account-wide bucket (`five_hour`, `seven_day`,
+  `default`, `overage`; a per-model bucket such as `seven_day_opus` says
+  nothing about other models, as in #1524) and a cached OAuth snapshot whose
+  `five_hour` or `seven_day` window is at 100%. `extraUsage.isEnabled` is not
+  consulted: Team seats can report it off while organisation overage serves
+  them (#1347). A reading past its reset, or one with no reset older than an
+  hour, says nothing. `never` drops such accounts and answers 429 with the
+  earliest plan reset as `Retry-After` when none is left; it is not a spend
+  cap, because evidence arrives only after a paid turn and retain-only work
+  still runs on the account. `immediately` changes nothing. Retain-only
+  work keeps its route, as with the weekly reserve. Cache-keepalive beats
+  skip such accounts under every mode. The three words match the ChatGPT
+  Codex credits policy.
 - **Cooldowns are layered:** Anthropic's named reset first, then the profile's
   own observed window (5-hour or 7-day, capped per window), then a 10-minute
   default. An OAuth-usage refinement may only *extend* a cooldown, runs only at
@@ -147,6 +172,13 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `claude auth status` and contributes nothing to duplicate detection, so a
   profile re-logged into another account with `claude login` is never flagged
   from its previous account's record.
+- **A failed check leaves Claude login unverified.** `meridian profile list`
+  distinguishes subprocess and provider failures from an explicit logout.
+  Claude Code can exit 1 with valid `loggedIn: false` JSON. The background
+  cache accepts that answer when neither output stream reports a provider
+  connection failure. On failure it retains the prior status and retries with
+  the existing backoff. An unexplained missing quota observation is an upstream
+  error. A confirmed missing credential stays `no_token`.
 - **Login history is Meridian's own record, per credential.**
   `auth-lifecycle.json` beside settings (Claude Code owns and wipes the
   credential file) keeps, keyed by the credential store's `refreshKey`: when
@@ -278,6 +310,21 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   Anthropic call. Forced reads, and profiles the followed instance could not
   read, use this instance's own credentials; a forced read newer than the
   followed copy is not replaced by it.
+- **Usage polling cooldown is per profile.** After the existing token-refresh
+  retry, a final 429 cooldown has an effective floor of
+  `min(15 min, rateLimitBackoffMs)` and an effective cap of
+  `min(15 min, max(staleMaxMs, floor))` (so a configured floor above `staleMaxMs`
+  still prevents poll storms, while 15 minutes bounds both); negative or
+  non-finite `rateLimitBackoffMs` and `staleMaxMs` values fall back to their
+  defaults (`60 s` and `15 min`), and an explicit `rateLimitBackoffMs: 0`
+  disables unhinted backoff while still honoring positive `Retry-After` up to
+  `cap`. A positive `Retry-After` sets the wait within `[floor, cap]` without
+  jitter; without a usable hint, the wait grows exponentially with `+/-20%`
+  jitter clamped to `[floor, cap]`. Escalation persists across hinted 429s and
+  non-429 failures, and a successful read or profile reset clears it. The wait
+  applies to uncached ordinary polls and forced reads (cache hits and followed
+  reads make no upstream call and are not suppressed), even if the display
+  snapshot expires during the wait.
 - **OAuth usage request identity.** Usage, identity and reset requests send
   `User-Agent: claude-cli/<version> (external, cli)`, where `<version>` is the
   `@anthropic-ai/claude-code` package installed with Meridian
