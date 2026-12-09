@@ -6,7 +6,7 @@ import { createReadStream } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 
-const [executable, cwd, outputPath, expectedVersion = '1.5.17'] = process.argv.slice(2)
+const [executable, cwd, outputPath, expectedVersion = '1.5.27'] = process.argv.slice(2)
 if (!executable || !cwd || !outputPath) throw new Error('Expected executable, owned workdir, output path')
 const env = { ...process.env }
 env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
@@ -101,7 +101,7 @@ try {
       if (envelope) {
         if (envelope.status !== 'SUCCESS') report.result = 'CONFIG_STATUS_NOT_SUCCESS'
         else {
-          // agy 1.5.5, 1.5.13 and 1.5.17 print effective settings as a TSV block in `response`.
+          // agy 1.5.5 through 1.5.27 print effective settings as a TSV block in `response`.
           const rows = new Map(envelope.response.split('\n').filter(line => line.includes('\t')).map(line => [line.slice(0, line.indexOf('\t')), line.slice(line.indexOf('\t') + 1)]))
           report.fields = Object.fromEntries(['customModelsConfig', 'modelProvider', 'useG1Credits', 'gcp'].map(key => {
             const present = rows.has(key), value = rows.get(key)

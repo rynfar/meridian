@@ -24,7 +24,7 @@ import { AgSchemaCompiler, agSchemaError, agUpstreamSchema } from "./antigravity
 import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
 import type { AntigravityOptions } from "../types"
-export const AG_VALIDATED_CLI_VERSION = "1.5.17"
+export const AG_VALIDATED_CLI_VERSION = "1.5.27"
 
 type AgToolReply = AgResult & { clientMessages?: AgMessage[]; mcpText?: string }
 type AgPendingBatch = {
@@ -46,7 +46,7 @@ function formatAgBatchReply(calls: ReadonlyArray<{ name: string; arguments: Reco
   }
 }
 /**
- * agy 1.5.17 returns at most ~10 KB of an MCP result to the model inline; anything larger goes
+ * agy 1.5.17+ (including 1.5.27) returns at most ~10 KB of an MCP result to the model inline; anything larger goes
  * to a harness spill file under ~/.gemini that Meridian's tool policy (correctly) forbids, so the
  * model never sees the result. Envelopes above this many bytes are delivered through a file.
  */
@@ -873,7 +873,7 @@ export class AntigravityRuntime {
     // Validate the binary before asking it to inspect subscription configuration.
     if (this.cliVersion !== AG_VALIDATED_CLI_VERSION) throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy ${AG_VALIDATED_CLI_VERSION}. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
-    // agy 1.5.5, 1.5.13 and 1.5.17 print the effective settings as a TSV block inside `response`,
+    // agy 1.5.5 through 1.5.27 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
     // row is required: a missing or malformed row is indeterminate, not verified disabled.
     const envelope = z.object({ status: z.string(), response: z.string() }).parse(JSON.parse(config))

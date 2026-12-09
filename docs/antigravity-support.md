@@ -2,9 +2,9 @@
 
 Meridian uses the official, signed-in `agy` CLI for subscription-backed generation.
 It does not use a Google model SDK, copy credentials, or fall back to a paid API.
-The CLI gate pins **1.5.17**, with Linux arm64 and x64 evidence.
+The CLI gate pins **1.5.27**, with Linux x64 evidence (and earlier **1.5.17** Linux arm64 evidence).
 Earlier macOS arm64 evidence covers **agy 1.2.7**, **Pi 0.72.1**, and
-**OpenCode V1 1.18.31**. macOS still needs a 1.5.17 re-run. See [live evidence](../E2E.md) and the
+**OpenCode V1 1.18.31**. macOS still needs a 1.5.27 re-run. See [live evidence](../E2E.md) and the
 [setup guide](antigravity.md). New CLI versions require validation.
 
 ## Everyday supported use

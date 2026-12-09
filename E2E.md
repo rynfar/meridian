@@ -301,7 +301,7 @@ Run `node scripts/e2e-antigravity-idle-conversation.mjs <server.js> <pi-integrat
 against unchanged main and candidate builds. The gate pins the verified official
 agy1.2.7 macOS ARM64 binary hash and uses actual Pi1.1.0/Gemini3.8FlashLow.
 That pin predates the 1.5.x compatibility gates: until this gate is re-verified
-on macOS with agy 1.5.17 (new binary hash), it cannot run against a current
+on macOS with agy 1.5.27 (new binary hash), it cannot run against a current
 build, which refuses 1.2.7.
 It validates the real provider-specific Pi retry integration against a local
 fixture before allowing generation, and retains its request-ID check at native
@@ -954,9 +954,9 @@ It never uses a Gemini API key or the Python SDK.
 For an owned official CLI pin, set `AGY_CLI_DISABLE_AUTO_UPDATE=true` and verify
 its executable hash and version before/after the flow. The CLI can otherwise
 replace itself after an initial version check. Run
-`node scripts/e2e-antigravity-account-settings.mjs /owned/official-agy-1.5.17 /owned/empty-project /owned/settings-proof.json`
+`node scripts/e2e-antigravity-account-settings.mjs /owned/official-agy-1.5.27 /owned/empty-project /owned/settings-proof.json`
 to capture only whitelisted effective setting types/flags with per-command
-binary identity checks. The tested 1.5.5, 1.5.13, and 1.5.17 accounts print effective settings as a
+binary identity checks. The tested 1.5.5, 1.5.13, 1.5.17, and 1.5.27 accounts print effective settings as a
 TSV block (`response`) with a `useG1Credits\tfalse` row; missing or malformed
 credits are not verified disabled. (agy 1.2.7 printed a typed
 `command.data.config` object instead.)
@@ -1007,7 +1007,8 @@ reported 1,048,576 for the tested Gemini models, 250,000 for
 `gpt-oss-120b-medium`. On source `a8a5f225`, JSON and SSE text worked, a
 client tool continuation succeeded, and a warm conversation recalled two
 earlier receipts with 584,513 cache-read tokens. See the PR for the Linux x64
-verification of the integrated changes. macOS still needs a 1.5.17 run.
+expected to remain valid as the CLI gate moves to 1.5.27 alongside Linux
+x64 verification (preserving Cd1s's 1.5.17 Linux arm64 context budget measurements). macOS still needs a 1.5.27 run.
 
 **Verified 2026-11-22 (agy 1.5.13 gate move):** Linux x64 (WSL2), Node 22.15.1,
 official `agy` 1.5.13, `gemini-3.8-flash-low`, Pi 1.3.0. Unchanged main refused
@@ -1242,8 +1243,8 @@ bun scripts/e2e-antigravity-active-history.mjs
 
 Use Bun 1.4.3, Pi 1.1.0 and the official agy 1.2.7 Darwin arm64 binary.
 This gate is frozen to agy 1.2.7 (version and binary-hash asserts); like the
-idle-conversation gate it needs a macOS 1.5.17 refresh before it can run
-against a current build, which pins 1.5.17.
+idle-conversation gate it needs a macOS 1.5.27 refresh before it can run
+against a current build, which pins 1.5.27.
 The gate requires the default subscription with paid credits/custom providers disabled,
 imports the retained public long-history fixture, and requires one exact write
 and a correlated read after joined backend replacement. The newest request,
@@ -9552,7 +9553,7 @@ See [the corrected before/after proof and limits](docs/maintenance/evidence/clau
 ## Antigravity catalogs above 128 client tools
 
 For catalog-validation changes, run `scripts/e2e-antigravity-tool-catalog.mjs`
-with actual OpenCode 1.18.30, official agy 1.5.17 and
+with actual OpenCode 1.18.30, official agy 1.5.27 and
 `gemini-3.8-flash-high`. The recorded catalog evidence used macOS and agy 1.2.7. Two real stdio MCP servers must advertise 129 or 256
 fixture tools to the client. Require the complete client catalog, a tail tool
 beyond index 127, exactly one target invocation, a tool-only random receipt in

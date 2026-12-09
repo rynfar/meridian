@@ -12,7 +12,7 @@ const emit = value => {
 }
 const nativePrompts = []
 async function main(inputPrompt) {
-  if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.17')
+  if (args[0] === '--version') return console.log(process.env.AGY_FIXTURE_VERSION || '1.5.27')
   if (args[0] === 'models') return console.log('fixture-model\tFixture Model\nfixture-model-high\tFixture High\ngemini-fixture-low\tGemini Low\ngemini-fixture-medium\tGemini Medium\ngemini-fixture-high\tGemini High')
   let prompt = args[args.indexOf('-p') + 1]
   if (inputPrompt !== undefined) prompt = inputPrompt
@@ -301,7 +301,7 @@ async function main(inputPrompt) {
   if (prompt.includes('BAD_EXIT')) process.exitCode = 1
   if (prompt.includes('LINGER')) setInterval(() => {}, 1000)
 }
-// agy 1.5.17 spills MCP text above ~10 KB to a harness file the model cannot read.
+// agy 1.5.17+ spills MCP text above ~10 KB to a harness file the model cannot read.
 function mcpValue(result) {
   const text = result.content[0].text
   const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)

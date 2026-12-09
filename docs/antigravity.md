@@ -20,7 +20,7 @@ on a separate port if you already have a Claude service.
 
 ## Feature status
 
-The compatibility gate pins agy **1.5.17**, tested on Linux arm64 and x64.
+The compatibility gate pins agy **1.5.27**, tested on Linux x64 (with earlier **1.5.17** Linux arm64 evidence).
 Earlier macOS arm64 evidence used agy **1.2.7**, Pi **0.72.1** and OpenCode V1
 **1.18.31**. [E2E.md](../E2E.md) records the actual-client evidence.
 
@@ -357,8 +357,8 @@ app does not collect Google credentials or repurpose Claude profile login.
 
 ## Compatibility and operational contract
 
-The text and client-tools path pins official `agy` **1.5.17**. The macOS 1.2.7
-acceptance predates this gate and still needs a re-run with 1.5.17.
+The text and client-tools path pins official `agy` **1.5.27**. The macOS 1.2.7
+acceptance predates this gate and still needs a re-run with 1.5.27.
 An unverified CLI update is refused before a new model process starts. Validate
 new versions with the live gates below before changing the compatibility gate.
 `/health` reports Linux as `preview` and macOS as `supported`. Windows

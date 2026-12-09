@@ -49,7 +49,7 @@ setup, or [deployment](docs/deployment.md) for Homebrew, Docker, and Nix.
 ## Try Antigravity
 
 **Antigravity is included in Meridian 1.74.0 and later as a preview.**
-The compatibility gate is **agy 1.5.17**, tested on Linux x64 and arm64.
+The compatibility gate is **agy 1.5.27**, tested on Linux x64 (with earlier **1.5.17** verification on Linux arm64).
 Earlier macOS arm64 evidence used **agy 1.2.7**, **Pi 0.72.1**, and
 **OpenCode V1 1.18.31**. Other versions need their own verification.
 
