@@ -114,11 +114,13 @@ export class AntigravityRun {
   private replayFinalText = false
   private writtenTokens = 0
   private outputTokens = 0
-  /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
-  private reportedOffset?: number
-  /** writtenTokens just after the latest stdin prompt. */
-  private promptWrites = 0
-  /** agy received a tool-result batch or produced output after the latest reported call. */
+  /** Latest applied parent report: its call's total tokens, writtenTokens when it arrived, and the held round it may not have read; see SPEC.md "Input and context budgets". */
+  private report?: { total: number; writes: number; unread: number }
+  /** Result tokens accepted since the latest applied report or stdin prompt. */
+  private resultsSinceReport = 0
+  private lastUsageIndex?: number
+  private lastActivityIndex?: number
+  /** agy received an input or tool-result batch, or produced output, after the latest reported call. */
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
@@ -220,7 +222,7 @@ export class AntigravityRun {
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens
-    const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
+    const observed = this.report ? this.report.total + this.writtenTokens - this.report.writes + this.report.unread : 0
     return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number, imageTokens = 0): void {
@@ -232,7 +234,10 @@ export class AntigravityRun {
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
-    this.promptWrites = this.writtenTokens
+    this.resultsSinceReport = 0
+    this.activitySinceReport = true
+    this.lastUsageIndex = undefined
+    this.lastActivityIndex = undefined
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
@@ -339,11 +344,23 @@ export class AntigravityRun {
           const cid = step?.conversation_id ?? event.conversation_id
           const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
-          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          const index = step?.step_index
+          const isParentStep = isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")
+          if (isParentStep && !isParentUsage) {
+            this.activitySinceReport = true
+            if (index !== undefined) this.lastActivityIndex = Math.max(this.lastActivityIndex ?? index, index)
+          }
           if (isParentUsage) {
             this.outputTokens += usage.output
-            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-            this.activitySinceReport = false
+            const applied = index === undefined ? this.lastUsageIndex === undefined : this.lastUsageIndex === undefined || index > this.lastUsageIndex
+            if (applied) {
+              // Any write since the previous report opens a new round; a report without new writes keeps the previous round held.
+              const unread = this.writtenTokens > (this.report?.writes ?? 0) ? this.resultsSinceReport : this.report?.unread ?? 0
+              this.report = { total: usage.input + usage.cache + usage.output, writes: this.writtenTokens, unread }
+              this.resultsSinceReport = 0
+              if (index !== undefined) this.lastUsageIndex = index
+              this.activitySinceReport = false
+            }
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
@@ -385,7 +402,8 @@ export class AntigravityRun {
               this.structuredText = JSON.stringify(event.result.structured_output)
             }
             // The final reported call has read every accepted tool result.
-            if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
+            const reportedLast = this.lastActivityIndex === undefined || (this.lastUsageIndex !== undefined && this.lastUsageIndex >= this.lastActivityIndex)
+            if (!this.stopped && !this.activitySinceReport && reportedLast && this.report) this.report.unread = 0
             if (!this.stopped && this.reusable) {
               this.runtime.completed++
               this.pauseModelTimer()
@@ -606,7 +624,9 @@ export class AntigravityRun {
       }
     }
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    const batchTokens = estimateAgTextTokens(batch) + 32 + imageTokens
+    this.writtenTokens += batchTokens
+    this.resultsSinceReport += batchTokens
     this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []

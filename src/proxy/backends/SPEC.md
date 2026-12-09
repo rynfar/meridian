@@ -138,27 +138,66 @@ It charges the larger of two baselines:
   file reads, which the local baseline cannot see. On single-step runs,
   non-parent child reports (`tool`, `subagent`, or a `conversation_id` that does
   not match an `init`/restored parent ID; frames omitting `conversation_id`
-  follow `step_type`) do not overwrite `reportedOffset` or inflate local
+  follow `step_type`) do not replace the applied report or inflate local
   `outputTokens`; frames carrying a non-matching `conversation_id` also do not
   set `activitySinceReport` or block terminal write credit. Multi-step history
   loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
   differing from an established parent ID (native subagents use the
   single-input policy).
 
-A write counts as seen by a reported call only when the write precedes the
-latest stdin prompt before that report. Tool results travel over MCP and can be
-accepted before the DONE frame of the call that requested them arrives, so
-within a turn a result batch stays charged until agy reports a call after the
-next stdin prompt. This is conservative: in long tool loops a warm process can
-retire earlier, or a result batch can be refused nearer the real limit, than an
-exact per-call ledger would allow.
+Within a turn, Meridian holds the newest round of tool results on top of the
+latest applied report. A round is the tool-result batches accepted between two
+applied reports. When a report arrives after new writes, its round becomes the
+held round. A report with no new writes keeps the round that was already held. The observed baseline is the reported
+call's total, plus every write after that report, plus the held round. A stdin
+prompt drops results that are not yet held from the count, because every call
+after the prompt reads them.
+
+A reported call cannot be credited with everything written before it, for
+three reasons seen in live agy 1.5.13 traces:
+
+- A large result is spilled to a file. The call after the tool step sees only
+  the file pointer and reads the file in later steps, sometimes after it has
+  reported.
+- A report can arrive before the read it covers. In one live loop the order
+  was: requesting call's report, client tool DONE, reading call's report,
+  `read_file` DONE, then the report of the call after the read. That last
+  report brings no new writes, so it keeps the round held.
+- agy can split one model call's tool calls into several client round trips,
+  so one call's results arrive as several batches. Holding only the newest
+  batch undercharged a replayed live loop by a whole spilled result.
+
+The rule does not track reads, so these gaps are accepted:
+
+- A spilled result that agy reads only after a later round arrives, or a paged
+  read of an older spill interleaved with client tool calls, is charged only
+  through the local baseline once its round is replaced.
+- A spill read that runs in parallel with the next client call is charged only
+  through the local baseline when that call reports after its own result
+  arrives. Late reports of this kind were not observed live (0 of 29 spills).
+- After the last client round, that round stays held through native-only steps
+  until another round arrives or the terminal-result credit below applies.
+
+A report is applied only when its index is above the latest applied report's
+index. A late report from an older call must not lower the charge, so a report
+that is not applied changes neither the observed baseline, the held round nor
+the record of activity since the report. Once an indexed report has been
+applied, a report without `step_index` is not applied either. When no report
+carries an index, every report is applied. Every report of an input arrives
+before that input's terminal result, so this comparison, and the activity
+indexes used by the terminal-result credit, restart with each stdin input.
 
 At a successful terminal result no client tool is pending. When agy reported a
-call after its last activity (an accepted result batch, or any response, tool
-or subagent step, with or without text), that reported call is the final one and has read every
-write, so all writes are credited. When agy produced activity after its latest
-report, for example when the call that requested a batch reports late and the
-final call reports nothing, the writes stay charged.
+call after its last activity (a stdin input, an accepted result batch, or any
+response, tool or subagent step, with or without text), that reported call is
+the final one and has read every write, so the held round is released. When
+agy produced activity after its latest report, the round stays held. An input
+that ends without an applied report, such as an empty result, therefore leaves
+the previous input's round held. Indexed frames
+decide this by index: the latest applied report's index must be at least the
+highest index of any parent activity frame. A requesting call's late report
+that arrives after the final call's text therefore does not release the round,
+even though it is the last frame before the result.
 
 A priming report that leaves no room for the next history or request part
 stops the load with the 400 `prompt is too long` error before Meridian writes
