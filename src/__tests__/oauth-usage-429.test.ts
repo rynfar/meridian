@@ -184,7 +184,7 @@ describe("OAuth usage 429 cooldown", () => {
     await fetchOAuthUsageResult(shortOpts)
     expect(calls).toBe(2)
 
-    // 2nd 429: min(90s, 144s) = 90s, not 144s; forced refresh succeeds right at 90s before stale expiry.
+    // 2nd 429: min(90s, 144s) = 90s, not 144s; retry is unlocked at the 90s cap boundary.
     now += 1
     await fetchOAuthUsageResult(shortOpts)
     expect(calls).toBe(3)
@@ -219,7 +219,7 @@ describe("OAuth usage 429 cooldown", () => {
     await fetchOAuthUsageResult(floorWins)
     expect(calls).toBe(3)
 
-    // Floor > 15m: both hinted and unhinted 429s clamp at 15 minutes.
+    // Floor > 15m: both unhinted and hinted 429s clamp at 15 minutes.
     const capWins = { ...opts, profileId: "cap-wins", rateLimitBackoffMs: 3_600_000 }
     respond = () => new Response("rate limited", { status: 429 })
     await fetchOAuthUsageResult(capWins)
@@ -227,8 +227,53 @@ describe("OAuth usage 429 cooldown", () => {
     await fetchOAuthUsageResult(capWins)
     expect(calls).toBe(4)
     now += 1
+    respond = () => new Response("rate limited", { status: 429, headers: { "Retry-After": "3600" } })
     await fetchOAuthUsageResult(capWins)
     expect(calls).toBe(5)
+    now += 15 * 60_000 - 1
+    await fetchOAuthUsageResult(capWins)
+    expect(calls).toBe(5)
+    now += 1
+    await fetchOAuthUsageResult(capWins)
+    expect(calls).toBe(6)
+  })
+
+  test("rateLimitBackoffMs: 0 disables unhinted throttling while honoring Retry-After up to cap", async () => {
+    const zeroFloor = { ...opts, profileId: "zero-floor", rateLimitBackoffMs: 0, staleMaxMs: 120_000 }
+    await fetchOAuthUsageResult(zeroFloor)
+    await fetchOAuthUsageResult(zeroFloor)
+    expect(calls).toBe(2)
+
+    respond = () => new Response("rate limited", { status: 429, headers: { "Retry-After": "300" } })
+    await fetchOAuthUsageResult(zeroFloor)
+    expect(calls).toBe(3)
+    now += 120_000 - 1
+    await fetchOAuthUsageResult(zeroFloor)
+    expect(calls).toBe(3)
+    now += 1
+    await fetchOAuthUsageResult(zeroFloor)
+    expect(calls).toBe(4)
+  })
+
+  test.each([
+    { label: "negative", rateLimitBackoffMs: -5000, staleMaxMs: -1 },
+    { label: "NaN", rateLimitBackoffMs: Number.NaN, staleMaxMs: Number.NaN },
+  ])("$label options fall back to defaults without disabling throttling", async ({ rateLimitBackoffMs, staleMaxMs }) => {
+    const invalidOpts = { ...opts, profileId: `invalid-${rateLimitBackoffMs}`, rateLimitBackoffMs, staleMaxMs }
+    await fetchOAuthUsageResult(invalidOpts)
+    now += 60_000 - 1
+    await fetchOAuthUsageResult(invalidOpts)
+    expect(calls).toBe(1)
+    now += 1
+    respond = () => new Response("rate limited", { status: 429, headers: { "Retry-After": "3600" } })
+    await fetchOAuthUsageResult(invalidOpts)
+    expect(calls).toBe(2)
+    now += 15 * 60_000 - 1
+    await fetchOAuthUsageResult(invalidOpts)
+    expect(calls).toBe(2)
+    now += 1
+    await fetchOAuthUsageResult(invalidOpts)
+    expect(calls).toBe(3)
   })
 
   test("preserves no-hint escalation across hinted 429s and non-429 errors until 200", async () => {

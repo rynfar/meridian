@@ -813,11 +813,15 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
   return withProvenance(cacheKey, await fetchOAuthUsageImpl(opts))
 }
 
+function nonNegativeFiniteMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
 async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsageResult> {
   const ttl = opts?.ttlMs ?? Math.min(CACHE_TTL_MS_MAX, Math.max(CACHE_TTL_MS_DEFAULT, envIntValue("USAGE_CACHE_TTL_MS") ?? 0))
   const cacheKey = opts?.profileId ?? DEFAULT_KEY
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch
-  const staleMaxMs = opts?.staleMaxMs ?? STALE_MAX_MS_DEFAULT
+  const staleMaxMs = nonNegativeFiniteMs(opts?.staleMaxMs, STALE_MAX_MS_DEFAULT)
 
   // On transient failure, serve the last-good snapshot (bounded) instead of
   // null — a credential-read blip or upstream 5xx should not blank the
@@ -871,7 +875,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   }
 
   const store = opts?.store ?? createPlatformCredentialStore({ claudeConfigDir: opts?.claudeConfigDir })
-  const rateLimitBackoffMs = opts?.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS_DEFAULT
+  const rateLimitBackoffMs = nonNegativeFiniteMs(opts?.rateLimitBackoffMs, RATE_LIMIT_BACKOFF_MS_DEFAULT)
   const refresh = opts?.refreshImpl ?? refreshOAuthToken
 
   async function fetchAndCacheUsage(): Promise<RawUsageResult> {
@@ -915,7 +919,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result) {
         if (result.__status === 429) {
-          const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(0, rateLimitBackoffMs))
+          const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, rateLimitBackoffMs)
           // Respect the configured stale window (still bounded below by the
           // effective floor and above by the 15-minute hard cap) in both branches
           // so retries cannot starve a refreshing snapshot beyond staleMaxMs.
