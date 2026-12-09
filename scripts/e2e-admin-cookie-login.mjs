@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import http from "node:http"
 import https from "node:https"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 
 function parseArgs(argv) {
   const args = {}
@@ -461,6 +461,21 @@ try {
   }
   assert.equal(scopeResults.sameOriginReload, 200)
 
+  // Navigate real Chromium to /providers and verify its client-side /providers/view fetch renders Claude in the live DOM.
+  const providersLoad = browser.waitForEvent("Page.loadEventFired")
+  await browser.send("Page.navigate", { url: `${candOrigin}/providers` })
+  await providersLoad
+  const providersDomRenderedClaude = await browser.evaluate(`(async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const container = document.getElementById("providers-content") || document.body;
+      if (container && container.innerText.includes("Claude")) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  })()`)
+  assert.equal(providersDomRenderedClaude, true, "Rendered /providers DOM did not contain Claude")
+
   // 4. Sibling-port CSRF <form method="post"> against /plugins/reload & /logout from attackerOrigin.
   const csrfReloadNet = browser.waitForEvent(
     "Network.responseReceived",
@@ -532,7 +547,7 @@ try {
   const evidence = {
     passed: true,
     browser: browser.browserVersion,
-    chromePath,
+    chromeBinary: basename(chromePath),
     baseline: baselineProof,
     candidate: {
       gitHead: gitHead(meridianRoot),
@@ -553,6 +568,7 @@ try {
       },
       adminStatuses: scopeResults.admin,
       providersViewRenderedClaude: scopeResults.providersHasClaude,
+      providersDomRenderedClaude,
       rejectedApiStatuses: scopeResults.api,
       sameOriginReloadStatus: scopeResults.sameOriginReload,
       csrfSiblingPort: {
