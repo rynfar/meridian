@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdtempSync, realpathSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -252,6 +252,9 @@ try {
   if (turn4.finish === "tool_calls") {
     const narrowedCall = turn4.message.tool_calls[0]
     assert(narrowedCall && narrowedCall.function?.name === "terminal", "narrowed retry did not call terminal")
+    const narrowedArgs = JSON.parse(narrowedCall.function.arguments)
+    assert.equal(typeof narrowedArgs.command, "string", "narrowed retry did not supply a command string")
+    assert.notEqual(narrowedArgs.command.trim(), "cat build.log", "retry repeated full cat build.log instead of narrowing")
     await sleep(2000)
     const turn4Narrowed = await chat("turn-4-narrowed-result", {
       prompt_cache_key: threadId,
@@ -298,7 +301,22 @@ try {
   assert(turn5.message.content.includes(" per result ("), "turn 5 note did not name the per-result limit")
   assert(turn5.message.content.length < 20_000, `the oversized result leaked into turn 5 (${turn5.message.content.length} chars)`)
 
-  console.log(JSON.stringify({ pass: true, model, meridianRoot, serverModule, root, threadId, session: turn1.row.sdkSessionId }))
+  const healthRes = await fetch(`${base}/health`)
+  const health = healthRes.ok || healthRes.status === 503 ? await healthRes.json() : {}
+  const pkg = JSON.parse(readFileSync(join(meridianRoot, "package.json"), "utf8"))
+  const sdkVersion = pkg?.dependencies?.["@anthropic-ai/claude-agent-sdk"] ?? null
+  console.log(JSON.stringify({
+    pass: true,
+    model,
+    node: process.version,
+    sdk: sdkVersion,
+    build: health.build ?? null,
+    meridianRoot,
+    serverModule,
+    root,
+    threadId,
+    session: turn1.row.sdkSessionId,
+  }))
 } finally {
   await instance.close()
 }
