@@ -9,7 +9,7 @@
  * publishing the fork, anything else replays fresh.
  */
 
-import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test"
+import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime } from "bun:test"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -21,11 +21,12 @@ type ScriptBlock = { type?: string; id?: string; name?: string; input?: unknown 
 type ScriptMessage = { type?: string; message?: { content?: unknown } }
 /** Per-query SDK scripts, consumed one per `query()`; empty leaves `mockMessages` in charge. */
 let scripts: object[][] = []
-const queries: Array<{ resume?: string; fork: boolean; resumeAt?: string; prompt?: unknown }> = []
+const queries: Array<{ resume?: string; fork: boolean; resumeAt?: string; prompt?: unknown; env?: Record<string, string | undefined> }> = []
 /** When set, the query with this index reports `started` and waits for `release` before it answers. */
 let hold: { index: number; started: () => void; release: Promise<void> } | undefined
 /** Resumes of this session id are refused as a transcript that no longer exists. */
 let goneSession: string | undefined
+let extraUsageOnResume = false
 
 installSdkMock(() => ({
   query: (params: { prompt?: unknown; options?: Record<string, unknown> }) => {
@@ -35,6 +36,7 @@ installSdkMock(() => ({
       fork: options.forkSession === true,
       resumeAt: typeof options.resumeSessionAt === "string" ? options.resumeSessionAt : undefined,
       prompt: params.prompt,
+      env: options.env as Record<string, string | undefined> | undefined,
     }) - 1
     const sessionId = resolveMockSdkSessionId(options, "omp-side-call-session")
     const held = hold?.index === index ? hold : undefined
@@ -46,6 +48,9 @@ installSdkMock(() => ({
       if (held) await held.release
       if (goneSession !== undefined && options.resume === goneSession) {
         throw new Error(`No conversation found with session ID: ${goneSession}`)
+      }
+      if (extraUsageOnResume && typeof options.resume === "string") {
+        throw new Error("Out of extra usage")
       }
       for (const msg of script) {
         yield { ...msg, session_id: sessionId }
@@ -102,7 +107,11 @@ async function post(app: { fetch: (request: Request) => Response | Promise<Respo
     body: JSON.stringify(body),
   }))
   expect(res.status).toBe(200)
-  await res.json()
+  if (res.headers.get("content-type")?.includes("text/event-stream")) {
+    expect(await res.text()).toContain("event: message_stop")
+  } else {
+    await res.json()
+  }
 }
 
 describe("Oh My Pi side calls", () => {
@@ -168,6 +177,78 @@ describe("Oh My Pi side calls", () => {
     expect(typeof source).toBe("string")
     expect(queries[1]?.fork).toBe(true)
     expect(queries[2]?.resume).toBe(source)
+    // A warm fork writes only its own tail, at the 5-minute rate.
+    expect(queries[1]?.env?.FORCE_PROMPT_CACHING_5M).toBe("1")
+  })
+
+  it("fork a side call over a conversation idle past the one-hour cache at the default cache tier", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    // The conversation's one-hour cache has expired: the fork writes the whole
+    // history again, and the next turn must be able to read that entry.
+    setSystemTime(new Date(Date.now() + 61 * 60_000))
+    try {
+      await post(app, turn(FIRST, ANSWER, RECAP), sideHeaders)
+      await post(app, turn(FIRST, ANSWER, { role: "user", content: "now update the changelog" }), mainHeaders)
+    } finally {
+      setSystemTime()
+    }
+
+    const lines = requestLines()
+    expect(lines).toHaveLength(3)
+    expect(lines[1]).toContain("auxiliary=fork:cold")
+    expect(queries[1]?.fork).toBe(true)
+    expect(queries[1]?.env?.FORCE_PROMPT_CACHING_5M).toBeUndefined()
+    expect(lines[2]).toContain("lineage=continuation")
+    expect(queries[2]?.resume).toBe(queries[1]?.resume)
+  })
+
+  it("keep the 5-minute pin for a cold side call that asks for it, or whose fork falls back to a fresh replay", async () => {
+    const delay = process.env.MERIDIAN_BUSY_RETRY_DELAY_MS
+    process.env.MERIDIAN_BUSY_RETRY_DELAY_MS = "0"
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    setSystemTime(new Date(Date.now() + 61 * 60_000))
+    try {
+      await post(app, turn(FIRST, ANSWER, RECAP), { ...sideHeaders, "x-meridian-cache-ttl": "5m" })
+      expect(queries[1]?.fork).toBe(true)
+      expect(queries[1]?.env?.FORCE_PROMPT_CACHING_5M).toBe("1")
+      // The fork's source is gone: the side call replays fresh, a transcript
+      // no turn of the conversation reads, at the 5-minute rate.
+      goneSession = queries[1]?.resume
+      queries.length = 0
+      await post(app, turn(FIRST, ANSWER, RECAP), sideHeaders)
+      expect(queries[0]?.resume).toBe(goneSession)
+      expect(queries[0]?.env?.FORCE_PROMPT_CACHING_5M).toBeUndefined()
+      expect(queries.at(-1)?.resume).toBeUndefined()
+      expect(queries.at(-1)?.env?.FORCE_PROMPT_CACHING_5M).toBe("1")
+    } finally {
+      setSystemTime()
+      goneSession = undefined
+      if (delay === undefined) delete process.env.MERIDIAN_BUSY_RETRY_DELAY_MS
+      else process.env.MERIDIAN_BUSY_RETRY_DELAY_MS = delay
+    }
+  })
+
+  it.each([["JSON", false], ["SSE", true]] as const)("restore the 5-minute pin after a cold fork receives an Extra Usage refusal (%s)", async (_transport, stream) => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    setSystemTime(new Date(Date.now() + 61 * 60_000))
+    extraUsageOnResume = true
+    try {
+      await post(app, { ...turn(FIRST, ANSWER, RECAP), stream }, sideHeaders)
+    } finally {
+      extraUsageOnResume = false
+      setSystemTime()
+    }
+
+    const [, fork, replay] = queries
+    expect(queries).toHaveLength(3)
+    expect(fork?.fork).toBe(true)
+    expect(fork?.resume).toBeDefined()
+    expect(fork?.env?.FORCE_PROMPT_CACHING_5M).toBeUndefined()
+    expect(replay?.resume).toBeUndefined()
+    expect(replay?.env?.FORCE_PROMPT_CACHING_5M).toBe("1")
   })
 
   it("fork under a session key an extension suffixed", async () => {

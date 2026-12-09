@@ -44,6 +44,7 @@ import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } 
 import {
   CacheKeepaliveScheduler,
   cacheKeepaliveAccountBlock,
+  PROMPT_CACHE_TTL_MS,
   classifyCacheTier,
   resolveCacheKeepaliveMode,
   resolveCacheKeepaliveMaxBeats,
@@ -3295,15 +3296,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // (layoutReplayBlocks). The API rejects a longer-lived breakpoint
         // after a shorter one, and the CLI may choose 1h for its own, so pin
         // the CLI to 5 minutes for these requests. The pin is decided before
-        // the lineage and also covers an auxiliary fork: the fork still reads
-        // the conversation's cache (TTL is not part of a cache hit), and the
-        // tail only it writes, which no later turn of the conversation reads,
-        // is written at the cheaper 5-minute rate. Other requests may also
-        // opt in to the same pin with x-meridian-cache-ttl.
+        // the lineage and also covers an auxiliary fork: a fork over a warm
+        // conversation reads its cache, and the tail only it writes, which no
+        // later turn of the conversation reads, is written at the cheaper
+        // 5-minute rate. A fork over a cold conversation drops it (forkCold
+        // below). Other requests may also opt in to the same pin with
+        // x-meridian-cache-ttl.
         const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
-        const envOverrides = cacheTtlEnv
+        const requestEnvOverrides = cacheTtlEnv
           ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
+        // A cold side-call fork resumes without the 5-minute pin (forkCold).
+        let envOverrides = requestEnvOverrides
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
         // clientWorkingDirectory = the client's local path (may not exist here);
         // used for per-project fingerprint bucketing and a system-prompt hint.
@@ -3930,6 +3934,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           && forkLineage.session.currentTranscript?.sessionId === forkLineage.session.claudeSessionId
           ? forkLineage
           : undefined
+        // A fork over a conversation idle past the one-hour cache tier
+        // (durable lastUsedAt: its last published turn; a fork never moves it)
+        // drops the 5-minute pin once it is certain to resume; see proxy-core
+        // SPEC, Per-request cache lifetime.
+        const forkMapping = auxiliaryResume && durableMappingAtTurn.status === "found"
+          && durableMappingAtTurn.session.claudeSessionId === auxiliaryResume.session.claudeSessionId
+          ? durableMappingAtTurn.session
+          : undefined
+        const forkCold = forkMapping !== undefined && Date.now() - forkMapping.lastUsedAt > PROMPT_CACHE_TTL_MS
         // Why a forking adapter's side call replays fresh, for the request log.
         let auxiliaryRefusal: string | undefined = auxiliaryFork && !auxiliaryResume
           ? auxiliaryFork.refusal ?? forkRefusal ?? "no-transcript-locator"
@@ -3937,7 +3950,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // What a fork had to bridge, for the request log: a pending tool
         // checkpoint and the reply still in flight.
         const auxiliaryForkShape = auxiliaryResume
-          ? [forkPending?.length ? "checkpoint" : "", auxiliaryFork?.inFlight ? "in-flight" : ""].filter(Boolean).join("+")
+          ? [forkPending?.length ? "checkpoint" : "", auxiliaryFork?.inFlight ? "in-flight" : "", forkCold ? "cold" : ""].filter(Boolean).join("+")
           : ""
         let lineageResult: LineageResult = auxiliaryResume
           ?? (isIndependentSession
@@ -4505,6 +4518,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           messagesToConvert = executionMessages
         }
       }
+      // Decided only now, once every check that turns a fork into a fresh
+      // replay has run: a replay keeps the pin its 5-minute breakpoint needs.
+      if (forkCold && isResume && !cacheTtl.env) envOverrides = explicitModelPin(requestedModel)
 
       // What this turn leaves if the client stops it mid-stream after output
       // reached it: the published session it resumed, kept behind the
@@ -5577,7 +5593,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay"),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                       effort, thinking, taskBudget, outputFormat, betas, settingSources,
                       codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -5632,7 +5648,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback"),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                       effort, thinking, taskBudget, outputFormat, betas, settingSources,
                       codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -6992,7 +7008,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       yield* runSdkQueryAttempt(buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay"),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                         effort, thinking, taskBudget, outputFormat, betas, settingSources,
                         codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -7043,7 +7059,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       yield* runSdkQueryAttempt(buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback"),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                         effort, thinking, taskBudget, outputFormat, betas, settingSources,
                         codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
