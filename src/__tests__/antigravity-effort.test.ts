@@ -213,6 +213,21 @@ describe("Antigravity effort and thinking budget mapping", () => {
       ["claude-sonnet-low", "claude-sonnet-high"],
     )).toThrow("model slug")
 
+    // A bare family slug plus effort resolves to the account's matching variant.
+    const resolved = parseAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      true,
+      ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"],
+    )
+    expect(resolved.model).toBe("claude-opus-5-5-medium")
+    expect(resolved.output_config?.effort).toBe("medium")
+    // With no matching variant on the account the request still fails explicitly.
+    expect(() => parseAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      true,
+      ["claude-opus-5-5-high"],
+    )).toThrow("model slug")
+
     expect(() => parseAgRequest(
       { ...base(), model: "gemini-fixture-low", thinking: { type: "enabled", budget_tokens: 4096 } },
       false,
