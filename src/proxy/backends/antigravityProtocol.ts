@@ -175,6 +175,21 @@ function isEmptyMessageContent(content: AgMessage["content"]): boolean {
   return content.every(block => block.type === "text" && block.text.trim().length === 0)
 }
 
+// Gemini requires `items` on every array-typed schema property. Claude Code workflow tools
+// declare bare `{ type: "array" }`; backfill an unconstrained item schema recursively.
+function backfillArrayItems(node: unknown, depth: number): { value: unknown; changed: boolean } {
+  if (depth > 32 || !isRecord(node)) return { value: node, changed: false }
+  const out: Record<string, unknown> = {}
+  let changed = false
+  for (const [key, child] of Object.entries(node)) {
+    const rep = backfillArrayItems(child, depth + 1)
+    out[key] = rep.value
+    changed = changed || rep.changed
+  }
+  if (node.type === "array" && node.items === undefined) { out.items = {}; changed = true }
+  return { value: changed ? out : node, changed }
+}
+
 function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools: string[]; steering: Map<number, number[]> } {
   const steering = new Map<number, number[]>()
   if (!isRecord(value)) return { value, droppedTools: [], steering }
@@ -245,6 +260,10 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
       ) {
         dropped.add(tool.name)
         continue
+      }
+      if (isRecord(tool) && isRecord(tool.input_schema)) {
+        const rep = backfillArrayItems(tool.input_schema, 0)
+        if (rep.changed) { kept.push({ ...tool, input_schema: rep.value }); schemaDefaults = true; continue }
       }
       kept.push(tool)
     }

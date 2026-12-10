@@ -229,6 +229,22 @@ describe("Antigravity Anthropic request normalization", () => {
     expect(renderAgPrompt(parsed)).toContain("mcp__searxng__ping")
   })
 
+  it("backfills items on bare array-typed tool schema properties", () => {
+    const parsed = parseAgRequest({
+      ...base(),
+      tools: [{ name: "workflow", description: "run a batch", input_schema: { type: "object", properties: {
+        batch: { type: "array" },
+        items: { type: "array", items: { type: "string" } },
+        nested: { type: "object", properties: { deep: { type: "array" } }, required: [] },
+      }, required: [] } }],
+    })
+    const schema = parsed.tools[0]!.input_schema as Record<string, Record<string, Record<string, unknown>>>
+    expect(schema.properties!.batch!.items).toEqual({})
+    expect(schema.properties!.items!.items).toEqual({ type: "string" })
+    expect((schema.properties!.nested!.properties as Record<string, Record<string, unknown>>).deep!.items).toEqual({})
+    expect(schema.properties!.items!.items).not.toEqual({})
+  })
+
   it("drops historical thinking and redacted_thinking blocks", () => {
     const parsed = parseAgRequest({
       ...base(),
