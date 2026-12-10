@@ -1,4 +1,5 @@
 import { mapStoreMutation } from "./session/storeMutationResult"
+import { effectiveClientTools } from "./toolChanges"
 import { providerPageHtml } from '../telemetry/providerPage'
 import { providerOverview, isProviderFilter } from '../telemetry/providerView'
 import { PAGE_LAYOUTS, isPageLayout, resolvePageLayout, withSavedLayout } from '../telemetry/pageLayout'
@@ -4864,7 +4865,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // client tool call must name the MCP tool the SDK actually registered;
       // otherwise the model may copy a bare client name and call a tool the
       // CLI cannot dispatch (#1107). Keep the same set for MCP registration.
-      let requestTools = Array.isArray(body.tools) ? body.tools : []
+      let requestTools = effectiveClientTools(body.tools, body.messages)
       const clientOmittedTools = !Object.hasOwn(body, "tools")
       const advisorModel = extractAdvisorModel(requestTools)
       if (advisorModel) requestTools = stripAdvisorTools(requestTools)
