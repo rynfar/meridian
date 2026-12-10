@@ -193,6 +193,57 @@ describe("Antigravity Anthropic request normalization", () => {
       ],
     })).toThrow("matching result")
   })
+  it("folds replayed system messages carrying non-text blocks into steering text", () => {
+    const parsed = parseAgRequest({
+      ...base(),
+      messages: [
+        { role: "user", content: "first" },
+        { role: "system", content: [{ type: "text", text: "deferred tools changed" }, { type: "tool_addition", name: "Lookup", description: "now available" }, { type: "tool_removal", name: "Old" }] },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "final" },
+      ],
+    })
+    expect(parsed.messages.map(m => m.role)).toEqual(["user", "user", "assistant", "user"])
+    const folded = parsed.messages[1]!.content
+    expect(Array.isArray(folded) && folded[0]).toEqual({ type: "text", text: expect.stringContaining("[system]\ndeferred tools changed") })
+    expect(JSON.stringify(folded)).toContain("[tool_addition]")
+    expect(JSON.stringify(folded)).toContain("[tool_removal]")
+  })
+  it("drops schema-less non-hosted tool entries under the dropped-tools contract", () => {
+    const { request, droppedTools } = parseAgRequestWithMeta({
+      ...base(),
+      tools: [{ type: "tool_search_tool_bm25_20251121", name: "tool_search_tool_bm25" }, { name: "lookup", input_schema: {} }],
+      tool_choice: { type: "tool", name: "tool_search_tool_bm25" },
+    })
+    expect(droppedTools).toEqual(["tool_search_tool_bm25"])
+    expect(request.tools.map(t => t.name)).toEqual(["lookup"])
+    expect(request.tool_choice).toEqual({ type: "auto" })
+  })
+  it("defaults schema-less MCP tools to an empty object schema and keeps them advertised", () => {
+    const parsed = parseAgRequest({
+      ...base(),
+      tools: [{ name: "mcp__searxng__ping", description: "no-argument MCP tool" }, { name: "lookup", input_schema: {} }],
+    })
+    expect(parsed.tools.map(t => t.name)).toEqual(["mcp__searxng__ping", "lookup"])
+    expect(parsed.tools[0]!.input_schema).toEqual({})
+    expect(renderAgPrompt(parsed)).toContain("mcp__searxng__ping")
+  })
+
+  it("backfills items on bare array-typed tool schema properties", () => {
+    const parsed = parseAgRequest({
+      ...base(),
+      tools: [{ name: "workflow", description: "run a batch", input_schema: { type: "object", properties: {
+        batch: { type: "array" },
+        items: { type: "array", items: { type: "string" } },
+        nested: { type: "object", properties: { deep: { type: "array" } }, required: [] },
+      }, required: [] } }],
+    })
+    const schema = parsed.tools[0]!.input_schema as Record<string, Record<string, Record<string, unknown>>>
+    expect(schema.properties!.batch!.items).toEqual({})
+    expect(schema.properties!.items!.items).toEqual({ type: "string" })
+    expect((schema.properties!.nested!.properties as Record<string, Record<string, unknown>>).deep!.items).toEqual({})
+    expect(schema.properties!.items!.items).not.toEqual({})
+  })
 
   it("drops historical thinking and redacted_thinking blocks", () => {
     const parsed = parseAgRequest({
@@ -363,7 +414,9 @@ describe("Antigravity Anthropic request normalization", () => {
     expect(() => parseAgRequest({ ...base(), tools: [{ type: "web_search_20250305", name: 123 }] })).toThrow("tools")
     expect(() => parseAgRequest({ ...base(), tools: [{ type: "web_search_20250305", name: "ws", input_schema: [] }] })).toThrow("tools")
     expect(() => parseAgRequest({ ...base(), system: [{ type: "image", source: {} }] })).toThrow()
-    expect(() => parseAgRequest({ ...base(), messages: [{ role: "system", content: [{ type: "image", source: {} }] }, { role: "user", content: "hi" }] })).toThrow()
+    // A replayed system entry with a non-text block folds into steering text instead of failing the request
+    const foldedSystem = parseAgRequest({ ...base(), messages: [{ role: "system", content: [{ type: "image", source: {} }] }, { role: "user", content: "hi" }] })
+    expect(JSON.stringify(foldedSystem.messages[0]!.content)).toContain("[system]\\n[image]")
     expect(() => parseAgRequest({ ...base(), messages: [{ role: "assistant", content: "only assistant" }] })).toThrow("last message")
   })
 

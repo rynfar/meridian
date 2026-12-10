@@ -271,7 +271,10 @@ in the running context estimate, including for later turns on the same process.
 Before strict schema validation (`antigravityProtocol.ts`), Anthropic requests
 undergo bounded compatibility normalization:
 - Mid-conversation and late `role: "system"` messages are rendered in-place as
-  `[system]`-tagged `role: "user"` messages, preserving message order,
+  `[system]`-tagged `role: "user"` messages (a system entry whose content carries
+  non-text blocks, such as Claude Code's replayed `tool_addition`/`tool_removal`
+  announcements or images, narrates each block into the same steering text instead
+  of returning 400), preserving message order,
   top-level `system`, and `contractKey` (so late system steering can warm-reuse
   without replaying old turns). Prompt compaction keeps the latest actual user
   instruction and subsequent tagged steering text intact without protecting whole
@@ -286,7 +289,7 @@ undergo bounded compatibility normalization:
   `web_search_tool_result`) are rendered as descriptive text while malformed
   known blocks remain strictly rejected. Each complete description is capped at 20,000 UTF-16 code units plus a truncation marker without splitting a surrogate pair. Unrepresentably deep unknown data returns 400.
 - Hosted server tools without `input_schema` (`web_search_*`, `web_fetch_*`,
-  `code_execution_*`) with valid ASCII names (1-64 characters) and string descriptions are dropped; descriptions need no additional length bound because they are not forwarded. A valid `tool_choice` targeting only a dropped tool becomes `auto`, retaining `disable_parallel_tool_use`; malformed choices remain rejected. Dropped tools are exposed via the
+  `code_execution_*`, `advisor_*`, `tool_search_tool*`) with valid ASCII names (1-64 characters) and string descriptions are dropped; descriptions need no additional length bound because they are not forwarded. MCP tools (`mcp__*`) without `input_schema` keep their definition with an empty object schema (the MCP specification allows omitting it). Retained tool schemas get a bounded (depth 32) recursive backfill: an `array`-typed property without `items` gains unconstrained `items: {}` (Gemini rejects array properties lacking `items`). A valid `tool_choice` targeting only a dropped tool becomes `auto`, retaining `disable_parallel_tool_use`; malformed choices remain rejected. Dropped tools are exposed via the
   `x-meridian-dropped-tools` response header (first 16 names, comma-separated),
   with the number of distinct dropped names in `x-meridian-dropped-tools-count`, and logged once
   per request; client-executed Anthropic tools (`bash_*`, `text_editor_*`,

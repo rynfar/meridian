@@ -153,18 +153,41 @@ function normalizeBlockList(blocksInput: unknown[], insideResult: boolean): unkn
 }
 function systemMessageText(content: unknown): string | undefined {
   if (typeof content === "string") return content
-  if (Array.isArray(content) && content.every(item => isRecord(item) && item.type === "text" && typeof item.text === "string")) {
-    return content.map(item => (item as { text: string }).text).join("\n")
+  // A replayed system entry may carry mid-conversation tool_addition/tool_removal or
+  // media blocks; narrate everything into steering text instead of failing the request.
+  if (!Array.isArray(content)) return undefined
+  const parts: string[] = []
+  for (const item of normalizeBlockList(content, false)) {
+    if (isRecord(item) && item.type === "text" && typeof item.text === "string") parts.push(item.text)
+    else if (isRecord(item)) parts.push(describeUnknownBlock(item))
+    else if (typeof item === "string") parts.push(item)
   }
-  return undefined
+  return parts.join("\n")
 }
 const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
-const HOSTED_SERVER_TOOL_TYPE = /^(web_search|web_fetch|code_execution)_/
-
+// Schema-less typed entries the CLI cannot advertise: hosted Anthropic server tools
+// (search, fetch, code execution, advisor) and Claude Code tool-search stubs.
+// Client-executed and name-only custom tools stay rejected.
+const DROPPABLE_SERVER_TOOL_TYPE = /^(web_search|web_fetch|code_execution|advisor|tool_search_tool)/
 function isEmptyMessageContent(content: AgMessage["content"]): boolean {
   if (typeof content === "string") return content.trim().length === 0
   if (content.length === 0) return true
   return content.every(block => block.type === "text" && block.text.trim().length === 0)
+}
+
+// Gemini requires `items` on every array-typed schema property. Claude Code workflow tools
+// declare bare `{ type: "array" }`; backfill an unconstrained item schema recursively.
+function backfillArrayItems(node: unknown, depth: number): { value: unknown; changed: boolean } {
+  if (depth > 32 || !isRecord(node)) return { value: node, changed: false }
+  const out: Record<string, unknown> = {}
+  let changed = false
+  for (const [key, child] of Object.entries(node)) {
+    const rep = backfillArrayItems(child, depth + 1)
+    out[key] = rep.value
+    changed = changed || rep.changed
+  }
+  if (node.type === "array" && node.items === undefined) { out.items = {}; changed = true }
+  return { value: changed ? out : node, changed }
 }
 
 function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools: string[]; steering: Map<number, number[]> } {
@@ -218,11 +241,18 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
   const dropped = new Set<string>()
   if (Array.isArray(value.tools)) {
     const kept: unknown[] = []
+    let schemaDefaults = false
     for (const tool of value.tools) {
+      // MCP tool definitions may legitimately omit inputSchema (MCP spec: no arguments).
+      if (isRecord(tool) && tool.input_schema === undefined && typeof tool.name === "string" && tool.name.startsWith("mcp__")) {
+        kept.push({ ...tool, input_schema: {} })
+        schemaDefaults = true
+        continue
+      }
       if (
         isRecord(tool) &&
         typeof tool.type === "string" &&
-        HOSTED_SERVER_TOOL_TYPE.test(tool.type) &&
+        DROPPABLE_SERVER_TOOL_TYPE.test(tool.type) &&
         tool.input_schema === undefined &&
         typeof tool.name === "string" &&
         VALID_TOOL_NAME.test(tool.name) &&
@@ -231,9 +261,13 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
         dropped.add(tool.name)
         continue
       }
+      if (isRecord(tool) && isRecord(tool.input_schema)) {
+        const rep = backfillArrayItems(tool.input_schema, 0)
+        if (rep.changed) { kept.push({ ...tool, input_schema: rep.value }); schemaDefaults = true; continue }
+      }
       kept.push(tool)
     }
-    if (dropped.size) {
+    if (dropped.size || schemaDefaults) {
       next.tools = kept
       const keptNames = new Set(kept.filter(isRecord).map(t => t.name).filter((n): n is string => typeof n === "string"))
       if (isRecord(value.tool_choice)) {
@@ -330,6 +364,13 @@ function applyAgEffortAndBudget(request: AgRequest, availableModels?: readonly s
         return request
       }
     }
+    // A bare family slug (claude-opus-5-5) plus effort selects the account's matching
+    // variant when it exists; a suffixed slug stays authoritative (mismatch still throws).
+    if (!gemini && availableModels?.includes(`${request.model}-${effort}`)) {
+      request.model = `${request.model}-${effort}`
+      request.output_config = { ...request.output_config, effort }
+      return request
+    }
     if (!request.model.endsWith("-" + effort)) {
       throw new AntigravityError("This agy model does not support the requested effort override; select the matching low/medium/high/xhigh model slug from /v1/models")
     }
@@ -359,7 +400,7 @@ export async function resolveAgRequest(
   const inputEffort = isRecord(value) && isRecord(value.output_config) ? value.output_config.effort : undefined
   const budgetAdapted = request.thinking?.type === "enabled"
   const gemini = parseGeminiModel(inputModel)
-  const needsDiscovery = gemini && (budgetAdapted || (!gemini.suffix && request.output_config?.effort !== undefined))
+  const needsDiscovery = (gemini && (budgetAdapted || !gemini.suffix && request.output_config?.effort !== undefined)) || (request.output_config?.effort !== undefined && !/-(low|medium|high|xhigh)$/.test(inputModel))
   applyAgEffortAndBudget(request, needsDiscovery ? await discoverModels() : undefined)
   return { ...result, budgetAdapted, effortAdapted: request.model !== inputModel || request.output_config?.effort !== inputEffort }
 }
