@@ -285,7 +285,7 @@ function profilesPage(answer: { status: number; body: unknown } = { status: 200,
   const asked: string[] = []
   const posted: Array<Record<string, unknown>> = []
   const sandbox: Record<string, unknown> = {
-    freeResetView, freeResetOutcomeText, esc: textEsc, Date, JSON, Number, Math, String, Object,
+    freeResetView, freeResetOutcomeText, esc: textEsc, Date: { now: () => NOW }, JSON, Number, Math, String, Object,
     labelForWindow: (w: string) => (w === "seven_day_fable" ? "7d Fable" : w),
     redeemingReset: null, resetOutcomes: Object.create(null), refreshes: 0, accept: true,
     confirm: (text: string) => { asked.push(text); return sandbox.accept },
