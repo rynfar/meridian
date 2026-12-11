@@ -14,7 +14,9 @@ export async function runGrepTool(args: { pattern: string; path?: string; includ
   try {
     const searchPath = args.path || getCwd()
     const includePattern = args.include || "*"
-    const grepArgs = ["-rn", `--include=${includePattern}`, args.pattern, searchPath]
+    // -e and -- keep a pattern or path that starts with "-" from being read
+    // as a grep option (e.g. a search for "--verbose" or "-1").
+    const grepArgs = ["-rn", `--include=${includePattern}`, "-e", args.pattern, "--", searchPath]
     const { stdout } = await execFileAsync("grep", grepArgs, { maxBuffer: 10 * 1024 * 1024 })
     return {
       content: [{ type: "text" as const, text: stdout || "(no matches)" }]
