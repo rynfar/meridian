@@ -397,6 +397,98 @@ describe("ChatGPT image generation", () => {
   })
 })
 
+describe("ChatGPT dispatch diagnostics", () => {
+  const message = "private-fixture-message https://example.test/?token=fixture-query-value"
+  const unknownName = "PrivateFixtureError"
+  const unknownCode = "PRIVATE_FIXTURE_CODE"
+  const getterMessage = "private-fixture-getter-error"
+
+  const cases = [
+    {
+      scenario: "the request aborts with a generic fetch rejection",
+      abort: true, result: new Error(message),
+      reason: "cancelled", name: "Error", code: undefined,
+    },
+    {
+      scenario: "fetch throws AbortError without aborting the request",
+      abort: false, result: new DOMException(message, "AbortError"),
+      reason: "upstream_unreachable", name: "AbortError", code: undefined,
+    },
+    {
+      scenario: "fetch wraps a network cause",
+      abort: false, result: new TypeError(message, { cause: Object.assign(new Error(message), { code: "ECONNREFUSED" }) }),
+      reason: "upstream_unreachable", name: "TypeError", code: "ECONNREFUSED",
+    },
+    {
+      scenario: "Bun fetch reports a direct network code",
+      abort: false, result: Object.assign(new Error(message), { code: "ConnectionRefused" }),
+      reason: "upstream_unreachable", name: "Error", code: "ConnectionRefused",
+    },
+    {
+      scenario: "fetch rejects with unrecognized metadata",
+      abort: false, result: Object.assign(new Error(message), { name: unknownName, code: unknownCode }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+    {
+      scenario: "reading the exception metadata throws",
+      abort: false,
+      result: Object.defineProperty(Object.assign(new Error(message), { code: "ECONNREFUSED" }), "name", {
+        get() { throw new Error(getterMessage) },
+      }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+    {
+      scenario: "a response throws during stream relabeling after fetch succeeds",
+      abort: false,
+      result: Object.defineProperty(new Response("fixture"), "headers", {
+        get() { throw new TypeError(getterMessage) },
+      }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+  ]
+
+  for (const { scenario, abort, result, reason, name, code } of cases) {
+    it(`records only safe diagnostics when ${scenario}`, async () => {
+      writePool([account(0), account(1)])
+      const { app } = await server("follow-external")
+      const controller = new AbortController()
+      respond = async () => {
+        if (abort) controller.abort(new Error("private-fixture-abort-reason"))
+        if (result instanceof Response) return result
+        throw result
+      }
+      const stderr = spyOn(console, "error").mockImplementation(() => undefined)
+
+      try {
+        const response = await app.fetch(new Request(responses(LUNA), { signal: controller.signal }))
+        expect(response.status).toBe(502)
+        expect(upstreamCalls.map(call => [call.url, call.accountId])).toEqual([[CODEX_URL, "workspace-0"]])
+        const body = await response.text()
+        if (abort) expect(body).toBe("")
+        else expect(JSON.parse(body)).toMatchObject({ error: { type: "api_error", code: null } })
+        const [metric] = telemetryStore.getRecent({ limit: 1 })
+        expect(metric).toMatchObject({ adapter: "chatgpt", status: 502, error: reason })
+        for (const key of ["errorStage", "errorName", "errorCode"]) expect(metric).not.toHaveProperty(key)
+
+        const logs = stderr.mock.calls.map(call => call.join("\n"))
+        const turnLogs = logs.filter(line => line.includes(` ${metric?.requestId} chatgpt `))
+        expect(turnLogs).toHaveLength(1)
+        const fields = [...(turnLogs[0]?.match(/\b(?:attempts|error(?:_stage|_name|_code)?)=\S+/g) ?? [])]
+        expect(fields.sort()).toEqual([
+          "attempts=0", `error=${reason}`, ...(result instanceof Response ? [] : ["error_stage=fetch"]),
+          ...(name ? [`error_name=${name}`] : []), ...(code ? [`error_code=${code}`] : []),
+        ].sort())
+        const diagnostics = JSON.stringify({ body, metric, logs })
+        for (const privateValue of ["private-fixture-message", "https://example.test/", "fixture-query-value", "private-fixture-abort-reason", unknownName, unknownCode, getterMessage]) {
+          expect(diagnostics).not.toContain(privateValue)
+        }
+      } finally {
+        stderr.mockRestore()
+      }
+    })
+  }
+})
+
 describe("follow-external never refreshes and never writes", () => {
   it("answers expired tokens with an owner-must-refresh error, without a token call or a write", async () => {
     writePool([account(0, { expiresAt: NOW - 1 }), account(1, { expiresAt: NOW + 10_000 })])
