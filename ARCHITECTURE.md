@@ -271,6 +271,7 @@ src/
 │   ├── sessionTree.ts         ← Live parent→child request registry; subtree cancellation (PURE bookkeeping)
 │   ├── cacheKeepalive.ts      ← Operator-enabled prompt-cache keepalive: eligibility, account exclusions, schedule (PURE)
 │   ├── cacheKeepaliveRunner.ts ← One read-only keepalive beat on the server's gated SDK path, never persisted
+│   ├── netUsage.ts            ← Opt-in client-facing usage without the SDK/Meridian prompt prefix: subtraction order and calibration cache (PURE)
 │   ├── shutdown.ts            ← HTTP drain, retained cleanup deadlines and connection tracking
 │   ├── inflight.ts            ← Per-upstream in-flight request counts for GET /inflight (PURE bookkeeping)
 │   ├── admissionHold.ts       ← Bounded per-instance generation reservations for the best-effort POST /drain hold

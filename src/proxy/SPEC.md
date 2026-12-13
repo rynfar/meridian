@@ -308,6 +308,38 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     session it keeps behind the interrupted-turn check (see `session` →
     *Interrupted turns*) stays untracked until a later turn writes the
     one-hour tier.
+- **Opt-in net usage (`netUsage.ts`).** Off by default; `MERIDIAN_NET_USAGE`
+  is an integer or `auto`, re-read per request.
+  - *Why.* The SDK and Meridian put a fixed prefix in front of every request
+    and upstream counts it. A gateway that bills its callers per token from
+    the returned `usage` charges them for that prefix.
+  - *Only the response is net.* The subtraction is applied where `usage` is
+    written to the client (`/v1/messages` JSON, `message_start`,
+    `message_delta`, and the synthesized `message_start` frames); the OpenAI
+    routes inherit it through the inner hop. `lastUsage`, the log line,
+    telemetry and stored context usage stay as upstream reported, because
+    they describe what the account spent.
+  - *Order.* Cache reads, then cache writes (five-minute before one-hour),
+    then uncached input, never below zero: the prefix is the start of the
+    prompt, so it is the first thing read from or written to the cache. A
+    `message_delta` is reduced against the merged usage of its stream, so it
+    loses the same amounts as its `message_start` even when it repeats only
+    some counters.
+  - *Measured, not computed.* Meridian cannot count the prefix: the CLI child
+    assembles the wire request, and tokenizers differ per model. `auto` asks
+    upstream instead, with one one-word request per profile, adapter, model
+    and prompt configuration through the public route
+    (`x-meridian-source: fork-net-usage-calibration`, an independent flow that
+    never resumes or publishes a session), and keeps the result for the
+    process lifetime.
+  - *Never waits.* The measurement runs in the background and requests that
+    arrive before it lands report raw usage. Waiting would put a second model
+    call in front of the first reply and could deadlock an instance limited
+    to one concurrent request.
+  - *Errs toward the client's side.* A 16-token allowance for the probe's own
+    turn is left in, and a turn made of several internal model calls has the
+    prefix subtracted once.
+
 - **Opt-in client tool result bounds (`toolResultLimits.ts`).** Disabled by
   default when `MERIDIAN_MAX_TOOL_RESULT_PCT`, `MERIDIAN_MAX_TURN_RESULTS_PCT`,
   and `MERIDIAN_MAX_TOOL_RESULT_BYTES` are unset (`0` or non-numeric/negative
