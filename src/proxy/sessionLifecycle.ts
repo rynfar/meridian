@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { spawn, spawnSync } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import {
   chmod,
   link,
@@ -1095,6 +1095,8 @@ function signalProcessGroup(processGroupId: number, signal: NodeJS.Signals): voi
     spawnSync("taskkill", ["/PID", String(processGroupId), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
+      timeout: 5_000,
+      killSignal: "SIGKILL",
     })
     return
   }
@@ -1235,8 +1237,8 @@ try {
   }
   child.stdout?.on("data", collect)
   child.stderr?.on("data", collect)
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
-    child.once("error", rejectExit)
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { error: Error }>((resolveExit) => {
+    child.once("error", (error) => resolveExit({ error }))
     child.once("exit", (code, signal) => resolveExit({ code, signal }))
   })
   let joined = false
@@ -1258,7 +1260,15 @@ try {
     deletionTreeKilled = true
   }
   try {
-    if (!processGroupId) throw new Error("session deletion child has no PID")
+    if (!processGroupId) {
+      if (!await waitForDeletionClosure(originalClosure, joinTimeoutMs)) {
+        throw new DeletionStillRunningError("session deletion child or pipes remain unjoined")
+      }
+      // Closure already witnessed the original child's error or exit event.
+      const status = await exited
+      if ("error" in status) throw deletionLaunchError("cannot launch session deletion child", status.error)
+      throw new SessionLifecycleError("session deletion child exited without a PID")
+    }
     const executor = captureProcessIncarnation(processGroupId)
     if (!executor) throw new Error("cannot capture session deletion executor incarnation")
     // The handshake budget starts after incarnation capture and covers only the
@@ -1313,6 +1323,7 @@ try {
       timer.unref?.()
     })
     const status = await Promise.race([exited, timeout])
+    if ("error" in status) throw status.error
     // Exit alone does not establish child/pipe closure. Join the original
     // handle and both captured pipes before accepting any deletion verdict.
     // On win32 the un-detached leader is the entire
@@ -1341,13 +1352,13 @@ try {
     }
   } finally {
     if (timer) clearTimeout(timer)
-    if (!joined) {
+    if (!joined && processGroupId) {
       killDeletionTree()
       const [handleClosed, groupEmpty] = await Promise.all([
         waitForDeletionClosure(originalClosure, joinTimeoutMs),
         // win32: the leader's ChildProcess handle is the only reuse-proof
         // join signal; see the comment on the un-timed-out path above.
-        process.platform === "win32" || !processGroupId
+        process.platform === "win32"
           ? Promise.resolve(true)
           : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
       ])
@@ -2458,7 +2469,14 @@ let sessionGcNodeExecutable: string | undefined
 
 export function getSessionGcNodeExecutable(): string {
   if (typeof process.versions.bun !== "string") return process.execPath
-  if (sessionGcNodeExecutable) return sessionGcNodeExecutable
+  if (sessionGcNodeExecutable) {
+    try {
+      statSync(sessionGcNodeExecutable)
+      return sessionGcNodeExecutable
+    } catch (cause) {
+      if (!hasCode(cause, "ENOENT")) throw deletionLaunchError("cannot inspect cached Node executable for session deletion", cause)
+    }
+  }
 
   // PATH may select a version-manager shim rather than Node. Volta on Windows
   // loses multiline --eval arguments, and its PID identifies the shim instead
@@ -2471,11 +2489,21 @@ export function getSessionGcNodeExecutable(): string {
     windowsHide: true,
   })
   const executable = probe.stdout?.trim()
-  if (probe.error || probe.status !== 0 || !executable || !isAbsolute(executable)) {
+  if (probe.error) throw deletionLaunchError("cannot resolve Node executable for session deletion", probe.error)
+  if (probe.status !== 0 || !executable || !isAbsolute(executable)) {
     throw new SessionLifecycleError("cannot resolve Node executable for session deletion")
   }
-  sessionGcNodeExecutable = realpathSync(executable)
-  return sessionGcNodeExecutable
+  try {
+    sessionGcNodeExecutable = realpathSync(executable)
+    return sessionGcNodeExecutable
+  } catch (cause) {
+    throw deletionLaunchError("cannot resolve Node executable for session deletion", cause)
+  }
+}
+
+function deletionLaunchError(message: string, cause: unknown): SessionLifecycleError {
+  const code = isRecord(cause) && typeof cause.code === "string" ? cause.code : undefined
+  return new SessionLifecycleError(code ? `${message} (${code})` : message, { cause })
 }
 
 function errorMessage(error: unknown): string {
