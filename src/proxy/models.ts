@@ -7,8 +7,7 @@ import { existsSync, readFileSync, statSync } from "fs"
 import { fileURLToPath } from "url"
 import { join, dirname } from "path"
 import { env } from "../env"
-import { isCredentialsReadOnly } from "./credentialsMode"
-import { credentialsFilePathForProfile } from "./tokenRefresh"
+import { credentialsFilePathForProfile, keychainCredentialWriteVersion } from "./tokenRefresh"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { readClaudeAuthStatus } from "./claudeAuthProbe"
@@ -126,7 +125,7 @@ export interface ClaudeAuthStatus {
 }
 
 
-const AUTH_STATUS_CACHE_TTL_MS = 60_000
+const AUTH_STATUS_CACHE_TTL_MS = 10 * 60_000
 /** Retry delay after the first failed auth check. */
 const AUTH_STATUS_FAILURE_TTL_MS = 5_000
 const AUTH_STATUS_FAILURE_MAX_TTL_MS = 5 * 60_000
@@ -169,34 +168,21 @@ let cachedAuthStatusLastSuccessAt = 0
 let cachedAuthStatusIsFailure = false
 let cachedAuthStatusFailures = 0
 let cachedAuthStatusPromise: Promise<ClaudeAuthStatus | null> | null = null
-let cachedAuthStatusCredMtimeMs = 0
+let cachedAuthCredentialStamp: string | undefined
 
-/**
- * Credential-file mtime used to invalidate the auth-status cache, or 0 when
- * that invalidation does not apply.
- *
- * Only consulted under MERIDIAN_CREDENTIALS_READONLY. A read-only instance
- * never refreshes its own tokens, so a rotation performed by the instance that
- * DOES own them is the only thing that ever changes this answer — and with
- * time-based expiry alone the cache would keep serving the pre-rotation status
- * for up to a full TTL after one lands. Comparing mtime picks it up on the
- * next tick instead.
- *
- * With the flag unset this returns 0 unconditionally, so every comparison is
- * equal and production keeps exactly the time-based path it has today — no
- * behaviour change and no extra stat() per call.
- *
- * 0 doubles as "unknown": no credential file, or macOS, where credentials live
- * in the Keychain and have no mtime. Unknown compares equal to unknown, so
- * those setups degrade to the time-based TTL rather than invalidating on every
- * call.
- */
-function credentialFileMtimeMs(envOverrides?: Record<string, string>): number {
-  if (!isCredentialsReadOnly()) return 0
+function authCredentialStamp(configDir?: string): string {
+  const file = credentialsFilePathForProfile(configDir)
+  const keychainVersion = process.platform === "darwin" ? keychainCredentialWriteVersion(configDir) : 0
+  const scope = JSON.stringify([file, keychainVersion])
   try {
-    return statSync(credentialsFilePathForProfile(envOverrides?.CLAUDE_CONFIG_DIR)).mtimeMs
-  } catch {
-    return 0
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false })
+    if (!stat) return scope
+    if (!stat.isFile()) return `${scope}:not-file`
+    return `${scope}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error)) throw error
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return scope
+    return `${scope}:unreadable`
   }
 }
 
@@ -606,11 +592,12 @@ interface AuthCache {
   failures: number
   promise: Promise<ClaudeAuthStatus | null> | null
   lastSuccessAt: number
-  credMtimeMs: number
+  credentialStamp?: string
 }
 const profileAuthCaches = new Map<string, AuthCache>()
 
 interface CachedAuthRefresh extends AuthRefresh {
+  readonly credentialStamp: string
   promise: Promise<ClaudeAuthStatus | null>
 }
 const authRefreshes = new Map<string, CachedAuthRefresh>()
@@ -638,10 +625,25 @@ export function getAuthCacheInfo(profileId?: string): { lastCheckedAt: number; l
 function getAuthCache(key: string): AuthCache {
   let cache = profileAuthCaches.get(key)
   if (!cache) {
-    cache = { status: null, lastKnownGood: null, at: 0, isFailure: false, failures: 0, promise: null, lastSuccessAt: 0, credMtimeMs: 0 }
+    cache = { status: null, lastKnownGood: null, at: 0, isFailure: false, failures: 0, promise: null, lastSuccessAt: 0 }
     profileAuthCaches.set(key, cache)
   }
   return cache
+}
+
+function bindAuthCacheToCredential(cache: AuthCache | null, stamp: string): void {
+  if (cache) {
+    if (cache.credentialStamp === stamp) return
+    cache.credentialStamp = stamp
+    cache.status = cache.lastKnownGood = null
+    cache.at = cache.lastSuccessAt = cache.failures = 0
+    cache.isFailure = false
+  } else if (cachedAuthCredentialStamp !== stamp) {
+    cachedAuthCredentialStamp = stamp
+    cachedAuthStatus = lastKnownGoodAuthStatus = null
+    cachedAuthStatusAt = cachedAuthStatusLastSuccessAt = cachedAuthStatusFailures = 0
+    cachedAuthStatusIsFailure = false
+  }
 }
 
 /**
@@ -657,8 +659,9 @@ async function getOwnedClaudeAuthStatusAsync(profileId?: string, envOverrides?: 
   if (owner?.closed) return null
   // Use per-profile cache when a profile ID is provided, else fall back to
   // the legacy global cache for backward compatibility with existing tests.
-  const isDefault = !profileId
-  const cache = isDefault ? null : getAuthCache(profileId!)
+  const cache = profileId ? getAuthCache(profileId) : null
+  const credentialStamp = authCredentialStamp(envOverrides?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR)
+  bindAuthCacheToCredential(cache, credentialStamp)
 
   // Read from the appropriate cache
   const c_status = cache ? cache.status : cachedAuthStatus
@@ -667,15 +670,9 @@ async function getOwnedClaudeAuthStatusAsync(profileId?: string, envOverrides?: 
   const c_isFailure = cache ? cache.isFailure : cachedAuthStatusIsFailure
   const c_failures = cache ? cache.failures : cachedAuthStatusFailures
 
-  const c_credMtime = cache ? cache.credMtimeMs : cachedAuthStatusCredMtimeMs
-
   const ttl = c_isFailure ? authStatusFailureTtlMs(c_failures) : AUTH_STATUS_CACHE_TTL_MS
-  // A changed credential file means the other instance rotated the token, so
-  // the cached answer predates it regardless of how recently it was taken.
-  // Always 0 === 0 unless MERIDIAN_CREDENTIALS_READONLY is set.
-  const credMtime = credentialFileMtimeMs(envOverrides)
   const previous = c_status ?? c_lastKnownGood
-  if (c_at > 0 && Date.now() - c_at < ttl && credMtime === c_credMtime) {
+  if (c_at > 0 && Date.now() - c_at < ttl) {
     return previous
   }
 
@@ -690,7 +687,9 @@ async function getOwnedClaudeAuthStatusAsync(profileId?: string, envOverrides?: 
   // in-flight one.
   const key = profileId ?? ""
   const refresh = authRefreshes.get(key)
-    ?? startAuthStatusRefresh(cache, profileId, envOverrides, credMtime)
+    ?? startAuthStatusRefresh(cache, profileId, envOverrides, credentialStamp)
+  // A superseded child still owns its slot until it joins; its answer is not ours.
+  if (refresh.credentialStamp !== credentialStamp) return null
   attachAuthOwner(refresh, owner)
   return previous ?? waitForFirstAnswer(refresh.promise)
 }
@@ -757,16 +756,21 @@ function startAuthStatusRefresh(
   cache: AuthCache | null,
   profileId: string | undefined,
   envOverrides: Record<string, string> | undefined,
-  credMtime: number,
+  credentialStamp: string,
 ): CachedAuthRefresh {
   const startedAt = Date.now()
   const generation = authCacheGeneration
+  const probeEnv = { ...process.env, ...envOverrides }
   let resolveJoined!: () => void
   const state: CachedAuthRefresh = {
     owners: new Set(), unowned: false, cancelled: false,
+    credentialStamp,
     promise: Promise.resolve(null),
     joined: new Promise<void>(resolve => { resolveJoined = resolve }),
   }
+  const credentialStillCurrent = () =>
+    (cache ? cache.credentialStamp : cachedAuthCredentialStamp) === credentialStamp &&
+    authCredentialStamp(probeEnv.CLAUDE_CONFIG_DIR) === credentialStamp
   // Register before the first await, so a sibling adopts the same refresh.
   authRefreshes.set(profileId ?? "", state)
   const refresh = (async (): Promise<ClaudeAuthStatus | null> => {
@@ -785,12 +789,13 @@ function startAuthStatusRefresh(
       if (state.cancelled) return cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
       state.process = startAuthStatusProcess(claudePath, {
         timeoutMs: AUTH_STATUS_SPAWN_TIMEOUT_MS,
-        ...(envOverrides ? { env: { ...process.env, ...envOverrides } } : {}),
+        env: probeEnv,
       })
       void state.process.joined.then(resolveJoined)
       const stdout = await state.process.result
       const parsed = JSON.parse(stdout) as ClaudeAuthStatus
       if (generation !== authCacheGeneration || state.cancelled) return cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
+      if (!credentialStillCurrent()) return null
       // The same payload the CLI path logs, from the reader every HTTP route
       // goes through. Both are logged because they can disagree: this one is
       // TTL-cached per profile and falls back to a last-known-good value, so a
@@ -810,16 +815,15 @@ function startAuthStatusRefresh(
       if (cache) {
         cache.status = parsed; cache.lastKnownGood = parsed
         cache.at = Date.now(); cache.isFailure = false; cache.failures = 0; cache.lastSuccessAt = Date.now()
-        cache.credMtimeMs = credMtime
       } else {
         cachedAuthStatus = parsed; lastKnownGoodAuthStatus = parsed
         cachedAuthStatusAt = Date.now(); cachedAuthStatusIsFailure = false; cachedAuthStatusFailures = 0
         cachedAuthStatusLastSuccessAt = cachedAuthStatusAt
-        cachedAuthStatusCredMtimeMs = credMtime
       }
       return parsed
     } catch (err) {
       if (generation !== authCacheGeneration || state.cancelled) return cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
+      if (!credentialStillCurrent()) return null
       // Exit 1 with a complete negative answer is a logout, not an unavailable
       // probe. Keeping the last login here resurrects a credential the CLI has
       // explicitly rejected. A killed/failed process still keeps its fallback.
@@ -835,11 +839,9 @@ function startAuthStatusRefresh(
         if (cache) {
           cache.status = status; cache.lastKnownGood = status
           cache.at = Date.now(); cache.isFailure = false; cache.failures = 0
-          cache.credMtimeMs = credMtime
         } else {
           cachedAuthStatus = status; lastKnownGoodAuthStatus = status
           cachedAuthStatusAt = Date.now(); cachedAuthStatusIsFailure = false; cachedAuthStatusFailures = 0
-          cachedAuthStatusCredMtimeMs = credMtime
         }
         return status
       }
@@ -858,12 +860,10 @@ function startAuthStatusRefresh(
       warnAuthStatusFailure(profileId, reason, failures, everAnswered, retryInMs)
       if (cache) {
         cache.isFailure = true; cache.failures = failures; cache.at = Date.now(); cache.status = null
-        cache.credMtimeMs = credMtime
         return cache.lastKnownGood
       } else {
         cachedAuthStatusIsFailure = true; cachedAuthStatusFailures = failures; cachedAuthStatusAt = Date.now()
         cachedAuthStatus = null
-        cachedAuthStatusCredMtimeMs = credMtime
         return lastKnownGoodAuthStatus
       }
     } finally {
@@ -1610,7 +1610,7 @@ export function resetCachedClaudeAuthStatus(): void {
   cachedAuthStatusIsFailure = false
   cachedAuthStatusFailures = 0
   cachedAuthStatusPromise = null
-  cachedAuthStatusCredMtimeMs = 0
+  cachedAuthCredentialStamp = undefined
   profileAuthCaches.clear()
   warnedAuthStatusFailures.clear()
 }
