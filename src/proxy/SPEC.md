@@ -53,6 +53,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Build provenance reads never refresh the checkout's Git index on disk.** Git status still detects staged and working-tree changes, but a killed provenance reader cannot leave an optional index lock behind for other Git operations.
+
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
   tool results. With a validated history prefix and one echo of the exact

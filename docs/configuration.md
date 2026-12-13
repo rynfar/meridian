@@ -545,6 +545,8 @@ builds retain the existing local-build display and cannot claim disk freshness.
 Unavailable Git before certification falls back to an uncertified archive build;
 failed build gates never fall back or consume a successful-build number.
 
+Provenance Git reads do not write back refreshed index data or take the checkout's optional index lock.
+
 **The update check is off by default.** Nothing contacts the registry until you
 turn it on, either in the **Updates** section of `/settings` or in
 `settings.json`:
