@@ -61,6 +61,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_CACHE_KEEPALIVE` | — | unset (off) | Set to `1` to keep idle one-hour-cache sessions warm with a few small cache-read requests; `client` to beat only when a client asks; `0` forces it off. Wins over `cacheKeepalive` in `settings.json`. See [Prompt-cache keepalive](#prompt-cache-keepalive). |
 | `MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS` | — | `3` | Keepalive requests per idle session before its cache is allowed to expire, in automatic and client mode. At least `1`. |
 | `MERIDIAN_CACHE_KEEPALIVE_MAX_IN_FLIGHT` | — | `1` | Keepalive requests allowed to run at once across all sessions, clamped to `1`–`2`. |
+| `MERIDIAN_NET_USAGE` | — | unset (off) | Report `usage` without the prompt Meridian and the Agent SDK add to every request: a positive integer subtracts that many input tokens, a `model=N,...` list does so per model, `auto` measures the amount with one small request per request shape. Off by default; `0`, `off` or an unrecognized value leave usage as upstream reported it. See [Net usage](#net-usage). |
 | `MERIDIAN_COMPACTION_SURVIVAL` | — | `0` | Set to `1` to resume the old SDK session after a client shortens its history head into a summary. By default Meridian replays the supplied summary in a fresh SDK session so the removed context is released. Equal-length pruning still resumes. |
 | `MERIDIAN_CONFIG_DIR` | — | `~/.config/meridian` | Meridian's own config directory. Moving it moves everything inside it — see [below](#relocating-the-config-directory). |
 | `MERIDIAN_PRICING_CONFIG` | `CLAUDE_PROXY_PRICING_CONFIG` | `~/.config/meridian/model-pricing.json` | Path to the model pricing overrides file used by cost estimation |
@@ -1380,6 +1381,63 @@ separately (the **Cache Keepalive** section, `cacheKeepalive` in
 `GET /telemetry/summary`, and `meridian_cache_keepalive_beats_total` in
 `/metrics`). One that never reached upstream is a skipped refresh, not an
 error.
+
+### Net usage
+
+A request that goes through the Agent SDK carries more input than the client
+sent: the SDK's identity line and environment context, plus Meridian's own
+transport notes. With the Claude Code preset off this is a fixed prefix of
+several hundred tokens (around 700 to 900, depending on the model's
+tokenizer); with the preset on it is the whole preset. Upstream counts it, so
+by default the `usage` Meridian returns counts it too. That is the right
+number for watching what an account spends. It is the wrong number for a
+gateway that bills its own callers per token from `usage`, because every
+caller is then charged for a prefix they never wrote.
+
+`MERIDIAN_NET_USAGE` leaves that prefix out of the `usage` the client is
+told. It is off unless set, and re-read per request.
+
+| Value | Behavior |
+|---|---|
+| unset, `0`, `off` | Usage as upstream reported it (default). |
+| a positive integer, e.g. `875` | Subtract exactly that many input tokens from every response. Use a number you measured yourself: send a one-word request with the feature off and add up `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`. One number covers every model, so with mixed models use the smallest, or the list form. |
+| a per-model list, e.g. `claude-haiku-4-5=697,claude-opus-4-8=874,*=870` | Like the integer, with one figure per model: the prefix tokenizes differently on each. The name is matched against the model the client asked for, then the model Meridian resolved it to; `*` is the fallback, and without it an unlisted model reports raw usage. `0` is allowed for a model. A malformed entry or a repeated name turns the whole setting off. |
+| `auto` | Meridian measures the prefix itself, separately for each profile, adapter, model and prompt configuration, and subtracts the measurement. |
+
+The subtraction follows where the prefix lands in the prompt cache:
+`cache_read_input_tokens` first, then `cache_creation_input_tokens` (the
+five-minute part before the one-hour part when `cache_creation` breaks it
+down), then `input_tokens`. No counter goes below zero and `output_tokens` is
+never changed. It applies to `/v1/messages` (JSON, and both `message_start`
+and `message_delta` of a stream) and, through them, to the `usage` of
+`/v1/chat/completions` and `/v1/responses`. The ChatGPT and Antigravity
+backends add no such prefix and are not affected.
+
+Only the response changes. The log line, `/telemetry`, cost estimates and the
+stored context usage keep the upstream numbers.
+
+**How `auto` measures.** The first request of a shape starts one background
+calibration request: a one-word prompt through the same adapter, profile and
+model, tagged `x-meridian-source: fork-net-usage-calibration`. Its total
+prompt size, less a 16-token allowance for the probe's own turn, is the
+overhead for that shape until the process restarts. Consequences worth
+knowing:
+
+- Requests answered before the measurement lands (normally only the first of
+  each shape after a start) report raw usage. Meridian does not hold a reply
+  to wait for a second model call.
+- A calibration is real traffic. It counts against the account like any other
+  small request and appears in `/telemetry` under its source tag. A failed
+  one is retried by the first request a minute later.
+- The allowance is rounded up on purpose, so `auto` leaves a few overhead
+  tokens in rather than hiding tokens the client sent.
+
+**What it does not do.** The amount is the fixed prefix of a minimal request.
+Per-request additions are not measured: a turn the SDK runs as several
+internal model calls pays the prefix on each and has it subtracted once, and
+notes that depend on the request (deferred tools, working directory) are left
+in. Net usage is therefore a close upper bound on what the client sent, not a
+token-exact count of it.
 
 ## Concurrent requests to the same session
 
