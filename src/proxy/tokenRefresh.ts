@@ -687,6 +687,11 @@ const credentialFactsInflight = new Map<string, Promise<StoredCredentialFacts>>(
 const credentialFactsVersions = new Map<string, number>()
 let credentialFactsGeneration = 0
 
+export function keychainCredentialWriteVersion(claudeConfigDir?: string): number {
+  const service = claudeConfigDir ? configDirToKeychainService(claudeConfigDir) : KEYCHAIN_SERVICE
+  return credentialFactsVersions.get(`keychain:${service}`) ?? 0
+}
+
 function invalidateCredentialFacts(key: string | undefined): void {
   if (!key) return
   credentialFactsVersions.set(key, (credentialFactsVersions.get(key) ?? 0) + 1)

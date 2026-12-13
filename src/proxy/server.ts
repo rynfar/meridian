@@ -12238,8 +12238,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ...(result.retryable ? { retryable: true } : {}),
       }, result.status as 400)
     }
-    // The auth-status cache holds a 60s "not logged in" answer for this profile;
-    // drop it so /profiles/list reflects the login on the UI's next poll.
+    // Expire auth status so /profiles/list reflects the login on the UI's next poll.
     expireAuthStatusCache()
     clearStaleProfileHealth(result.profileId)
     refreshClaudeFactsAfterLogin(result.profileId)
@@ -12340,7 +12339,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     invalidateDiskProfileCache()
     // A profile that did not exist a moment ago has no cached auth answer, but
     // the list-wide cache does — drop it so the new card renders authenticated
-    // on the UI's next poll rather than after the 60s TTL.
+    // on the UI's next poll rather than after the TTL.
     expireAuthStatusCache()
     clearStaleProfileHealth(result.profileId)
     refreshClaudeFactsAfterLogin(result.profileId, result.claudeConfigDir)
@@ -13753,7 +13752,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   let authKeepaliveInterval: ReturnType<typeof setInterval> | undefined
   const effectiveProfiles = getEffectiveProfiles(finalConfig.profiles)
   if (!credentialsReadOnly && effectiveProfiles.length > 0) {
-    const AUTH_KEEPALIVE_MS = 45_000 // 45s — well within the 60s TTL
+    const AUTH_KEEPALIVE_MS = 45_000
     authKeepaliveInterval = setInterval(async () => {
       // Re-read effective profiles on each tick (picks up new profiles from disk)
       for (const { profileId, envOverrides } of authKeepaliveTargets(finalConfig.profiles, finalConfig.defaultProfile)) {
