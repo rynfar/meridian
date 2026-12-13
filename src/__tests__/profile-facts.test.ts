@@ -373,7 +373,7 @@ describe("qualified current credential expiry facts", () => {
     const escape = (s: unknown) => String(s).replace(/[&<>"']/g, ch => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     })[ch]!)
-    const source = landingHtml.slice(landingHtml.indexOf("function infoIcon(entry,type)"),
+    const source = landingHtml.slice(landingHtml.indexOf("function infoFactsHtml(entry,type)"),
       landingHtml.indexOf("function infoPopOpen"))
     const infoIcon = new Function("profileFacts", "esc", "profileHref", source + "\nreturn infoIcon;")(
       currentFacts, escape, (id: string) => "/profiles#" + id,
