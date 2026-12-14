@@ -396,6 +396,7 @@ async function recheckStoredPlan(store: CredentialStore): Promise<boolean> {
       const current = await store.read()
       if (!current || current.claudeAiOauth?.accessToken !== accessToken || current.claudeAiOauth.refreshToken !== refreshToken) return true
       if (!(await store.write(withPlanUpdate(current, update)))) return false
+      invalidateCredentialFacts(store.refreshKey)
       claudeLog("auth.plan_rechecked", { fields: update.fields, checkedAt: update.checkedAt })
       return true
     })

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { rememberOrganization } from "../proxy/organizationName"
@@ -87,7 +87,10 @@ function accountProfile({ accountUuid, organizationUuid }: ProviderIdentity): Re
   })
 }
 
-function mockGrantFor(account: string, profileResponse: () => Response, prior?: { readonly accessToken: string; readonly identity: ProviderIdentity }) {
+function mockGrantFor(account: string, profileResponse: () => Response | Promise<Response>, options: {
+  readonly prior?: { readonly accessToken: string; readonly identity: ProviderIdentity }
+  readonly tokenIdentity?: Partial<ProviderIdentity>
+} = {}) {
   const issued = {
     accessToken: `fixture-${account}-new-access`, refreshToken: `fixture-${account}-new-refresh`, expiresAt: now + 3_600_000,
   }
@@ -102,12 +105,13 @@ function mockGrantFor(account: string, profileResponse: () => Response, prior?: 
       return Response.json({
         access_token: issued.accessToken, refresh_token: issued.refreshToken,
         expires_at: issued.expiresAt, scope: "user:inference user:profile",
+        account: { uuid: options.tokenIdentity?.accountUuid }, organization: { uuid: options.tokenIdentity?.organizationUuid },
       })
     }
     if (request.url === "https://api.anthropic.com/api/oauth/profile" && request.method === "GET") {
       const bearer = request.headers.get("authorization")
       if (bearer === `Bearer ${issued.accessToken}`) return profileResponse()
-      if (prior && bearer === `Bearer ${prior.accessToken}`) return accountProfile(prior.identity)
+      if (options.prior && bearer === `Bearer ${options.prior.accessToken}`) return accountProfile(options.prior.identity)
       return new Response(null, { status: 401 })
     }
     throw new Error(`Unexpected fixture request: ${request.method} ${request.url}`)
@@ -117,10 +121,11 @@ function mockGrantFor(account: string, profileResponse: () => Response, prior?: 
 }
 
 async function completeRenewal(
-  profiles: ReturnType<typeof seedExpiredProfile>["profile"][], fetchFn: typeof fetch, mode: "paste" | "redirect" = "paste",
+  profiles: ReturnType<typeof seedExpiredProfile>["profile"][], fetchFn: typeof fetch,
+  { mode = "paste", profileId = accountA.id }: { readonly mode?: "paste" | "redirect"; readonly profileId?: string } = {},
 ) {
   const started = startProfileLogin({
-    profiles, profileId: accountA.id, hostHeader: mode === "redirect" ? "localhost:3456" : "meridian.example.invalid", now,
+    profiles, profileId, hostHeader: mode === "redirect" ? "localhost:3456" : "meridian.example.invalid", now,
   })
   if (!started.ok) throw new Error(`Fixture login did not start: ${started.code}`)
   const state = new URL(started.authorizeUrl).searchParams.get("state")
@@ -136,7 +141,7 @@ it.each(["paste", "redirect"] as const)("via %s, renews the verified account wit
   const b = seedExpiredProfile(accountB, now - 60_000)
   const { fetchFn, issued } = mockGrantFor("b", () => accountProfile(accountB))
 
-  const result = await completeRenewal([a.profile, b.profile], fetchFn, mode)
+  const result = await completeRenewal([a.profile, b.profile], fetchFn, { mode })
 
   const storedInB = await createPlatformCredentialStore(b.profile).read()
   const rerouted = { profileId: b.profile.id, requestedProfileId: a.profile.id, warning: expect.stringMatching(/\S/) }
@@ -158,7 +163,9 @@ it("renews the requested profile when its credential and the new grant attest th
   const a = seedExpiredProfile(accountA, now - 120_000)
   const b = seedExpiredProfile(accountB, now - 60_000)
 
-  await expectRenewedAsRequested([a, b], mockGrantFor("a", () => accountProfile(accountA)))
+  await expectRenewedAsRequested([a, b], mockGrantFor("a", () => accountProfile(accountA), {
+    tokenIdentity: { ...accountA, organizationUuid: accountA.organizationUuid.toUpperCase() },
+  }))
 })
 
 const refusals = [
@@ -168,15 +175,27 @@ const refusals = [
     response: () => accountProfile({ ...accountA, organizationUuid: otherAccount.organizationUuid }), code: "renewal_identity_mismatch",
   },
   {
+    reason: "contradictory token and profile UUIDs, even when the profile response matches an alternate",
+    response: () => accountProfile(accountB), tokenIdentity: { organizationUuid: accountA.organizationUuid }, code: "renewal_identity_unverified",
+  },
+  {
+    reason: "a partial account UUID mismatch without an organization UUID",
+    response: () => Response.json({ account: { uuid: accountB.accountUuid } }), code: "renewal_identity_mismatch",
+  },
+  {
+    reason: "a partial organization UUID mismatch without an account UUID",
+    response: () => Response.json({ organization: { uuid: accountB.organizationUuid } }), code: "renewal_identity_mismatch",
+  },
+  {
     reason: "two other profiles holding the verified account", response: () => accountProfile(accountB),
     extraProfile: { ...accountB, id: "account-b-duplicate" }, code: "renewal_identity_ambiguous",
   },
 ]
 
-it.each(refusals)("leaves every credential untouched on $reason", async ({ response, extraProfile, code }) => {
+it.each(refusals)("leaves every credential untouched on $reason", async ({ response, extraProfile, code, tokenIdentity }) => {
   const profiles = [seedExpiredProfile(accountA, now - 120_000), seedExpiredProfile(accountB, now - 60_000)]
   if (extraProfile) profiles.push(seedExpiredProfile(extraProfile, now - 30_000))
-  const { fetchFn } = mockGrantFor("refused", response)
+  const { fetchFn } = mockGrantFor("refused", response, { tokenIdentity })
 
   const result = await completeRenewal(profiles.map(item => item.profile), fetchFn)
 
@@ -221,7 +240,7 @@ it("prefers the live identity of a same-expiry replacement to the profile's last
   const accessToken = "fixture-different-live-bearer"
   const replacement = JSON.stringify({ claudeAiOauth: { ...a.oauth, accessToken } })
   writeFileSync(a.path, replacement)
-  const { fetchFn } = mockGrantFor("a", () => accountProfile(accountA), { accessToken, identity: otherAccount })
+  const { fetchFn } = mockGrantFor("a", () => accountProfile(accountA), { prior: { accessToken, identity: otherAccount } })
 
   const result = await completeRenewal([a.profile], fetchFn)
 
@@ -239,12 +258,72 @@ it("renews an expired login whose last account record was copied without a crede
   await expectRenewedAsRequested([a], mockGrantFor("a", () => accountProfile(accountA)))
 })
 
-it("renews the requested profile when its prior identity is unknown and no other profile matches", async () => {
+it("renews the requested profile when its prior identity is unknown and an alternate matches only historically", async () => {
   const a = seedExpiredProfile(accountA, now - 120_000)
   const b = seedExpiredProfile(accountB, now - 60_000)
   rmSync(join(root, "meridian", "organizations.json"))
+  rememberOrganization(b.profile.id, { ...displayIdentity, ...accountB }, b.oauth.expiresAt)
 
-  await expectRenewedAsRequested([a, b], mockGrantFor("a", () => accountProfile(otherAccount)))
+  await expectRenewedAsRequested([a, b], mockGrantFor("b", () => accountProfile(accountB)))
+})
+
+it.each([false, true])("redirects a historical match only if the live bearer verifies it (verified=%s)", async verified => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const b = seedExpiredProfile(accountB, now + 120_000)
+  rememberOrganization(b.profile.id, { ...displayIdentity, ...accountB }, b.oauth.expiresAt)
+  const prior = verified ? { accessToken: b.oauth.accessToken, identity: accountB } : undefined
+  const { fetchFn, issued } = mockGrantFor("b", () => accountProfile(accountB), { prior })
+
+  const result = await completeRenewal([a.profile, b.profile], fetchFn)
+
+  expect(readFileSync(a.path, "utf-8")).toBe(a.before)
+  if (verified) {
+    const redirected = { profileId: b.profile.id, requestedProfileId: a.profile.id }
+    expect(result).toMatchObject({ completion: { ok: true, ...redirected }, status: { status: "completed", ...redirected } })
+    expect((await createPlatformCredentialStore(b.profile).read())?.claudeAiOauth).toMatchObject(issued)
+  } else {
+    const code = "renewal_identity_mismatch"
+    expect(result).toMatchObject({ completion: { ok: false, status: 409, code }, status: { status: "failed", profileId: a.profile.id, code } })
+    expect(readFileSync(b.path, "utf-8")).toBe(b.before)
+  }
+})
+
+it("refuses same-profile renewal if another store acquires a hard link to the requested file during exchange", async () => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const b = seedExpiredProfile(accountB, now - 60_000)
+  const { fetchFn } = mockGrantFor("a", () => {
+    const alias = `${b.path}.alias`
+    linkSync(a.path, alias)
+    renameSync(alias, b.path)
+    return accountProfile(accountA)
+  })
+
+  const result = await completeRenewal([a.profile, b.profile], fetchFn)
+
+  const code = "renewal_shared_store"
+  expect(result).toMatchObject({ completion: { ok: false, status: 409, code }, status: { status: "failed", profileId: a.profile.id, code } })
+  expect([a, b].map(item => readFileSync(item.path, "utf-8"))).toEqual([a.before, a.before])
+})
+
+it("completes both independent renewals when one profile atomically publishes during the other's exchange", async () => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const b = seedExpiredProfile(accountB, now - 60_000)
+  const priorInode = statSync(b.path, { bigint: true }).ino
+  const profiles = [a.profile, b.profile]
+  const grantB = mockGrantFor("b", () => accountProfile(accountB))
+  let resultB: Awaited<ReturnType<typeof completeRenewal>> | undefined
+  const grantA = mockGrantFor("a", async () => {
+    resultB = await completeRenewal(profiles, grantB.fetchFn, { profileId: b.profile.id })
+    return accountProfile(accountA)
+  })
+
+  const resultA = await completeRenewal(profiles, grantA.fetchFn)
+
+  expect(resultA).toEqual({ completion: { ok: true, profileId: a.profile.id }, status: { status: "completed", profileId: a.profile.id } })
+  expect(resultB).toEqual({ completion: { ok: true, profileId: b.profile.id }, status: { status: "completed", profileId: b.profile.id } })
+  expect(statSync(b.path, { bigint: true }).ino).not.toBe(priorInode)
+  expect((await createPlatformCredentialStore(a.profile).read())?.claudeAiOauth).toMatchObject(grantA.issued)
+  expect((await createPlatformCredentialStore(b.profile).read())?.claudeAiOauth).toMatchObject(grantB.issued)
 })
 
 it.each(["credential", "configured directory"] as const)("leaves all stores intact when the matched profile's %s changes during exchange", async change => {

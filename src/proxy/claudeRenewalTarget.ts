@@ -87,10 +87,17 @@ function sharedStore(binding: RenewalBinding, roster: RenewalRoster): boolean {
   ))
 }
 
-function currentRoster(target: RenewalTarget, before?: RenewalRoster): RenewalRoster | undefined {
+function currentRoster(target: RenewalTarget, before?: RenewalRoster, selected = target.binding): RenewalRoster | undefined {
   const roster = readRenewalRoster(target.configured)
   if (!roster || roster.file !== target.file || !isDeepStrictEqual(roster.bindings.get(target.binding.id), target.binding)) return undefined
-  return before && !isDeepStrictEqual(roster.bindings, before.bindings) ? undefined : roster
+  if (!before) return roster
+  if (selected.id !== target.binding.id) return isDeepStrictEqual(roster.bindings, before.bindings) ? roster : undefined
+  if (roster.bindings.size !== before.bindings.size) return undefined
+  for (const [id, binding] of before.bindings) {
+    const current = roster.bindings.get(id)
+    if (!current || current.directory !== binding.directory || current.key !== binding.key || current.realPath !== binding.realPath) return undefined
+  }
+  return roster
 }
 
 type Candidate = { readonly binding: RenewalBinding; readonly credentials: CredentialsFile | null }
@@ -109,48 +116,65 @@ export async function observeRenewalTargets(target: RenewalTarget) {
 type ObservedTargets = Extract<Awaited<ReturnType<typeof observeRenewalTargets>>, { ok: true }>
 type RedeemedLogin = Extract<OAuthRedeemResult, { ok: true }>
 type Identity = { readonly accountUuid: string; readonly organizationUuid: string }
+type IdentityFields = { readonly [K in keyof Identity]?: string }
+type FreshIdentity = { readonly kind: "absent" } | { readonly kind: "conflicting" }
+  | { readonly kind: "partial"; readonly fields: IdentityFields }
+  | { readonly kind: "complete"; readonly fields: Identity }
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const identityKeys = ["accountUuid", "organizationUuid"] as const
 
 function verifiedUuid(value: string | null | undefined): string | undefined {
-  return value && UUID.test(value) ? value : undefined
+  return value && UUID.test(value) ? value.toLowerCase() : undefined
 }
 
-function verifiedPair(evidence: { readonly accountUuid?: string | null; readonly organizationUuid?: string | null } | undefined): Identity | undefined {
-  const accountUuid = verifiedUuid(evidence?.accountUuid)
-  const organizationUuid = verifiedUuid(evidence?.organizationUuid)
+function identityFields(evidence?: { readonly [K in keyof Identity]?: string | null }): IdentityFields {
+  return { accountUuid: verifiedUuid(evidence?.accountUuid), organizationUuid: verifiedUuid(evidence?.organizationUuid) }
+}
+
+function pair({ accountUuid, organizationUuid }: IdentityFields): Identity | undefined {
   return accountUuid && organizationUuid ? { accountUuid, organizationUuid } : undefined
 }
 
-function freshIdentity({ tokenIdentity, profileIdentity }: RedeemedLogin): Identity | undefined {
-  for (const key of ["accountUuid", "organizationUuid"] as const) {
-    const token = verifiedUuid(tokenIdentity[key])
-    const profile = verifiedUuid(profileIdentity[key])
-    if (token && profile && token !== profile) return undefined
-  }
-  return verifiedPair(profileIdentity) ?? verifiedPair(tokenIdentity)
+function conflicts(left: IdentityFields, right: IdentityFields): boolean {
+  return identityKeys.some(key => left[key] !== undefined && right[key] !== undefined && left[key] !== right[key])
+}
+
+function preferFields(primary: IdentityFields, fallback: IdentityFields): IdentityFields {
+  return { accountUuid: primary.accountUuid ?? fallback.accountUuid, organizationUuid: primary.organizationUuid ?? fallback.organizationUuid }
+}
+
+function freshIdentity({ tokenIdentity, profileIdentity }: RedeemedLogin): FreshIdentity {
+  const token = identityFields(tokenIdentity)
+  const profile = identityFields(profileIdentity)
+  if (conflicts(token, profile)) return { kind: "conflicting" }
+  const complete = pair(profile) ?? pair(token)
+  if (complete) return { kind: "complete", fields: complete }
+  const fields = preferFields(profile, token)
+  return fields.accountUuid || fields.organizationUuid ? { kind: "partial", fields } : { kind: "absent" }
 }
 
 type IdentityLookup = { readonly records: ReturnType<typeof organizationNames>; readonly fetchFn?: typeof fetch; readonly now: number }
 
-async function storedIdentity(candidate: Candidate, lookup: IdentityLookup): Promise<Identity | undefined> {
+async function credentialIdentity(candidate: Candidate, lookup: IdentityLookup): Promise<IdentityFields> {
   const record = lookup.records[candidate.binding.id]
-  const lastKnown = verifiedPair(record)
   const oauth = candidate.credentials?.claudeAiOauth
   if (typeof oauth?.accessToken === "string" && oauth.accessToken && Number.isFinite(oauth.expiresAt)) {
-    if (lastKnown && organizationRecordMatchesCredential(record, oauth.expiresAt, { storeKey: candidate.binding.key, accessToken: oauth.accessToken })) {
-      return lastKnown
-    }
+    const bound = organizationRecordMatchesCredential(record, oauth.expiresAt, { storeKey: candidate.binding.key, accessToken: oauth.accessToken })
+      ? identityFields(record) : undefined
+    if (bound && pair(bound)) return bound
     if (oauth.expiresAt > lookup.now) {
       const profile = await fetchOAuthProfile(oauth.accessToken, lookup.fetchFn, false)
-      return verifiedPair(extractAccountIdentity(profile?.body)) ?? lastKnown
+      const live = identityFields(extractAccountIdentity(profile?.body))
+      if (live.accountUuid || live.organizationUuid) return live
     }
+    if (bound) return bound
   }
-  return lastKnown
+  return {}
 }
 
-function matches(want: Identity, actual: Identity | undefined): boolean {
-  return actual !== undefined && want.accountUuid === actual.accountUuid && want.organizationUuid === actual.organizationUuid
+function matches(want: Identity, actual: IdentityFields): boolean {
+  return want.accountUuid === actual.accountUuid && want.organizationUuid === actual.organizationUuid
 }
 
 export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: RedeemedLogin, options: {
@@ -162,29 +186,35 @@ export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: 
   const requested = candidates.find(candidate => candidate.binding.id === requestedId)
   if (!requested || !currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
 
-  const identity = freshIdentity(redeemed)
+  const fresh = freshIdentity(redeemed)
+  if (fresh.kind === "conflicting") return renewalRefusal("renewal_identity_unverified")
   let selected = requested
-  if (!identity) {
+  if (fresh.kind === "absent") {
     claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "fresh" })
   } else {
     const lookup = { records: organizationNames(), fetchFn: options.fetchFn, now: options.now ?? Date.now() }
-    const priorIdentity = await storedIdentity(requested, lookup)
+    const current = await credentialIdentity(requested, lookup)
     if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
-    if (!matches(identity, priorIdentity)) {
+    const historical = identityFields(lookup.records[requestedId])
+    const prior = conflicts(current, historical) ? current : preferFields(current, historical)
+    if (fresh.kind === "partial") {
+      if (conflicts(fresh.fields, prior)) return renewalRefusal("renewal_identity_mismatch")
+      claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "fresh" })
+    } else if (!matches(fresh.fields, prior)) {
       const alternatives = await Promise.all(candidates.filter(candidate => candidate !== requested).map(async candidate =>
-        matches(identity, await storedIdentity(candidate, lookup)) ? candidate : undefined))
+        matches(fresh.fields, await credentialIdentity(candidate, lookup)) ? candidate : undefined))
       if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
       const [match, competing] = alternatives.filter(candidate => candidate !== undefined)
       if (competing) return renewalRefusal("renewal_identity_ambiguous")
       if (match) selected = match
-      else if (priorIdentity) return renewalRefusal("renewal_identity_mismatch")
+      else if (conflicts(fresh.fields, prior)) return renewalRefusal("renewal_identity_mismatch")
       else claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "stored" })
     }
   }
   if (sharedStore(selected.binding, roster)) return renewalRefusal("renewal_shared_store")
 
   const publish = async () => {
-    if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
+    if (!currentRoster(target, roster, selected.binding)) return renewalRefusal("renewal_target_changed")
     const store = createPlatformCredentialStore({ claudeConfigDir: selected.binding.directory })
     return withClaudeCredentialPublication(store, async () => {
       const relevant = selected === requested ? [] : candidates.filter(candidate => candidate !== selected)
@@ -194,16 +224,18 @@ export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: 
       }))
       if (unchanged.some(same => !same)) return renewalRefusal("renewal_target_changed")
       const latest = await store.read()
+      const current = currentRoster(target, roster, selected.binding)
       if (isCredentialsReadOnly() || store.refreshKey !== selected.binding.key || !isDeepStrictEqual(selected.credentials, latest)
-        || !currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
+        || !current) return renewalRefusal("renewal_target_changed")
+      if (sharedStore(target.binding, current) || sharedStore(selected.binding, current)) return renewalRefusal("renewal_shared_store")
       const written = await persistLoginCredentials(store, redeemed.credentials, false)
       const profileId = selected.binding.id
       if (!written.ok) return { ok: false as const, code: "write_failed" as const, status: 500,
         message: `Signed in, but the credentials for "${profileId}" could not be written.` }
 
-      if (identity) {
+      if (fresh.kind === "complete") {
         const { accessToken, expiresAt } = redeemed.credentials.claudeAiOauth
-        rememberOrganization(profileId, { ...identity, name: redeemed.profileIdentity.name, email: redeemed.profileIdentity.email },
+        rememberOrganization(profileId, { ...fresh.fields, name: redeemed.profileIdentity.name, email: redeemed.profileIdentity.email },
           expiresAt, { storeKey: store.refreshKey, accessToken })
       }
       return { ok: true as const, profileId, ...(profileId === requestedId ? {} : {
