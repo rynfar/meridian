@@ -1700,7 +1700,15 @@ function openLoginPanel(id, link) {
   if (!slot) return;
   activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted };
   if (loopbackOk && link.loopback) {
-    slot.innerHTML = renderWaitingPanel(id, link.loopback, link.hosted);
+    slot.innerHTML = renderWaitingPanel({
+      title: 'Sign in as ' + esc(id),
+      authorizeUrl: link.loopback,
+      pasteUrl: link.hosted,
+      accountStep: 'Make sure you are signed into the right Claude account for this profile.',
+      finishes: 'finishes the login',
+      onCancel: 'cancelLogin()',
+      pasteClick: 'onclick="switchToPaste();return true;"',
+    });
   } else {
     slot.innerHTML = renderPastePanel(id, link.hosted,
       'This browser cannot be redirected back to Meridian, so paste the code instead.');
@@ -1732,24 +1740,25 @@ async function loopbackReachable(probeUrl) {
   }
 }
 
-// The redirect flow's panel. It has no paste box on purpose — Claude comes
-// back to Meridian by itself — so it does not share renderOauthPanel's shape.
-function renderWaitingPanel(id, authorizeUrl, pasteUrl) {
+// The redirect flow's panel, for signing a profile in and for creating one.
+// It has no paste box on purpose — Claude comes back to Meridian by itself —
+// so it does not share renderOauthPanel's shape.
+function renderWaitingPanel(o) {
   return '<div class="login-panel">'
-    + '<div class="login-panel-title">Sign in as ' + esc(id) + '</div>'
+    + '<div class="login-panel-title">' + o.title + '</div>'
     + '<ol class="login-steps">'
     +   '<li>A Claude sign-in tab just opened — '
-    +     '<a class="login-reopen" href="' + esc(authorizeUrl) + '" target="_blank" rel="noopener noreferrer">open it again</a>'
+    +     '<a class="login-reopen" href="' + esc(o.authorizeUrl) + '" target="_blank" rel="noopener noreferrer">open it again</a>'
     +     ' if it was blocked. Right-click either link to sign in from a private window or another browser.</li>'
-    +   '<li>Make sure you are signed into the right Claude account for this profile.</li>'
-    +   '<li>That is all — Claude sends you back here and this page finishes the login itself.</li>'
+    +   '<li>' + o.accountStep + '</li>'
+    +   '<li>That is all — Claude sends you back here and this page ' + o.finishes + ' itself.</li>'
     + '</ol>'
     + '<div class="login-row">'
-    +   '<button class="switch-btn current login-cancel" style="margin-top:0" onclick="cancelLogin()">Cancel</button>'
+    +   '<button class="switch-btn current login-cancel" style="margin-top:0" onclick="' + o.onCancel + '">Cancel</button>'
     // Also a real link, and pointed at the hosted code page on purpose: it is
     // the one that still works from a browser on ANOTHER machine, where a
     // loopback redirect has nowhere to come back to.
-    +   '<a class="login-reopen" href="' + esc(pasteUrl || authorizeUrl) + '" target="_blank" rel="noopener noreferrer" onclick="switchToPaste();return true;">Paste a code instead</a>'
+    +   '<a class="login-reopen" href="' + esc(o.pasteUrl || o.authorizeUrl) + '" target="_blank" rel="noopener noreferrer" ' + o.pasteClick + '>Paste a code instead</a>'
     + '</div>'
     + '<div class="login-msg busy">Waiting for you to finish signing in\\u2026</div>'
     + '</div>';
@@ -2002,7 +2011,13 @@ function retryLogin(ev, el) {
 //
 // #add-slot sits outside #content, so this panel survives the poll on its own
 // and — unlike the login panels — does not have to pause it.
+//
+// Like a sign-in, an add can finish by itself: when Claude can send the
+// browser back to Meridian on loopback, the panel only waits, and its status
+// poll closes it. Both authorize URLs share one challenge, so a code pasted
+// from the hosted page completes the same add.
 var activeAdd = null;
+var addPollTimer = null;
 
 function addSlot() { return document.getElementById('add-slot'); }
 
@@ -2029,10 +2044,14 @@ function setAddFormLocked(locked) {
 }
 
 // Returning from the provider may reload this page. Retain only the pending
-// handle and public authorize URL in this tab, never the pasted code or tokens.
+// handle, its expiry and the public authorize URLs in this tab, never the
+// pasted code or tokens. Which URL is open says which panel to restore.
 function savePendingAdd(add) {
   try {
-    if (add) sessionStorage.setItem('meridian.pendingAdd', JSON.stringify(add));
+    if (add) sessionStorage.setItem('meridian.pendingAdd', JSON.stringify({
+      profile: add.profile, addId: add.addId, expiresAt: add.expiresAt, authorizeUrl: add.authorizeUrl,
+      pasteAuthorizeUrl: add.pasteAuthorizeUrl, loopbackAuthorizeUrl: add.loopbackAuthorizeUrl
+    }));
     else sessionStorage.removeItem('meridian.pendingAdd');
     return true;
   } catch (error) {
@@ -2051,18 +2070,20 @@ function restorePendingAdd() {
       || typeof add.addId !== 'string' || !add.addId || typeof add.authorizeUrl !== 'string'
       || typeof add.expiresAt !== 'number' || !Number.isFinite(add.expiresAt)
       || add.expiresAt <= Date.now()) throw new Error('Invalid pending sign-in');
-    var url = new URL(add.authorizeUrl);
-    if (url.origin !== 'https://claude.com' || url.pathname !== '/cai/oauth/authorize')
-      throw new Error('Invalid authorization URL');
+    var urls = [add.authorizeUrl, add.pasteAuthorizeUrl, add.loopbackAuthorizeUrl];
+    for (var i = 0; i < urls.length; i++) {
+      if (i > 0 && urls[i] === undefined) continue;
+      var url = new URL(urls[i]);
+      if (url.origin !== 'https://claude.com' || url.pathname !== '/cai/oauth/authorize')
+        throw new Error('Invalid authorization URL');
+    }
     if (!addSlot()) return false;
     resetAddForm(add.profile);
-    activeAdd = { profile: add.profile, addId: add.addId, authorizeUrl: add.authorizeUrl, expiresAt: add.expiresAt };
+    activeAdd = { profile: add.profile, addId: add.addId, expiresAt: add.expiresAt, authorizeUrl: add.authorizeUrl,
+      pasteAuthorizeUrl: add.pasteAuthorizeUrl || add.authorizeUrl, loopbackAuthorizeUrl: add.loopbackAuthorizeUrl };
     savePendingAdd(activeAdd);
     setAddFormLocked(true);
-    var flow = addFlow();
-    flow.innerHTML = renderAddPanel(activeAdd.profile, activeAdd.authorizeUrl);
-    var input = flow.querySelector('.login-input');
-    if (input) input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitAdd(); });
+    showAddPanel(activeAdd, '');
     return true;
   } catch (error) {
     savePendingAdd(null);
@@ -2094,6 +2115,7 @@ function renderAddForm(prefill) {
 
 function resetAddForm(prefill) {
   stopChatGptConnectPoll();
+  stopAddPoll();
   activeAdd = null;
   activeChatGptConnect = null;
   addProvider = 'claude';
@@ -2110,21 +2132,49 @@ function resetAddForm(prefill) {
   }
 }
 
-function renderAddPanel(id, authorizeUrl) {
+var ADD_ACCOUNT_STEP = 'Sign in with the Claude account this profile should use \\u2014 if a different account is already '
+  + 'signed in at claude.ai, sign out there first, or Claude will reuse it without asking.';
+
+function renderAddPanel(id, authorizeUrl, note) {
   return renderOauthPanel({
     title: 'Create ' + esc(id),
     authorizeUrl: authorizeUrl,
-    accountStep: 'Sign in with the Claude account this profile should use \\u2014 if a different account is already '
-      + 'signed in at claude.ai, sign out there first, or Claude will reuse it without asking.',
+    note: note,
+    accountStep: ADD_ACCOUNT_STEP,
     submitLabel: 'Create profile',
     onSubmit: 'submitAdd()',
     onCancel: 'cancelAdd()',
   });
 }
 
+// Draws the add's panel and watches it: the poll is what closes a waiting
+// panel, and it also notices an add finished from another tab.
+function showAddPanel(add, note) {
+  var flow = addFlow();
+  var waiting = !!add.loopbackAuthorizeUrl && add.authorizeUrl === add.loopbackAuthorizeUrl;
+  flow.innerHTML = waiting
+    ? renderWaitingPanel({
+        title: 'Create ' + esc(add.profile),
+        authorizeUrl: add.authorizeUrl,
+        pasteUrl: add.pasteAuthorizeUrl,
+        accountStep: ADD_ACCOUNT_STEP,
+        finishes: 'creates the profile',
+        onCancel: 'cancelAdd()',
+        pasteClick: 'onclick="switchAddToPaste();return true;"',
+      })
+    : renderAddPanel(add.profile, add.authorizeUrl, note);
+  var input = flow.querySelector('.login-input');
+  if (input) input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitAdd(); });
+  scheduleAddPoll();
+  return input;
+}
+
 async function startAdd() {
   var name = addName();
   if (!name) { setAddFormMsg('Name the profile first.', 'err'); return; }
+  // Locked from the request on: a second start for the name supersedes this
+  // one on the server, and would leave this panel holding a dead add.
+  setAddFormLocked(true);
   setAddFormMsg('Starting\\u2026', 'busy');
 
   var res, data;
@@ -2136,31 +2186,102 @@ async function startAdd() {
     });
     data = await res.json();
   } catch (err) {
+    setAddFormLocked(false);
     setAddFormMsg('Could not reach Meridian.', 'err');
     return;
   }
 
   // The form is left standing on a refusal, name and all: every refusal here
   // is about the name, and retyping it to fix a typo is the wrong ask.
-  if (!res.ok) { setAddFormMsg(data.error || 'Could not start.', 'err'); return; }
+  if (!res.ok) { setAddFormLocked(false); setAddFormMsg(data.error || 'Could not start.', 'err'); return; }
+
+  // The server already knows when Claude can come straight back. Otherwise the
+  // loopback link is taken only when this browser reaches the instance holding
+  // this very add; anything else keeps the hosted code page.
+  var pasteUrl = data.pasteAuthorizeUrl || data.authorizeUrl;
+  var loopbackUrl = data.loopbackAuthorizeUrl || null;
+  var useLoopback = !!loopbackUrl && (data.mode === 'redirect'
+    || (!!data.loopbackProbeUrl && await loopbackReachable(data.loopbackProbeUrl)));
 
   setAddFormMsg('', '');
-  setAddFormLocked(true);
-  activeAdd = { profile: name, addId: data.addId, authorizeUrl: data.authorizeUrl, expiresAt: data.expiresAt };
+  activeAdd = { profile: name, addId: data.addId, expiresAt: data.expiresAt,
+    authorizeUrl: useLoopback ? loopbackUrl : pasteUrl, pasteAuthorizeUrl: pasteUrl,
+    loopbackAuthorizeUrl: useLoopback ? loopbackUrl : undefined };
   var retained = savePendingAdd(activeAdd);
-  var flow = addFlow();
-  flow.innerHTML = renderAddPanel(name, data.authorizeUrl);
-  if (!retained) setPanelMsg(flow, 'Keep this page open while signing in; this browser cannot retain the pending form.', 'err');
-  var codeInput = flow.querySelector('.login-input');
-  if (codeInput) {
-    codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitAdd(); });
-    codeInput.focus();
+  var codeInput = showAddPanel(activeAdd, loopbackUrl && !useLoopback
+    ? 'This browser cannot be redirected back to Meridian, so paste the code instead.' : '');
+  if (!retained) setPanelMsg(addFlow(), 'Keep this page open while signing in; this browser cannot retain the pending form.', 'err');
+  if (codeInput) codeInput.focus();
+  window.open(activeAdd.authorizeUrl, '_blank', 'noopener');
+}
+
+// Falls back WITHOUT restarting the add, as switchToPaste does for a sign-in.
+function switchAddToPaste() {
+  var add = activeAdd;
+  if (!add || add.spent || add.finished) return;
+  add.authorizeUrl = add.pasteAuthorizeUrl;
+  savePendingAdd(add);
+  var input = showAddPanel(add, 'Opened a second sign-in that ends on a page showing the code.');
+  if (input) input.focus();
+}
+
+function scheduleAddPoll() {
+  stopAddPoll();
+  addPollTimer = setTimeout(checkAddStatus, 1500);
+}
+
+function stopAddPoll() {
+  if (addPollTimer) clearTimeout(addPollTimer);
+  addPollTimer = null;
+}
+
+// Every reply is checked against the add it was asked about: Cancel, a paste
+// or a newer add can land while it is in flight, and a stale reply must not
+// close or fail the panel now on screen.
+async function checkAddStatus() {
+  var add = activeAdd;
+  if (!add || add.spent || add.finished) return;
+  if (Date.now() >= add.expiresAt) { failAdd(add, 'This sign-in expired. Start it again.'); return; }
+  if (add.submitting) { scheduleAddPoll(); return; }
+
+  var res, data;
+  try {
+    res = await fetch('/profiles/add/status?addId=' + encodeURIComponent(add.addId), { cache: 'no-store' });
+    data = await res.json();
+  } catch (err) {
+    if (activeAdd === add) scheduleAddPoll();
+    return;
   }
-  window.open(data.authorizeUrl, '_blank', 'noopener');
+
+  if (activeAdd !== add || add.spent || add.finished) return;
+  if (res.ok && data.status === 'waiting') { scheduleAddPoll(); return; }
+  if (res.ok && data.status === 'completed') { finishAdd(add, data.profileId); return; }
+  failAdd(add, data.error || 'This sign-in is no longer open. Start it again.');
+}
+
+// Keeps the panel so the reason stays readable; Cancel is the way back to the form.
+function failAdd(add, message) {
+  add.spent = true;
+  stopAddPoll();
+  savePendingAdd(null);
+  setPanelMsg(addFlow(), message, 'err');
+}
+
+// The poll and a paste can both report one add, and a paste can land after its
+// panel was cancelled: the profile exists either way, so the cards refresh,
+// but only the form that started it is reset.
+function finishAdd(add, profileId) {
+  if (add.finished) return;
+  add.finished = true;
+  if (activeAdd === add) resetAddForm('');
+  meridianCardStatus.beginUpdate(typeof profileId === 'string' && profileId ? profileId : add.profile);
+  if (window.meridianHeaderRefresh) window.meridianHeaderRefresh();
+  refresh();
 }
 
 async function submitAdd() {
-  if (!activeAdd || activeAdd.spent) return;
+  var add = activeAdd;
+  if (!add || add.spent || add.finished || add.submitting) return;
   var flow = addFlow();
   var input = flow ? flow.querySelector('.login-input') : null;
   var value = input ? input.value.trim() : '';
@@ -2169,43 +2290,46 @@ async function submitAdd() {
   var buttons = flow ? flow.querySelectorAll('button') : [];
   for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
   setPanelMsg(flow, 'Creating\\u2026', 'busy');
+  add.submitting = true;
 
   var res, data;
   try {
     res = await fetch('/profiles/add/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ addId: activeAdd.addId, code: value })
+      body: JSON.stringify({ addId: add.addId, code: value })
     });
     data = await res.json();
   } catch (err) {
+    add.submitting = false;
+    if (activeAdd !== add) return;
     setPanelMsg(flow, 'Could not reach Meridian.', 'err');
     for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
     return;
   }
+  add.submitting = false;
 
   if (!res.ok) {
-    setPanelMsg(flow, data.error || 'Could not create the profile.', 'err');
+    if (activeAdd !== add || add.finished) return;
     var cancelBtn = flow ? flow.querySelector('.login-cancel') : null;
     if (cancelBtn) cancelBtn.disabled = false;
     if (data.retryable) {
+      setPanelMsg(flow, data.error || 'Could not create the profile.', 'err');
       var submitBtn = flow ? flow.querySelector('.login-submit') : null;
       if (submitBtn) submitBtn.disabled = false;
       if (input) input.focus();
+    } else if (data.code === 'expired_add') {
+      // Claude may already have come back on loopback and created it; the
+      // status poll, still running, says which.
+      setPanelMsg(flow, data.error || 'This sign-in is no longer open. Start it again.', 'err');
     } else {
-      // The code is spent. Keep the panel so the reason stays readable —
-      // Cancel is the way back to the form.
-      activeAdd.spent = true;
-      savePendingAdd(null);
+      // The code is spent.
+      failAdd(add, data.error || 'Could not create the profile.');
     }
     return;
   }
 
-  var created = activeAdd ? activeAdd.profile : null;
-  resetAddForm('');
-  if (created) meridianCardStatus.beginUpdate(created);
-  if (window.meridianHeaderRefresh) window.meridianHeaderRefresh();
-  refresh();
+  finishAdd(add, data.profile);
 }
 
 function cancelAdd() {

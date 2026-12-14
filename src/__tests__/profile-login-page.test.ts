@@ -57,7 +57,7 @@ function pendingAddFixture() {
     removeItem: (key: string) => stored.delete(key),
   }, Date, URL, document: { getElementById: () => slot }, window: { open() {} },
     renderAddPanel: () => "PENDING AUTHORIZATION", setPanelMsg() {},
-    setAddFormMsg() {}, setAddFormLocked() {}, resetAddForm() {},
+    setAddFormMsg() {}, setAddFormLocked() {}, resetAddForm() {}, scheduleAddPoll() {},
     fetch: async () => ({ ok: true, json: async () => ({ addId: "isolated-add-id",
       authorizeUrl: "https://claude.com/cai/oauth/authorize?state=synthetic-state", expiresAt: Date.now() + 600000 }) }) }
   return { context, stored, slot, flow }
@@ -66,13 +66,13 @@ function pendingAddFixture() {
 test("pending account creation survives returning from the authorization page without storing its code", async () => {
   const { context, stored, flow } = pendingAddFixture()
   const helpers = profilePageHtml.includes("function savePendingAdd(") ? pageFunction("savePendingAdd") : ""
-  await runInNewContext([pageFunction("addSlot"), helpers, pageFunction("startAdd"), "startAdd();"].join("\n"), context)
+  await runInNewContext([pageFunction("addSlot"), helpers, pageFunction("showAddPanel"), pageFunction("startAdd"), "startAdd();"].join("\n"), context)
   expect(stored.size).toBe(1)
   expect([...stored.values()].some(value => value.includes("isolated-add-id"))).toBe(true)
   expect([...stored.values()].some(value => value.includes('"code"'))).toBe(false)
   flow.innerHTML = ""
-  const restored = runInNewContext([pageFunction("addSlot"), pageFunction("savePendingAdd"), pageFunction("restorePendingAdd"),
-    "restorePendingAdd(); activeAdd;"].join("\n"), { ...context, activeAdd: null })
+  const restored = runInNewContext([pageFunction("addSlot"), pageFunction("savePendingAdd"), pageFunction("showAddPanel"),
+    pageFunction("restorePendingAdd"), "restorePendingAdd(); activeAdd;"].join("\n"), { ...context, activeAdd: null })
   expect(restored.profile).toBe("live-verification")
   expect(restored.addId).toBe("isolated-add-id")
   expect(flow.innerHTML).toBe("PENDING AUTHORIZATION")
@@ -99,10 +99,133 @@ for (const invalid of [
 test("account creation remains usable when browser storage is disabled", async () => {
   const { context, flow } = pendingAddFixture()
   const disabled = { ...context, sessionStorage: { setItem() { throw Error("storage disabled") } } }
-  await runInNewContext([pageFunction("addSlot"), pageFunction("savePendingAdd"), pageFunction("startAdd"), "startAdd();"].join("\n"), disabled)
+  await runInNewContext([pageFunction("addSlot"), pageFunction("savePendingAdd"), pageFunction("showAddPanel"), pageFunction("startAdd"), "startAdd();"].join("\n"), disabled)
   expect(flow.innerHTML).toBe("PENDING AUTHORIZATION")
   expect(disabled.activeAdd).not.toBeNull()
 })
+
+type FixtureReply = { ok: boolean; status?: number; json: () => Promise<unknown> }
+const HOSTED_URL = "https://claude.com/cai/oauth/authorize?fixture=hosted"
+const LOOPBACK_URL = "https://claude.com/cai/oauth/authorize?fixture=loopback"
+const PROBE_URL = "http://localhost:3456/profiles/add/status?addId=same-add"
+
+// The page's real startAdd and loopbackReachable choose the panel; the start
+// reply and the loopback probe are the only fixtures.
+async function startAddWith(mode: string, probe: () => Promise<FixtureReply>) {
+  const stored = new Map<string, string>()
+  const requests: string[] = []
+  const opened: string[] = []
+  const flow = { innerHTML: "", querySelector: () => null }
+  const slot = { querySelector: (selector: string) => selector === ".add-input" ? { value: "work" } : selector === ".add-flow" ? flow : null }
+  const context: Record<string, unknown> = {
+    activeAdd: null, Date, URL, AbortController, setTimeout, clearTimeout,
+    sessionStorage: { setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) },
+    document: { getElementById: () => slot }, window: { open: (url: string) => opened.push(url) },
+    esc: (text: string) => text, ADD_ACCOUNT_STEP: "account step",
+    renderWaitingPanel: (o: { authorizeUrl: string; pasteUrl: string }) => `WAITING ${o.authorizeUrl} INSTEAD ${o.pasteUrl}`,
+    renderAddPanel: (_id: string, url: string) => `PASTE ${url}`,
+    setPanelMsg() {}, setAddFormMsg() {}, setAddFormLocked() {}, scheduleAddPoll() {},
+    fetch: async (url: string) => {
+      requests.push(url)
+      if (url !== "/profiles/add/start") return probe()
+      return { ok: true, json: async () => ({ mode, addId: "same-add", profile: "work", expiresAt: Date.now() + 600000,
+        authorizeUrl: mode === "redirect" ? LOOPBACK_URL : HOSTED_URL, pasteAuthorizeUrl: HOSTED_URL,
+        loopbackAuthorizeUrl: LOOPBACK_URL, loopbackProbeUrl: PROBE_URL }) }
+    },
+  }
+  await runInNewContext([pageFunction("addSlot"), pageFunction("savePendingAdd"), pageFunction("loopbackReachable"),
+    pageFunction("showAddPanel"), pageFunction("startAdd"), "startAdd();"].join("\n"), context)
+  const saved = JSON.parse(stored.get("meridian.pendingAdd") ?? "null")
+  return { requests, opened, panel: flow.innerHTML, saved }
+}
+
+const denied = { ok: false, status: 401, json: async () => ({ error: "Unauthorized" }) }
+for (const { name, mode, probe, loopback, probed } of [
+  { name: "a probe proving this add is held", mode: "paste", probe: async () => ({ ok: true, json: async () => ({ status: "waiting", profileId: "work" }) }), loopback: true, probed: true },
+  { name: "an unreachable or blocked localhost probe", mode: "paste", probe: async () => { throw new TypeError("Failed to fetch") }, loopback: false, probed: true },
+  { name: "a protected probe that denies this browser", mode: "paste", probe: async () => denied, loopback: false, probed: true },
+  { name: "another instance answering the probe", mode: "paste", probe: async () => ({ ok: false, status: 410, json: async () => ({ code: "expired_add" }) }), loopback: false, probed: true },
+  { name: "the server already deciding redirect", mode: "redirect", probe: async () => denied, loopback: true, probed: false },
+]) {
+  test(`account creation after ${name} opens the ${loopback ? "loopback" : "hosted"} sign-in for the same add`, async () => {
+    const { requests, opened, panel, saved } = await startAddWith(mode, probe)
+    const expected = loopback ? LOOPBACK_URL : HOSTED_URL
+    expect(requests).toEqual(probed ? ["/profiles/add/start", PROBE_URL] : ["/profiles/add/start"])
+    expect(opened).toEqual([expected])
+    expect(panel).toBe(loopback ? `WAITING ${LOOPBACK_URL} INSTEAD ${HOSTED_URL}` : `PASTE ${HOSTED_URL}`)
+    expect(saved).toEqual({ profile: "work", addId: "same-add", expiresAt: saved.expiresAt, authorizeUrl: expected,
+      pasteAuthorizeUrl: HOSTED_URL, ...(loopback ? { loopbackAuthorizeUrl: LOOPBACK_URL } : {}) })
+  })
+}
+
+// Runs the page's real status poll and outcome handlers; each status request
+// stays open until the test answers it, so replies can land after the panel moved on.
+function addStatusFixture() {
+  const events: string[] = []
+  const replies: Array<(reply: FixtureReply) => void> = []
+  const context: Record<string, unknown> = {
+    activeAdd: null, Date, window: {}, events,
+    fetch: (url: string) => { events.push(`fetch ${url}`); return new Promise(resolve => replies.push(resolve)) },
+    addFlow: () => ({}),
+    setPanelMsg: (_flow: unknown, text: string, kind: string) => events.push(`message ${kind} ${text}`),
+    savePendingAdd: (add: unknown) => events.push(add ? "save" : "clear"),
+    scheduleAddPoll: () => events.push("poll"), stopAddPoll: () => events.push("stop"),
+    meridianCardStatus: { beginUpdate: (id: string) => events.push(`update ${id}`) },
+    refresh: () => events.push("refresh"),
+  }
+  const page: { check: () => Promise<void>; finish: (add: unknown, profileId?: string) => void } = runInNewContext(
+    [pageFunction("checkAddStatus"), pageFunction("failAdd"), pageFunction("finishAdd"),
+      "function resetAddForm() { events.push('reset'); activeAdd = null; }",
+      "({ check: checkAddStatus, finish: finishAdd });"].join("\n"), context)
+  const reply = (index: number, ok: boolean, body: unknown) => {
+    const resolve = replies[index]
+    if (!resolve) throw new Error(`No status request #${index} is open`)
+    resolve({ ok, json: async () => body })
+  }
+  return { context, events, reply, check: page.check, finish: page.finish }
+}
+
+test("the add status poll ignores a stale reply and finishes the live add once", async () => {
+  const { context, events, reply, check, finish } = addStatusFixture()
+  const cancelled = { profile: "work", addId: "cancelled", expiresAt: Date.now() + 600000 }
+  const live = { profile: "work", addId: "live", expiresAt: Date.now() + 600000 }
+
+  context.activeAdd = cancelled
+  const stale = check()
+  context.activeAdd = live
+  reply(0, true, { status: "completed", profileId: "work" })
+  await stale
+  expect(events).toEqual(["fetch /profiles/add/status?addId=cancelled"])
+
+  const waiting = check()
+  reply(1, true, { status: "waiting", profileId: "work" })
+  await waiting
+  const completed = check()
+  reply(2, true, { status: "completed", profileId: "work" })
+  await completed
+  // The paste for the same add answers after the poll already closed it.
+  finish(live, undefined)
+  expect(events.slice(1)).toEqual(["fetch /profiles/add/status?addId=live", "poll",
+    "fetch /profiles/add/status?addId=live", "reset", "update work", "refresh"])
+  expect(context.activeAdd).toBeNull()
+})
+
+for (const { name, ok, body } of [
+  { name: "a failed add", ok: true, body: { status: "failed", profileId: "work", code: "login_denied", error: "Claude did not authorize this sign-in. Start the add again." } },
+  { name: "an add the server no longer holds", ok: false, body: { code: "expired_add", error: "This sign-in is no longer open. Start it again." } },
+]) {
+  test(`the add status poll stops on ${name} and keeps the server's reason`, async () => {
+    const { context, events, reply, check } = addStatusFixture()
+    const add = { profile: "work", addId: "ended", expiresAt: Date.now() + 600000 }
+    context.activeAdd = add
+    const ended = check()
+    reply(0, ok, body)
+    await ended
+    await check()
+    expect(events).toEqual(["fetch /profiles/add/status?addId=ended", "stop", "clear", `message err ${body.error}`])
+    expect(context.activeAdd).toBe(add)
+  })
+}
 
 // Draws the page's real render() over a profile that lost its login and one
 // whose quota read found no token, the two ways / flags an account that cannot

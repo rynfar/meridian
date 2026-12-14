@@ -90,18 +90,18 @@ Details worth knowing:
 - The PKCE verifier never leaves the server. The browser only ever holds an opaque login id.
 - The loopback check the page runs is that login's own `/profiles/login/status` URL, so a reply proves both that the browser can reach loopback *and* that what answered is the instance holding this login. Anything else listening on the port answers 410 and the paste flow stands.
 - A login is **single-use** and expires **10 minutes** after it starts. `state` must match the login it was started with, exactly as the CLI requires; on the redirect path that `state` is what identifies the login at all.
-- `GET /callback` is deliberately **not** behind `MERIDIAN_API_KEY` — Anthropic's redirect carries no key. It acts only on an unguessable, single-use `state` minted by `/profiles/login/start`, which *is* gated, and answers 410 to anything else.
+- `GET /callback` is deliberately **not** behind `MERIDIAN_API_KEY` — Anthropic's redirect carries no key. It acts only on an unguessable, single-use `state` minted by a protected `/profiles/login/start` or `/profiles/add/start` call, and answers 410 to anything else.
 - Only **claude-max** profiles have this flow. `api` and `oauth-token` profiles are refused with the reason — replace an OAuth token with `meridian profile remove <name> && meridian profile add <name> --oauth-token`.
 - An unknown profile name is refused here rather than created — a typo in a re-authentication must not quietly produce a second account slot. Creating one is a separate, explicit act: see [Add a profile from the web UI](#from-the-web-ui-add-a-profile) below.
 - An instance told not to write credential files (`MERIDIAN_CREDENTIALS_READONLY=1` — set on a second instance that shares another's credentials) refuses **before** opening the sign-in tab, and names where the login can be completed instead. Refusing after sign-in would have burned a one-time code for nothing.
 
 #### From the web UI: add a profile
 
-A new Claude account can be added from the Profiles page without a shell on the Meridian host. Under **Add a profile**, type a name and click **Add profile**:
+A new Claude account can be added from the Profiles page without a shell on the Meridian host. Under **Add a profile**, type a name and click **Connect with Claude**:
 
 1. Meridian validates the name, refuses it if anything is wrong, then mints the PKCE login and opens Claude's sign-in in a new tab.
-2. Sign in to the Claude account this profile should use. Claude shows you a code.
-3. Paste it back — the **bare code** or the **whole callback URL**, exactly as for a re-login.
+2. Sign in to the Claude account this profile should use. A direct loopback connection or SSH port-forward lets Claude redirect back and create the profile automatically.
+3. If the redirect cannot reach Meridian, use **Paste a code instead**. You can paste Claude's **bare code** or the **whole callback URL**, as for a re-login.
 
 The profile appears in the list with its own exclusive directory under
 `~/.config/meridian/profiles/.add-*/`, recorded as `claudeConfigDir` in
@@ -110,11 +110,14 @@ the requested name: a concurrent creation that loses that name cannot overwrite
 the winner's credentials.
 
 ```bash
-# → {"addId":"…","authorizeUrl":"https://claude.com/cai/oauth/authorize?…","expiresAt":…,"profile":"work"}
+# /start returns addId, mode, authorizeUrl, pasteAuthorizeUrl, expiresAt, and profile.
 curl -X POST http://127.0.0.1:3456/profiles/add/start \
   -H 'Content-Type: application/json' -d '{"profile":"work"}'
 
-# `code` accepts the bare code or the full callback URL
+# Poll the same instance as the start request for waiting, completed, or failed.
+curl 'http://127.0.0.1:3456/profiles/add/status?addId=…'
+
+# For manual completion, use pasteAuthorizeUrl; code accepts the bare code or full callback URL.
 curl -X POST http://127.0.0.1:3456/profiles/add/complete \
   -H 'Content-Type: application/json' -d '{"addId":"…","code":"…"}'
 ```
@@ -135,7 +138,7 @@ Details worth knowing:
 - Starting another sign-in for the same name replaces an attempt that has not begun exchanging its code. An exchange already in progress can finish, but the first attempt to publish the profile wins; a later completion returns `profile_exists` without changing the winner's credentials.
 - `MERIDIAN_CREDENTIALS_READONLY=1` refuses **before** the sign-in tab opens, and names `meridian profile add <name>` as the alternative.
 - Only **claude-max** profiles are created this way. `api` and `oauth-token` profiles are CLI-only — neither has an OAuth flow to drive from a page.
-- **The `~/.claude` import offer is CLI-only.** `meridian profile add` on a host whose default config dir is already signed in offers to adopt those credentials as the new profile. The UI never does: clicking **Add profile** always signs in fresh. Silently claiming the account you happen to be logged in as on that machine is not something a button press should be able to do.
+- **The `~/.claude` import offer is CLI-only.** `meridian profile add` on a host whose default config dir is already signed in offers to adopt those credentials as the new profile. The UI never does: clicking **Connect with Claude** always signs in fresh. Silently claiming the account you happen to be logged in as on that machine is not something a button press should be able to do.
 
 #### Headless / CI: register an OAuth token
 
