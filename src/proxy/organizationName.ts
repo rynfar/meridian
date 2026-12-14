@@ -23,6 +23,7 @@
  * Leaf module — no imports from server.ts or session/.
  */
 
+import { createHash } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { homedir } from "node:os"
@@ -58,10 +59,9 @@ function organizationsFile(): string {
  * (undefined) means this record predates them and is worth one more read; null
  * means Anthropic was asked and did not say.
  *
- * `credentialMark` is the access token's expiry at the time of the read, so a
- * record can tell it was read for an earlier credential: every login and every
- * renewal writes a new one, and a login into a different account must not keep
- * the previous account's identity for a day.
+ * `credentialMark` is the access token's expiry for display freshness.
+ * Browser renewal additionally requires `credentialBinding`, because a
+ * different bearer can share the same expiry.
  */
 export interface OrganizationRecord {
   name: string | null
@@ -70,6 +70,7 @@ export interface OrganizationRecord {
   organizationUuid?: string | null
   email?: string | null
   credentialMark?: number | null
+  readonly credentialBinding?: string
 }
 
 export interface OrganizationLookup {
@@ -82,6 +83,14 @@ export interface OrganizationLookup {
 // --- Pure ------------------------------------------------------------------
 
 const MAX_IDENTIFIER_LENGTH = 200
+const SHA256_HEX = /^[a-f0-9]{64}$/
+
+type OrganizationCredential = { readonly storeKey: string | undefined; readonly accessToken: string }
+
+function bindCredential({ storeKey, accessToken }: OrganizationCredential): string | undefined {
+  return storeKey && accessToken
+    ? createHash("sha256").update(JSON.stringify([storeKey, accessToken])).digest("hex") : undefined
+}
 
 function identifier(value: unknown): string | null | undefined {
   if (value === null) return null
@@ -111,6 +120,8 @@ export function readOrganizations(raw: unknown): Record<string, OrganizationReco
     const credentialMark = typeof record.credentialMark === "number" && isFinite(record.credentialMark)
       ? record.credentialMark
       : record.credentialMark === null ? null : undefined
+    const credentialBinding = typeof record.credentialBinding === "string" && SHA256_HEX.test(record.credentialBinding)
+      ? record.credentialBinding : undefined
     out[id] = {
       name,
       fetchedAt,
@@ -118,6 +129,7 @@ export function readOrganizations(raw: unknown): Record<string, OrganizationReco
       ...(organizationUuid !== undefined ? { organizationUuid } : {}),
       ...(email !== undefined ? { email } : {}),
       ...(credentialMark !== undefined ? { credentialMark } : {}),
+      ...(credentialBinding !== undefined ? { credentialBinding } : {}),
     }
   }
   return out
@@ -173,19 +185,27 @@ export function organizationNeedsRefresh(
   if (!record) return true
   if (record.accountUuid === undefined) return true
   if (credentialMark != null && record.credentialMark !== credentialMark) return true
+  if (credentialMark != null && credentialMark > now && record.accountUuid && record.organizationUuid && !record.credentialBinding) return true
   return now - record.fetchedAt >= refreshAfterMs
 }
 
 /**
- * Whether a record describes the credential a profile holds NOW: it was read
- * for the very access token stored now. A record read for an earlier
- * credential may name the account the profile was signed in to before, and
- * one whose current token is unknown cannot be shown to be current, so
- * neither is trusted for the shown email or for duplicate detection.
+ * Expiry-based freshness for shown email and duplicate detection, not
+ * authorization evidence.
  */
 export function organizationRecordCurrent(record: OrganizationRecord | undefined, credentialMark: number | null | undefined): boolean {
   if (!record || record.accountUuid === undefined) return false
   return credentialMark != null && record.credentialMark === credentialMark
+}
+
+export function organizationRecordMatchesCredential(
+  record: OrganizationRecord | undefined,
+  credentialMark: number,
+  credential: OrganizationCredential,
+): boolean {
+  return record?.credentialBinding !== undefined
+    && organizationRecordCurrent(record, credentialMark)
+    && record.credentialBinding === bindCredential(credential)
 }
 
 // --- Persistence -----------------------------------------------------------
@@ -201,9 +221,18 @@ export function organizationNames(): Record<string, OrganizationRecord> {
   }
 }
 
-export function rememberOrganization(profileId: string, lookup: OrganizationLookup, credentialMark: number | null = null): void {
+export function rememberOrganization(
+  profileId: string,
+  lookup: OrganizationLookup,
+  credentialMark: number | null = null,
+  credential?: OrganizationCredential,
+): void {
+  storeOrganization(profileId, { lookup, credentialMark, credentialBinding: credential && bindCredential(credential) })
+}
+
+function storeOrganization(profileId: string, { lookup, credentialMark, credentialBinding }: FetchedOrganization): void {
   const file = organizationsFile()
-  const record: OrganizationRecord = { ...lookup, fetchedAt: Date.now(), credentialMark }
+  const record: OrganizationRecord = { ...lookup, fetchedAt: Date.now(), credentialMark, ...(credentialBinding ? { credentialBinding } : {}) }
   const merged = { ...organizationNames(), [profileId]: record }
   // Written beside the file and renamed over it, so a reader (another
   // instance, or a poll in this one) never sees half a file.
@@ -230,6 +259,7 @@ export interface FetchedOrganization {
   lookup: OrganizationLookup
   /** The access token's expiry, epoch ms, of the credential the read used. */
   credentialMark: number | null
+  readonly credentialBinding?: string
 }
 
 /**
@@ -245,9 +275,10 @@ export async function fetchOrganization(
   try {
     const credentials = await store.read()
     const token = credentials?.claudeAiOauth?.accessToken
-    if (!token) return null
+    if (typeof token !== "string" || !token) return null
     const expiresAt = credentials?.claudeAiOauth?.expiresAt
     const credentialMark = typeof expiresAt === "number" && isFinite(expiresAt) ? expiresAt : null
+    const credentialBinding = bindCredential({ storeKey: store.refreshKey, accessToken: token })
     onCredential?.(credentialMark)
     const response = await fetchImpl(OAUTH_PROFILE_URL, {
       headers: {
@@ -256,6 +287,7 @@ export async function fetchOrganization(
         "Cache-Control": "no-cache",
       },
       signal: AbortSignal.timeout(10_000),
+      redirect: "error",
     })
     if (!response.ok) {
       claudeLog("organization.bad_response", { status: response.status })
@@ -265,9 +297,10 @@ export async function fetchOrganization(
     return {
       lookup: { name: extractOrganizationName(body), ...extractAccountIdentity(body) },
       credentialMark,
+      ...(credentialBinding !== undefined ? { credentialBinding } : {}),
     }
   } catch (err) {
-    claudeLog("organization.lookup_failed", { error: err instanceof Error ? err.message : String(err) })
+    claudeLog("organization.lookup_failed", { reason: err instanceof SyntaxError ? "invalid-response" : "request-failed" })
     return null
   }
 }
@@ -312,7 +345,7 @@ async function lookUpAndRemember(profileId: string, opts: RefreshOrganizationOpt
   // started it, so a poll that sees the same token does not read it again.
   const found = await fetchOrganization(store, opts.fetchImpl, mark => { lastAttemptMark.set(profileId, mark) })
   if (!found || (!found.lookup.name && !found.lookup.accountUuid)) return null
-  rememberOrganization(profileId, found.lookup, found.credentialMark)
+  storeOrganization(profileId, found)
   // Lengths and presence rather than values: this log is what gets pasted into
   // an issue, and authDiscovery.ts redacts the same fields for that reason.
   claudeLog("organization.discovered", {

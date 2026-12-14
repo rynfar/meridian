@@ -244,6 +244,10 @@ export function enableDiskProfileDiscovery(): void {
   diskDiscoveryEnabled = true
 }
 
+export function discoversDiskProfiles(): boolean {
+  return diskDiscoveryEnabled
+}
+
 /** Disable disk auto-discovery — for testing only.
  *
  *  The flag is process-global and one-way, so a test file that imports

@@ -273,7 +273,7 @@ import { headerSettingsResponse, healthHostname, permitsLocalBrowserWrite } from
 import { claudeExecutableSettingsResponse } from "./claudeExecutableSettings"
 import { createClaudeProbeOwner } from "./claudeProbeOwnership"
 import { startProfileLogin, completeProfileLogin, completeProfileLoginFromCallback, getProfileLoginStatus } from "./profileLogin"
-import { startProfileAdd, completeProfileAdd } from "./profileAdd"
+import { startProfileAdd, completeProfileAdd, completeProfileAddFromCallback, getProfileAddStatus, type CompleteAddSuccess } from "./profileAdd"
 import { profileStartBody, profileLoginCompleteBody, profileAddCompleteBody } from "./profileOAuthBody"
 import { filterBetasForProfile, getBetaPolicyFromEnv } from "./betas"
 import { createFileChangeHook, extractFileChangesFromMessages, formatFileChangeSummary, type FileChange } from "./fileChanges"
@@ -12105,6 +12105,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // /status is how the page learns which happened. Decisions live in
   // profileLogin.ts.
 
+  const claudeSignInOwner = {}
+
   app.post("/profiles/login/start", async (c) => {
     let body: { profile?: string }
     try {
@@ -12115,6 +12117,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const result = startProfileLogin({
       profiles: finalConfig.profiles,
       profileId: body.profile ?? "",
+      owner: claudeSignInOwner,
       hostHeader: c.req.header("host"),
       forwardedFor: c.req.header("x-forwarded-for"),
       serverPort: finalConfig.port,
@@ -12141,11 +12144,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   })
 
   app.get("/profiles/login/status", (c) => {
+    c.header("Cache-Control", "no-store")
     const loginId = c.req.query("loginId")
     if (!loginId) {
       return c.json({ error: "Missing 'loginId' query parameter", code: "invalid_request" }, 400)
     }
-    const status = getProfileLoginStatus(loginId)
+    const status = getProfileLoginStatus(loginId, Date.now(), claudeSignInOwner)
     if (!status) {
       return c.json({
         error: "This login is no longer open — it expired, or it was already completed. Start it again.",
@@ -12228,7 +12232,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.loginId) {
       return c.json({ error: "Missing 'loginId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileLogin({ loginId: body.loginId, input: body.code ?? "" })
+    const result = await completeProfileLogin({ loginId: body.loginId, input: body.code ?? "", owner: claudeSignInOwner })
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.login_failed", { reason: result.code })
@@ -12248,7 +12252,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
     })
     plog(`[PROXY] Profile login completed for "${result.profileId}"`)
-    return c.json({ success: true, profile: result.profileId })
+    return c.json({ success: true, profile: result.profileId,
+      ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}) })
   })
 
   // PUBLIC — no requireAuth. Anthropic redirects the user's browser here and
@@ -12260,12 +12265,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // proxy-settings-auth.test.ts beside the allowlist entry.
   app.get("/callback", async (c) => {
     const { renderLoginCallbackPage } = await import("../telemetry/loginCallbackPage")
-    const result = await completeProfileLoginFromCallback({
+    const params = {
       state: c.req.query("state"),
       code: c.req.query("code"),
       error: c.req.query("error"),
       errorDescription: c.req.query("error_description"),
-    })
+      owner: claudeSignInOwner,
+    }
+    c.header("Cache-Control", "no-store")
+    const added = await completeProfileAddFromCallback(params)
+    if (added.ok) {
+      profileAdded(added, "callback")
+      return c.html(renderLoginCallbackPage({ ok: true, profileId: added.profileId }))
+    }
+    if (added.code !== "expired_add") {
+      claudeLog("profile.add_failed", { reason: added.code, via: "callback" })
+      return c.html(renderLoginCallbackPage({ ok: false, message: added.message }), added.status as 400)
+    }
+    const result = await completeProfileLoginFromCallback(params)
     if (!result.ok) {
       // Neither the code nor the state is logged — both are one-time
       // credentials for this login.
@@ -12278,7 +12295,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     refreshClaudeFactsAfterLogin(result.profileId)
     claudeLog("profile.login_completed", { profile: result.profileId, via: "callback" })
     plog(`[PROXY] Profile login completed for "${result.profileId}" (browser redirect)`)
-    return c.html(renderLoginCallbackPage({ ok: true, profileId: result.profileId }))
+    return c.html(renderLoginCallbackPage({ ok: true, profileId: result.profileId, okMessage: result.warning,
+      ...(result.requestedProfileId ? { backHref: `/profiles#${encodeURIComponent(result.requestedProfileId)}` } : {}) }))
   })
 
   // --- Profile creation routes (browser-completable OAuth) ---
@@ -12299,7 +12317,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (body.profile && chatGptProfiles?.profiles().some(p => p.id === body.profile)) {
       return c.json({ error: `Profile "${body.profile}" already exists: it is a ChatGPT seat.`, code: "profile_exists" }, 400)
     }
-    const result = startProfileAdd({ profiles: finalConfig.profiles, profileId: body.profile ?? "" })
+    const result = startProfileAdd({
+      profiles: finalConfig.profiles,
+      profileId: body.profile ?? "",
+      owner: claudeSignInOwner,
+      hostHeader: c.req.header("host"),
+      serverPort: finalConfig.port,
+    })
     if (!result.ok) {
       claudeLog("profile.add_refused", {
         profile: body.profile?.slice(0, 64) ?? null,
@@ -12311,10 +12335,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     plog(`[PROXY] Profile creation started for "${result.profileId}" (expires in ${Math.round((result.expiresAt - Date.now()) / 1000)}s)`)
     return c.json({
       addId: result.addId,
+      mode: result.mode,
       authorizeUrl: result.authorizeUrl,
+      pasteAuthorizeUrl: result.pasteAuthorizeUrl,
+      ...(result.loopbackAuthorizeUrl ? { loopbackAuthorizeUrl: result.loopbackAuthorizeUrl } : {}),
+      ...(result.loopbackProbeUrl ? { loopbackProbeUrl: result.loopbackProbeUrl } : {}),
       expiresAt: result.expiresAt,
       profile: result.profileId,
     })
+  })
+
+  app.get("/profiles/add/status", (c) => {
+    c.header("Cache-Control", "no-store")
+    const addId = c.req.query("addId")
+    if (!addId) return c.json({ error: "Missing 'addId' query parameter", code: "invalid_request" }, 400)
+    const status = getProfileAddStatus(addId, Date.now(), claudeSignInOwner)
+    if (!status) return c.json({
+      error: "This sign-in is no longer open — it expired, or it was already completed. Start it again.", code: "expired_add",
+    }, 410)
+    return c.json(status)
   })
 
   app.post("/profiles/add/complete", async (c) => {
@@ -12327,7 +12366,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.addId) {
       return c.json({ error: "Missing 'addId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileAdd({ addId: body.addId, input: body.code ?? "" })
+    const result = await completeProfileAdd({ addId: body.addId, input: body.code ?? "", owner: claudeSignInOwner })
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.add_failed", { reason: result.code })
@@ -12337,6 +12376,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ...(result.retryable ? { retryable: true } : {}),
       }, result.status as 400)
     }
+    profileAdded(result, "paste")
+    return c.json({ success: true, profile: result.profileId })
+  })
+
+  function profileAdded(result: CompleteAddSuccess, via: "paste" | "callback"): void {
     invalidateDiskProfileCache()
     // A profile that did not exist a moment ago has no cached auth answer, but
     // the list-wide cache does — drop it so the new card renders authenticated
@@ -12346,11 +12390,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     refreshClaudeFactsAfterLogin(result.profileId, result.claudeConfigDir)
     claudeLog("profile.add_completed", {
       profile: result.profileId,
-      userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
+      via,
     })
     plog(`[PROXY] Profile "${result.profileId}" created from the web UI`)
-    return c.json({ success: true, profile: result.profileId })
-  })
+  }
 
   // --- Plugin management routes ---
 

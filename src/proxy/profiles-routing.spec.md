@@ -51,6 +51,8 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 
 ## Decisions
 
+- **Browser renewal refuses or redirects a known account mismatch.** Meridian compares valid account and organization UUIDs case-insensitively. Contradictory token and profile responses are refused; even one valid mismatching UUID rules out the requested profile. Redirect requires a complete fresh pair and exactly one alternate with that pair verified against its exact stored bearer and store, or by a live lookup with that bearer. Historical identity is considered only for the requested profile. An alternate's historical-only match neither authorizes a redirect nor blocks renewal of the requested profile when its identity is unknown. Without evidence against renewing the requested profile, it can still be renewed even when fresh or prior identity is missing. Shared or changed destination stores are refused regardless of identity; an unrelated atomic credential rotation alone does not block same-profile renewal. Background rotation and renewal coordinate publication and compare current credentials again before writing; native credential writers do not participate in that coordination.
+
 - **Automatic account switching is opt-in.** Several users explicitly do not
   want it, so the default stays `active`. `MERIDIAN_ROUTING` /
   `MERIDIAN_PROFILE_ORDER` fall back to settings; unknown ids are logged and

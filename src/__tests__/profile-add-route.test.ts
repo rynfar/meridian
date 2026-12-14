@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { resetPendingAdds } from "../proxy/profileAdd"
 import type { ProfileConfig } from "../proxy/profiles"
 import { createProxyServer } from "../proxy/server"
-import { stopBackgroundRefresh } from "../proxy/tokenRefresh"
+import { setCredentialStorePlatformForTests, stopBackgroundRefresh } from "../proxy/tokenRefresh"
 
 const TOKEN_RESPONSE = {
   access_token: "add-route-access-token",
@@ -67,6 +67,7 @@ describe("profile add routes", () => {
   afterEach(() => {
     globalThis.fetch = originalFetch
     stopBackgroundRefresh()
+    setCredentialStorePlatformForTests(null)
     resetPendingAdds()
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
     delete process.env.MERIDIAN_API_KEY
@@ -116,6 +117,20 @@ describe("profile add routes", () => {
     expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
   })
 
+  it("starts hosted Add in paste mode even when the proxy saw a local address", async () => {
+    app = createProxyServer({ port: 3457, host: "127.0.0.1", silent: true }).app
+    const res = await post("/profiles/add/start", { profile: "work" }, {
+      host: "meridian.example.com", "x-forwarded-for": "127.0.0.1",
+    })
+    expect(res.status).toBe(200)
+    const body = await res.json() as { addId: string; mode: string; authorizeUrl: string; loopbackProbeUrl: string }
+    expect(body.mode).toBe("paste")
+    expect(new URL(body.authorizeUrl).searchParams.get("redirect_uri")).toBe("https://platform.claude.com/oauth/code/callback")
+    const probe = new URL(body.loopbackProbeUrl)
+    expect(probe.origin).toBe("http://localhost:3457")
+    expect(await (await app.fetch(new Request(probe.href))).json()).toEqual({ status: "waiting", profileId: "work" })
+  })
+
   it("refuses to start on an instance that must not write credentials", async () => {
     process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
     const res = await post("/profiles/add/start", { profile: "work" })
@@ -161,6 +176,64 @@ describe("profile add routes", () => {
     const res = await post("/profiles/add/complete", { addId: "made-up", code: "abc123" })
     expect(res.status).toBe(410)
     expect((await res.json() as { code: string }).code).toBe("expired_add")
+  })
+
+  it("accepts the public loopback callback once and keeps Add status behind admin auth", async () => {
+    process.env.MERIDIAN_API_KEY = "fixture-admin-key"
+    const authorization = { authorization: "Bearer fixture-admin-key" }
+    const start = await post("/profiles/add/start", { profile: "work" }, { ...authorization, host: "localhost:3457" })
+    expect(start.status).toBe(200)
+    const { addId, mode, authorizeUrl } = await start.json() as { addId: string; mode: string; authorizeUrl: string }
+    expect(mode).toBe("redirect")
+    const signIn = new URL(authorizeUrl)
+    expect(signIn.searchParams.get("redirect_uri")).toBe("http://localhost:3457/callback")
+    const state = signIn.searchParams.get("state")
+    if (!state) throw new Error("Expected Add to return a state")
+    const statusUrl = new URL("http://localhost:3457/profiles/add/status")
+    statusUrl.searchParams.set("addId", addId)
+    const status = () => app.fetch(new Request(statusUrl.href, { headers: authorization }))
+    expect((await app.fetch(new Request(statusUrl.href))).status).toBe(401)
+    expect(await (await status()).json()).toEqual({ status: "waiting", profileId: "work" })
+
+    const calls = stubTokenEndpoint(() => Response.json({ error: "private-fixture-provider-error" }, { status: 400 }))
+    const redirect = new URL("http://localhost:3457/callback")
+    redirect.searchParams.set("state", state)
+    redirect.searchParams.set("code", "fixture-code")
+    const reply = await app.fetch(new Request(redirect.href))
+    expect(reply.status).toBe(502)
+    expect(reply.headers.get("cache-control")).toBe("no-store")
+    expect(await reply.text()).not.toContain("private-fixture-provider-error")
+    expect(await (await status()).json()).toMatchObject({ status: "failed", profileId: "work", code: "exchange_failed" })
+    expect((await app.fetch(new Request(redirect.href))).status).toBe(410)
+    expect(calls).toEqual([expect.objectContaining({ code: "fixture-code", redirect_uri: "http://localhost:3457/callback" })])
+    expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+  })
+
+  it("creates the new profile from a loopback callback without a pasted code", async () => {
+    setCredentialStorePlatformForTests("linux")
+    const start = await post("/profiles/add/start", { profile: "work" }, { host: "localhost:3457" })
+    expect(start.status).toBe(200)
+    const { addId, authorizeUrl } = await start.json() as { addId: string; authorizeUrl: string }
+    const signIn = new URL(authorizeUrl)
+    const state = signIn.searchParams.get("state")
+    if (!state) throw new Error("Expected Add to return a state")
+    const calls = stubOkToken()
+    const callback = new URL("http://localhost:3457/callback")
+    callback.searchParams.set("state", state)
+    callback.searchParams.set("code", "fixture-code")
+
+    const reply = await app.fetch(new Request(callback.href))
+    expect(reply.status).toBe(200)
+    const statusUrl = new URL("http://localhost:3457/profiles/add/status")
+    statusUrl.searchParams.set("addId", addId)
+    expect(await (await app.fetch(new Request(statusUrl.href))).json()).toEqual({ status: "completed", profileId: "work" })
+    expect(calls).toEqual([expect.objectContaining({ code: "fixture-code", redirect_uri: "http://localhost:3457/callback" })])
+    const [profile] = profilesJson()
+    if (!profile?.claudeConfigDir) throw new Error("Expected an isolated profile credential directory")
+    expect(profile.id).toBe("work")
+    expect(profile.claudeConfigDir).not.toBe(join(configDir, "profiles", "personal"))
+    expect(JSON.parse(readFileSync(join(profile.claudeConfigDir, ".credentials.json"), "utf-8")).claudeAiOauth.accessToken)
+      .toBe(TOKEN_RESPONSE.access_token)
   })
 
   it.skipIf(skipOnDarwin)("creates the profile from a bare code", async () => {
