@@ -12248,7 +12248,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
     })
     plog(`[PROXY] Profile login completed for "${result.profileId}"`)
-    return c.json({ success: true, profile: result.profileId })
+    return c.json({ success: true, profile: result.profileId,
+      ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}) })
   })
 
   // PUBLIC — no requireAuth. Anthropic redirects the user's browser here and
@@ -12278,7 +12279,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     refreshClaudeFactsAfterLogin(result.profileId)
     claudeLog("profile.login_completed", { profile: result.profileId, via: "callback" })
     plog(`[PROXY] Profile login completed for "${result.profileId}" (browser redirect)`)
-    return c.html(renderLoginCallbackPage({ ok: true, profileId: result.profileId }))
+    return c.html(renderLoginCallbackPage({ ok: true, profileId: result.profileId, okMessage: result.warning,
+      ...(result.requestedProfileId ? { backHref: `/profiles#${encodeURIComponent(result.requestedProfileId)}` } : {}) }))
   })
 
   // --- Profile creation routes (browser-completable OAuth) ---

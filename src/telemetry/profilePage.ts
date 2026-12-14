@@ -256,6 +256,8 @@ export const profilePageHtml = `<!DOCTYPE html>
   .login-msg.busy { color: var(--muted); }
   .login-reopen { color: var(--accent); font-size: 11px; text-decoration: none; }
   .login-reopen:hover { text-decoration: underline; }
+  .login-warning { font-size: 12px; color: var(--yellow); margin: 6px 0 10px; overflow-wrap: anywhere; }
+  .login-warning .login-row { margin-top: 8px; }
   .add-intro { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
   .add-actions { margin-top: 8px; }
   .add-flow:empty { display: none; }
@@ -1277,7 +1279,7 @@ function render(data, quotaData) {
       html += "</span>";
     }
     html += '</div>';
-    html += meridianCardStatus.updateHtml(update);
+    html += meridianCardStatus.updateHtml(update) + renderLoginWarning(p);
 
     if (editingProfile === p.id && renameError) {
       html += '<div class="rename-error">' + esc(renameError) + '</div>';
@@ -1834,28 +1836,37 @@ async function checkLoginStatus() {
   if (!activeLogin || activeLogin.loginId !== loginId) return;
 
   if (res.ok && data.status === 'waiting') { scheduleLoginPoll(); return; }
-  if (res.ok && data.status === 'completed') { finishLogin(); return; }
+  if (res.ok && data.status === 'completed') { finishLogin(activeLogin, data.profileId, data); return; }
 
   setLoginMsg(data.error || 'Login failed.', 'err');
   activeLogin.spent = true;
   stopLoginPoll();
 }
 
-function finishLogin() {
-  stopLoginPoll();
-  var finished = activeLogin;
-  activeLogin = null;
-  if (finished) {
-    meridianCardStatus.beginUpdate(finished.profile);
-    retireLoginLink(finished);
+// The poll and a paste can both report one login, and a paste can land after
+// its panel was replaced: the outcome is applied once, and only the panel it
+// belongs to is closed.
+function finishLogin(login, actualProfile, outcome) {
+  if (login.finished) return;
+  login.finished = true;
+  if (activeLogin === login) {
+    stopLoginPoll();
+    activeLogin = null;
   }
+  var signedIn = actualProfile || login.profile;
+  if (signedIn !== login.profile && outcome.warning) loginWarnings[login.profile] = String(outcome.warning);
+  else delete loginWarnings[login.profile];
+  saveLoginWarnings();
+  meridianCardStatus.beginUpdate(signedIn);
+  retireLoginLink(login);
   if (window.meridianHeaderRefresh) window.meridianHeaderRefresh();
   refresh();
 }
 
 async function submitLogin() {
-  if (!activeLogin || activeLogin.spent) return;
-  var slot = loginSlot(activeLogin.profile);
+  var login = activeLogin;
+  if (!login || login.spent || login.submitting) return;
+  var slot = loginSlot(login.profile);
   var input = slot ? slot.querySelector('.login-input') : null;
   var value = input ? input.value.trim() : '';
   if (!value) { setLoginMsg('Paste the code first.', 'err'); return; }
@@ -1863,22 +1874,27 @@ async function submitLogin() {
   var buttons = slot ? slot.querySelectorAll('button') : [];
   for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
   setLoginMsg('Exchanging…', 'busy');
+  login.submitting = true;
 
   var res, data;
   try {
     res = await fetch('/profiles/login/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ loginId: activeLogin.loginId, code: value })
+      body: JSON.stringify({ loginId: login.loginId, code: value })
     });
     data = await res.json();
   } catch (err) {
+    login.submitting = false;
+    if (activeLogin !== login) return;
     setLoginMsg('Could not reach Meridian.', 'err');
     for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
     return;
   }
+  login.submitting = false;
 
   if (!res.ok) {
+    if (activeLogin !== login) return;
     setLoginMsg(data.error || 'Login failed.', 'err');
     var cancelBtn = slot ? slot.querySelector('.login-cancel') : null;
     if (cancelBtn) cancelBtn.disabled = false;
@@ -1894,12 +1910,12 @@ async function submitLogin() {
       // readable. render() rebuilds #content wholesale, so resuming here would
       // erase the very message telling the user their code was spent. Cancel
       // is the way out.
-      activeLogin.spent = true;
+      login.spent = true;
     }
     return;
   }
 
-  finishLogin();
+  finishLogin(login, data.profile, data);
 }
 
 function cancelLogin() {
@@ -1911,6 +1927,71 @@ function cancelLogin() {
     if (slot) slot.innerHTML = '';
     retireLoginLink(previous);
   }
+}
+
+// A sign-in that came back as another profile's account renewed that profile
+// instead; the server's warning stays on the profile that asked until it is
+// dismissed, retried or signed in. Kept per tab across a reload: it holds the
+// server's wording and a profile name, never a code or token.
+var loginWarnings = Object.create(null);
+
+function saveLoginWarnings() {
+  try {
+    sessionStorage.setItem('meridian.loginWarnings', JSON.stringify(loginWarnings));
+    return true;
+  } catch (error) {
+    // Storage can be disabled; the warning then lasts as long as the page.
+    return false;
+  }
+}
+
+function restoreLoginWarnings() {
+  var saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem('meridian.loginWarnings') || '{}');
+  } catch (error) {
+    return false;
+  }
+  if (!saved || typeof saved !== 'object') return false;
+  for (var id in saved) {
+    if (typeof saved[id] === 'string') loginWarnings[id] = saved[id];
+  }
+  return true;
+}
+
+// The retry is the card's own sign-in link: finishing the wrong-account login
+// retired the spent one, so it points at a fresh login for this profile, and
+// as a real anchor it still offers a private window.
+function renderLoginWarning(p) {
+  var text = loginWarnings[p.id];
+  if (!text || (p.type || 'claude-max') !== 'claude-max') return '';
+  var href = loginHrefFor(p.id);
+  return '<div class="login-warning" role="alert">' + codeSpans(text)
+    + '<div class="login-row">'
+    +   '<a class="login-btn login-link" data-profile="' + attr(p.id) + '" href="' + attr(href || '#') + '"'
+    +     (href ? '' : ' aria-disabled="true"')
+    +     ' target="_blank" rel="noopener noreferrer" onclick="return retryLogin(event, this)">Sign in again</a>'
+    +   '<button type="button" class="link-btn" data-profile="' + attr(p.id) + '"'
+    +     ' onclick="dismissLoginWarning(this.getAttribute(\\'data-profile\\'))">Dismiss</button>'
+    + '</div></div>';
+}
+
+function dismissLoginWarning(id) {
+  delete loginWarnings[id];
+  saveLoginWarnings();
+  redraw();
+}
+
+function retryLogin(ev, el) {
+  var id = el.getAttribute('data-profile');
+  var opened = onLoginLinkClick(ev, id);
+  if (opened) {
+    delete loginWarnings[id];
+    saveLoginWarnings();
+    // After the click, so the anchor is still in place when the browser follows it.
+    setTimeout(redraw, 0);
+  }
+  return opened;
 }
 
 // --- Add a profile ---
@@ -2627,6 +2708,7 @@ async function saveSeatRenewal(button, useDefault) {
 }
 
 meridianReorder.init({ onSaved: refresh });
+restoreLoginWarnings();
 refresh();
 if (!restorePendingAdd()) resetAddForm('');
 // A poll re-renders every card, so it must not land while one is being

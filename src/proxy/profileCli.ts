@@ -16,10 +16,12 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { configPath } from "../configDir"
 import { claudeLog } from "../logger"
-import { authFieldPaths, describeAuthFields } from "./authDiscovery" 
+import { authFieldPaths, describeAuthFields } from "./authDiscovery"
+import { ClaudeCredentialPublicationError, withClaudeCredentialPublication } from "./claudeCredentialPublication"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
-import { fetchOAuthPlanFields, type OAuthPlanFields } from "./oauthPlan"
+import { fetchOAuthProfile, type OAuthPlanFields } from "./oauthPlan"
+import { extractAccountIdentity, extractOrganizationName, type OrganizationLookup } from "./organizationName"
 import type { ProfileConfig } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { envBool } from "../env"
@@ -35,7 +37,7 @@ import {
 } from "./profileRename"
 import { getSetting, setSetting } from "../settings"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock, withProfileConfigLockSync } from "./profileConfigStore"
-import { createPlatformCredentialStore, type CredentialsFile } from "./tokenRefresh"
+import { createPlatformCredentialStore, type CredentialsFile, type CredentialStore } from "./tokenRefresh"
 import { noteAuthLogin } from "./authLifecycle"
 
 const OAUTH_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
@@ -290,8 +292,9 @@ function authStatusProblem(probe: Extract<ClaudeAuthProbe, { kind: "unverified" 
 
 type CompleteOAuthTokenResponse = OAuthTokenResponse & { refresh_token: string }
 
-function hasRequiredTokens(tokenData: OAuthTokenResponse): tokenData is CompleteOAuthTokenResponse {
-  return Boolean(tokenData.access_token && tokenData.refresh_token)
+function hasRequiredTokens(tokenData: OAuthTokenResponse | null): tokenData is CompleteOAuthTokenResponse {
+  return typeof tokenData?.access_token === "string" && tokenData.access_token.length > 0
+    && typeof tokenData.refresh_token === "string" && tokenData.refresh_token.length > 0
 }
 
 /**
@@ -366,28 +369,22 @@ export interface OAuthExchangeParams {
   fetchFn?: typeof fetch
 }
 
-/**
- * Validate `state`, exchange an authorization code for OAuth credentials, and
- * write them to a profile's credential store.
- *
- * ONE implementation, two front ends: `meridian profile login --headless`
- * (which prompts for the paste) and `POST /profiles/login/complete` (which
- * receives it over HTTP). Both parse the paste with
- * `parseAuthorizationCodeInput` and hand the result here, so state validation,
- * the token request and what gets persisted cannot drift between them.
- *
- * Returns a reason instead of throwing or printing, because the two callers
- * present failure differently: the CLI renders reasons as red lines, the HTTP
- * route maps them to status codes. `detail` carries the token endpoint's error
- * body (truncated) for the CLI's diagnostics; the route drops it rather than
- * rendering an upstream error body into a page.
- */
-export async function exchangeAuthorizationCodeForCredentials(params: OAuthExchangeParams): Promise<OAuthExchangeResult> {
+type OAuthRedeemParams = Omit<OAuthExchangeParams, "claudeConfigDir"> & { readonly diagnostics?: boolean }
+
+export type OAuthRedeemResult = Extract<OAuthExchangeResult, { ok: false }> | {
+  readonly ok: true
+  readonly credentials: CredentialsFile
+  readonly tokenIdentity: ReturnType<typeof extractAccountIdentity>
+  readonly profileIdentity: OrganizationLookup
+}
+
+export async function redeemAuthorizationCode(params: OAuthRedeemParams): Promise<OAuthRedeemResult> {
   if (params.returnedState && params.returnedState !== params.sessionState) {
     return { ok: false, reason: "state_mismatch" }
   }
 
   const fetchFn = params.fetchFn ?? fetch
+  const diagnostics = params.diagnostics !== false
   let response: Response
   try {
     response = await fetchFn(OAUTH_TOKEN_URL, {
@@ -402,24 +399,25 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
         state: params.returnedState ?? params.sessionState,
       }),
       signal: AbortSignal.timeout(30_000),
+      ...(diagnostics ? {} : { redirect: "error" }),
     })
   } catch (err) {
-    return { ok: false, reason: "request_failed", detail: err instanceof Error ? err.message : String(err) }
+    return { ok: false, reason: "request_failed", ...(diagnostics ? { detail: err instanceof Error ? err.message : String(err) } : {}) }
   }
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "")
-    return { ok: false, reason: "http_error", status: response.status, detail: body.slice(0, 300) || undefined }
+    const detail = diagnostics ? (await response.text().catch(() => "")).slice(0, 300) || undefined : undefined
+    return { ok: false, reason: "http_error", status: response.status, detail }
   }
 
-  let tokenData: OAuthTokenResponse
+  let tokenData: OAuthTokenResponse | null
   try {
     tokenData = await response.json() as OAuthTokenResponse
   } catch (err) {
-    return { ok: false, reason: "invalid_response", detail: err instanceof Error ? err.message : String(err) }
+    return { ok: false, reason: "invalid_response", ...(diagnostics ? { detail: err instanceof Error ? err.message : String(err) } : {}) }
   }
 
-  claudeLog("auth.token_discovered", {
+  if (diagnostics) claudeLog("auth.token_discovered", {
     fields: authFieldPaths(tokenData),
     payload: describeAuthFields(tokenData),
   })
@@ -427,13 +425,21 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     return { ok: false, reason: "missing_tokens" }
   }
 
-  const plan = await fetchOAuthPlanFields(tokenData.access_token, fetchFn)
-  const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
+  const profile = await fetchOAuthProfile(tokenData.access_token, fetchFn, diagnostics)
   const credentials = buildLoginCredentials({
     ...tokenData,
     scope: tokenData.scope ?? params.scopes?.join(" "),
-  }, plan)
-  claudeLog("auth.credentials_built", {
+  }, profile?.plan ?? {})
+  return {
+    ok: true,
+    credentials,
+    tokenIdentity: extractAccountIdentity(tokenData),
+    profileIdentity: { name: extractOrganizationName(profile?.body), ...extractAccountIdentity(profile?.body) },
+  }
+}
+
+export async function persistLoginCredentials(store: CredentialStore, credentials: CredentialsFile, diagnostics = true): Promise<OAuthExchangeResult> {
+  if (diagnostics) claudeLog("auth.credentials_built", {
     fields: authFieldPaths(credentials.claudeAiOauth),
     payload: describeAuthFields(credentials.claudeAiOauth),
   })
@@ -445,6 +451,18 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     })
   }
   return written ? { ok: true } : { ok: false, reason: "write_failed" }
+}
+
+export async function exchangeAuthorizationCodeForCredentials(params: OAuthExchangeParams): Promise<OAuthExchangeResult> {
+  const result = await redeemAuthorizationCode(params)
+  if (!result.ok) return result
+  const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
+  try {
+    return await withClaudeCredentialPublication(store, () => persistLoginCredentials(store, result.credentials))
+  } catch (error) {
+    if (!(error instanceof ClaudeCredentialPublicationError)) throw error
+    return { ok: false, reason: "write_failed" }
+  }
 }
 
 /** `claude auth login` wrote the credential itself, so the login is read back from it. */

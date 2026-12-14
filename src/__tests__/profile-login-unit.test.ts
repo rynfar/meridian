@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { networkInterfaces, tmpdir } from "node:os"
 import { join } from "node:path"
+import { rememberOrganization } from "../proxy/organizationName"
 import {
   LOGIN_RESULT_TTL_MS,
   LOGIN_TTL_MS,
@@ -19,6 +20,7 @@ import {
   startProfileLogin,
 } from "../proxy/profileLogin"
 import { resetDiskProfileDiscovery, type ProfileConfig } from "../proxy/profiles"
+import { createPlatformCredentialStore } from "../proxy/tokenRefresh"
 
 const TOKEN_RESPONSE = {
   access_token: "web-login-access-token",
@@ -26,6 +28,12 @@ const TOKEN_RESPONSE = {
   expires_in: 3600,
   scope: "user:inference user:profile",
 }
+
+const renewalIdentities = {
+  personal: { accountUuid: "11111111-1111-4111-8111-111111111111", organizationUuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+  work: { accountUuid: "22222222-2222-4222-8222-222222222222", organizationUuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" },
+} as const
+type RenewalProfile = keyof typeof renewalIdentities
 
 interface TokenRequest {
   code?: string
@@ -37,12 +45,19 @@ interface TokenRequest {
 
 /** Records the token requests it is handed, so tests can assert what was sent
  *  (and, for the failure paths, that nothing was sent at all). */
-function stubTokenFetch(makeResponse: () => Response) {
+function stubTokenFetch(makeResponse: () => Response, verified?: { readonly profile: RenewalProfile; readonly accessToken: string }) {
   const requests: TokenRequest[] = []
   const fetchFn: typeof fetch = Object.assign(
     async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       if (String(_input) === "https://api.anthropic.com/api/oauth/profile") {
-        return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+        if (verified && new Headers(init?.headers).get("authorization") !== `Bearer ${verified.accessToken}`) {
+          return new Response(null, { status: 401 })
+        }
+        const identity = verified ? renewalIdentities[verified.profile] : undefined
+        return Response.json({
+          account: identity && { uuid: identity.accountUuid },
+          organization: { uuid: identity?.organizationUuid, organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+        })
       }
       expect(String(_input)).toBe("https://platform.claude.com/v1/oauth/token")
       requests.push(JSON.parse(String(init?.body ?? "{}")) as TokenRequest)
@@ -53,11 +68,11 @@ function stubTokenFetch(makeResponse: () => Response) {
   return { fetchFn, requests }
 }
 
-function okTokenFetch() {
-  return stubTokenFetch(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
+function okTokenFetch(profile: RenewalProfile = "personal", accessToken = TOKEN_RESPONSE.access_token) {
+  return stubTokenFetch(() => new Response(JSON.stringify({ ...TOKEN_RESPONSE, access_token: accessToken }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
-  }))
+  }), { profile, accessToken })
 }
 
 function credentialsAt(dir: string): { accessToken: string; refreshToken: string; scopes: string[] } {
@@ -81,9 +96,24 @@ const ownExternalAddress = Object.values(networkInterfaces())
 describe("profileLogin", () => {
   let tempDir: string
   let profiles: ProfileConfig[]
+  let previousMeridianConfig: string | undefined
+
+  function seedRenewal(profile: RenewalProfile): void {
+    const claudeConfigDir = join(tempDir, profile)
+    const accessToken = `fixture-${profile}-prior-access`
+    const expiresAt = Date.now() - 60_000
+    writeFileSync(join(claudeConfigDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+      accessToken, refreshToken: `fixture-${profile}-prior-refresh`, expiresAt,
+    } }), { mode: 0o600 })
+    rememberOrganization(profile, { ...renewalIdentities[profile], name: null, email: null }, expiresAt, {
+      storeKey: createPlatformCredentialStore({ claudeConfigDir }).refreshKey, accessToken,
+    })
+  }
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "meridian-web-login-"))
+    previousMeridianConfig = process.env.MERIDIAN_CONFIG_DIR
+    process.env.MERIDIAN_CONFIG_DIR = join(tempDir, "meridian")
     mkdirSync(join(tempDir, "personal"), { recursive: true })
     mkdirSync(join(tempDir, "work"), { recursive: true })
     profiles = [
@@ -106,6 +136,8 @@ describe("profileLogin", () => {
     resetPendingLogins()
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
     delete process.env.CLAUDE_PROXY_CREDENTIALS_READONLY
+    if (previousMeridianConfig === undefined) delete process.env.MERIDIAN_CONFIG_DIR
+    else process.env.MERIDIAN_CONFIG_DIR = previousMeridianConfig
     rmSync(tempDir, { recursive: true, force: true })
   })
 
@@ -240,6 +272,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("still accepts the right paste after a state mismatch", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state")
@@ -307,6 +340,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("accepts a bare code and writes the profile's credentials", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal" })
       if (!started.ok) throw new Error("expected success")
 
@@ -330,11 +364,12 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("accepts the whole callback URL, matching its state", async () => {
+      seedRenewal("work")
       const started = startProfileLogin({ profiles, profileId: "work" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state")
 
-      const { fetchFn, requests } = okTokenFetch()
+      const { fetchFn, requests } = okTokenFetch("work")
       const result = await completeProfileLogin({
         loginId: started.loginId,
         input: `https://platform.claude.com/oauth/code/callback?code=url-code&state=${state}`,
@@ -346,6 +381,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("sends the verifier that matches the challenge the browser was given", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal" })
       if (!started.ok) throw new Error("expected success")
       const challenge = new URL(started.authorizeUrl).searchParams.get("code_challenge") ?? ""
@@ -359,6 +395,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("is single-use — a replayed login id is gone", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal" })
       if (!started.ok) throw new Error("expected success")
 
@@ -394,18 +431,14 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("routes two concurrent logins to their own profiles", async () => {
+      seedRenewal("personal")
+      seedRenewal("work")
       const first = startProfileLogin({ profiles, profileId: "personal" })
       const second = startProfileLogin({ profiles, profileId: "work" })
       if (!first.ok || !second.ok) throw new Error("expected both to start")
 
-      const personalFetch = stubTokenFetch(() => new Response(
-        JSON.stringify({ ...TOKEN_RESPONSE, access_token: "personal-token" }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ))
-      const workFetch = stubTokenFetch(() => new Response(
-        JSON.stringify({ ...TOKEN_RESPONSE, access_token: "work-token" }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ))
+      const personalFetch = okTokenFetch("personal", "personal-token")
+      const workFetch = okTokenFetch("work", "work-token")
 
       const [personalResult, workResult] = await Promise.all([
         completeProfileLogin({ loginId: first.loginId, input: "code-a", fetchFn: personalFetch.fetchFn }),
@@ -672,6 +705,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("exchanges an UPGRADED login against the loopback redirect_uri", async () => {
+      seedRenewal("personal")
       // The page probed loopback, took the upgrade and signed in there, so the
       // grant must name the loopback URI even though `mode` said paste.
       const started = startProfileLogin({
@@ -690,6 +724,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("still exchanges a PASTED code against the code-display redirect_uri", async () => {
+      seedRenewal("personal")
       // Started in redirect mode, finished by paste: the code came from the
       // other URL, so the grant must name that one or Anthropic rejects it.
       const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
@@ -702,6 +737,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("completes from a PASTED loopback callback URL", async () => {
+      seedRenewal("personal")
       // The redirect could not land — a browser on another machine, or a tab
       // that failed to load — so the user copied the address bar instead. That
       // code is bound to the loopback redirect_uri, and naming the code-display
@@ -745,6 +781,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("exchanges against the loopback redirect_uri and writes the credentials", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""
@@ -807,6 +844,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("is single-use — the same redirect replayed finds nothing", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""
@@ -835,15 +873,13 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("keeps two concurrent logins apart by state", async () => {
+      seedRenewal("work")
       const first = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
       const second = startProfileLogin({ profiles, profileId: "work", hostHeader: "127.0.0.1:3457" })
       if (!first.ok || !second.ok) throw new Error("expected both to start")
       const secondState = new URL(second.authorizeUrl).searchParams.get("state") ?? ""
 
-      const { fetchFn } = stubTokenFetch(() => new Response(
-        JSON.stringify({ ...TOKEN_RESPONSE, access_token: "work-token" }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ))
+      const { fetchFn } = okTokenFetch("work", "work-token")
       expect(await completeProfileLoginFromCallback({ state: secondState, code: "abc", fetchFn }))
         .toMatchObject({ ok: true, profileId: "work" })
 
@@ -861,6 +897,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("reports completed once the redirect finished the login", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""
@@ -893,6 +930,7 @@ describe("profileLogin", () => {
     })
 
     it.skipIf(skipOnDarwin)("forgets an outcome once its retention window passes", async () => {
+      seedRenewal("personal")
       const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
       if (!started.ok) throw new Error("expected success")
       const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""

@@ -32,12 +32,16 @@ import { envBool } from "../env"
 import {
   buildAuthorizeUrl,
   createOAuthPkce,
-  exchangeAuthorizationCodeForCredentials,
+  redeemAuthorizationCode,
   parseAuthorizationCodeInput,
   OAUTH_LOOPBACK_CALLBACK_PATH,
   OAUTH_REDIRECT_URI,
 } from "./profileCli"
-import { getEffectiveProfiles, resolveProfile, type ProfileConfig } from "./profiles"
+import type { ProfileConfig } from "./profiles"
+import {
+  observeRenewalTargets, publishClaudeRenewal, readRenewalRoster, renewalRefusal,
+  type RenewalErrorCode, type RenewalTarget,
+} from "./claudeRenewalTarget"
 
 /**
  * How long a started login stays completable.
@@ -68,7 +72,7 @@ const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1"])
 
 interface PendingLogin {
   profileId: string
-  claudeConfigDir: string
+  renewalTarget: RenewalTarget
   codeVerifier: string
   state: string
   expiresAt: number
@@ -77,10 +81,8 @@ interface PendingLogin {
 }
 
 interface FinishedLogin {
-  profileId: string
-  status: "completed" | "failed"
   expiresAt: number
-  failure?: { code: LoginErrorCode; message: string }
+  report: LoginStatusReport
 }
 
 /**
@@ -120,6 +122,7 @@ export type LoginErrorCode =
   | "login_denied"
   | "exchange_failed"
   | "write_failed"
+  | RenewalErrorCode
 
 export interface LoginFailure {
   ok: false
@@ -176,6 +179,8 @@ export interface StartLoginSuccess {
 export interface CompleteLoginSuccess {
   ok: true
   profileId: string
+  requestedProfileId?: string
+  warning?: string
 }
 
 export interface StartLoginParams {
@@ -219,6 +224,8 @@ export interface CallbackParams {
 export interface LoginStatusReport {
   status: "waiting" | "completed" | "failed"
   profileId: string
+  requestedProfileId?: string
+  warning?: string
   error?: string
   code?: LoginErrorCode
 }
@@ -251,13 +258,14 @@ function restore(loginId: string, pending: PendingLogin): void {
   loginIdByState.set(pending.state, loginId)
 }
 
-function finish(loginId: string, profileId: string, now: number, failure?: LoginFailure): void {
+function finish(loginId: string, profileId: string, now: number, result: CompleteLoginSuccess | LoginFailure): void {
   exchangingLogins.delete(loginId)
   finishedLogins.set(loginId, {
-    profileId,
-    status: failure ? "failed" : "completed",
     expiresAt: now + LOGIN_RESULT_TTL_MS,
-    ...(failure ? { failure: { code: failure.code, message: failure.message } } : {}),
+    report: result.ok
+      ? { status: "completed", profileId: result.profileId,
+          ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}) }
+      : { status: "failed", profileId, code: result.code, error: result.message },
   })
 }
 
@@ -446,8 +454,9 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   const readonly = readonlyRefusal(profileId)
   if (readonly) return readonly
 
-  const effective = getEffectiveProfiles(params.profiles)
-  if (effective.length === 0) {
+  const roster = readRenewalRoster(params.profiles)
+  if (!roster) return renewalRefusal("renewal_target_changed")
+  if (roster.profiles.length === 0) {
     return { ok: false, code: "no_profiles", status: 400, message: "No profiles configured" }
   }
 
@@ -455,33 +464,31 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   // one place a profile comes into existence, and this surface is reachable by
   // anyone who can reach the page — creating an account slot from it is a
   // different decision than re-authenticating one that exists.
-  if (!effective.some(p => p.id === profileId)) {
+  const requested = roster.profiles.find(p => p.id === profileId)
+  if (!requested) {
     return {
       ok: false,
       code: "unknown_profile",
       status: 404,
-      message: `Unknown profile: ${profileId}. Available: ${effective.map(p => p.id).join(", ")}`,
+      message: `Unknown profile: ${profileId}. Available: ${roster.profiles.map(p => p.id).join(", ")}`,
     }
   }
 
-  // Reuse the request-path resolver so the type inference and the config-dir
-  // choice are the ones every request already gets, not a second reading of
-  // the same fields.
-  const resolved = resolveProfile(params.profiles, undefined, profileId)
-  if (resolved.type !== "claude-max") {
+  const binding = roster.bindings.get(profileId)
+  if (!binding) {
+    const type = requested.oauthToken ? "oauth-token" : requested.type
     return {
       ok: false,
       code: "unsupported_profile_type",
       status: 400,
-      message: `Profile "${profileId}" is an ${resolved.type} profile, which has no OAuth login flow. `
-        + (resolved.type === "oauth-token"
+      message: `Profile "${profileId}" is an ${type} profile, which has no OAuth login flow. `
+        + (type === "oauth-token"
           ? `Replace its token instead: meridian profile remove ${profileId} && meridian profile add ${profileId} --oauth-token`
           : "Edit its API key in ~/.config/meridian/profiles.json instead."),
     }
   }
 
-  const claudeConfigDir = resolved.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR
-  if (!claudeConfigDir) {
+  if (!binding.directory) {
     return {
       ok: false,
       code: "missing_config_dir",
@@ -519,7 +526,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   prune(now)
   restore(loginId, {
     profileId,
-    claudeConfigDir,
+    renewalTarget: { binding, configured: params.profiles, file: roster.file },
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
     expiresAt,
@@ -573,10 +580,15 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     }
   }
 
-  // Consumed BEFORE the exchange, not after: taking it out of both indexes
-  // first is what makes single-use hold against two completions racing the
-  // same login id.
-  consume(params.loginId)
+  if (parsed.state && parsed.state !== pending.state) {
+    return {
+      ok: false,
+      code: "state_mismatch",
+      status: 400,
+      retryable: true,
+      message: "OAuth state did not match this login. Paste the code from the tab this login opened.",
+    }
+  }
 
   // Which sign-in this code came from decides the redirect_uri the grant must
   // name. A paste is USUALLY the code-display page, but not always: a user sent
@@ -589,38 +601,9 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     ? pending.loopbackRedirectUri
     : OAUTH_REDIRECT_URI
 
-  const result = await exchangeAuthorizationCodeForCredentials({
-    code: parsed.code,
-    returnedState: parsed.state,
-    sessionState: pending.state,
-    codeVerifier: pending.codeVerifier,
-    claudeConfigDir: pending.claudeConfigDir,
-    redirectUri,
-    fetchFn: params.fetchFn,
+  return exchangeProfileLogin(params.loginId, pending, {
+    code: parsed.code, returnedState: parsed.state, redirectUri, fetchFn: params.fetchFn, now: params.now,
   })
-
-  if (result.ok) {
-    finish(params.loginId, pending.profileId, now)
-    return { ok: true, profileId: pending.profileId }
-  }
-
-  if (result.reason === "state_mismatch") {
-    // Rejected locally — the code never reached Anthropic, so nothing was
-    // spent and this login is still good. Put it back: pasting the wrong
-    // browser tab should cost a second paste, not a second sign-in.
-    restore(params.loginId, pending)
-    return {
-      ok: false,
-      code: "state_mismatch",
-      status: 400,
-      retryable: true,
-      message: "OAuth state did not match this login. Paste the code from the tab this login opened.",
-    }
-  }
-
-  const failure = exchangeFailure(result, pending.profileId)
-  finish(params.loginId, pending.profileId, now, failure)
-  return failure
 }
 
 /**
@@ -674,31 +657,39 @@ export async function completeProfileLoginFromCallback(
     return failure
   }
 
-  consume(loginId)
-
-  const result = await exchangeAuthorizationCodeForCredentials({
-    code: params.code,
-    returnedState: params.state,
-    sessionState: pending.state,
-    codeVerifier: pending.codeVerifier,
-    claudeConfigDir: pending.claudeConfigDir,
-    redirectUri: pending.loopbackRedirectUri,
-    fetchFn: params.fetchFn,
+  return exchangeProfileLogin(loginId, pending, {
+    code: params.code, returnedState: params.state, redirectUri: pending.loopbackRedirectUri, fetchFn: params.fetchFn, now: params.now,
   })
+}
 
-  if (result.ok) {
-    finish(loginId, pending.profileId, now)
-    return { ok: true, profileId: pending.profileId }
+async function exchangeProfileLogin(loginId: string, pending: PendingLogin, grant: {
+  readonly code: string; readonly returnedState?: string; readonly redirectUri: string; readonly fetchFn?: typeof fetch; readonly now?: number
+}): Promise<CompleteLoginSuccess | LoginFailure> {
+  consume(loginId)
+  let outcome: CompleteLoginSuccess | LoginFailure = renewalRefusal("renewal_target_changed")
+  try {
+    const observation = await observeRenewalTargets(pending.renewalTarget)
+    if (!observation.ok) return outcome = observation
+    const redemption = await redeemAuthorizationCode({
+      code: grant.code,
+      returnedState: grant.returnedState,
+      sessionState: pending.state,
+      codeVerifier: pending.codeVerifier,
+      redirectUri: grant.redirectUri,
+      fetchFn: grant.fetchFn,
+      diagnostics: false,
+    })
+    return outcome = redemption.ok ? await publishClaudeRenewal(observation, redemption, grant) : exchangeFailure(redemption)
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+    return outcome
+  } finally {
+    finish(loginId, pending.profileId, grant.now ?? Date.now(), outcome)
   }
-
-  const failure = exchangeFailure(result, pending.profileId)
-  finish(loginId, pending.profileId, now, failure)
-  return failure
 }
 
 function exchangeFailure(
-  result: Extract<Awaited<ReturnType<typeof exchangeAuthorizationCodeForCredentials>>, { ok: false }>,
-  profileId: string,
+  result: Extract<Awaited<ReturnType<typeof redeemAuthorizationCode>>, { ok: false }>,
 ): LoginFailure {
   if (result.reason === "state_mismatch") {
     return {
@@ -706,14 +697,6 @@ function exchangeFailure(
       code: "state_mismatch",
       status: 400,
       message: "OAuth state did not match this login. Start the login again.",
-    }
-  }
-  if (result.reason === "write_failed") {
-    return {
-      ok: false,
-      code: "write_failed",
-      status: 500,
-      message: `Signed in, but the credentials for "${profileId}" could not be written.`,
     }
   }
   // The token endpoint's own error body is deliberately not forwarded — it is
@@ -738,15 +721,7 @@ export function getProfileLoginStatus(loginId: string, now: number = Date.now())
   if (pending) return { status: "waiting", profileId: pending.profileId }
   const exchangingProfile = exchangingLogins.get(loginId)
   if (exchangingProfile) return { status: "waiting", profileId: exchangingProfile }
-  const finished = finishedLogins.get(loginId)
-  if (!finished) return null
-  if (finished.status === "completed") return { status: "completed", profileId: finished.profileId }
-  return {
-    status: "failed",
-    profileId: finished.profileId,
-    error: finished.failure?.message,
-    code: finished.failure?.code,
-  }
+  return finishedLogins.get(loginId)?.report ?? null
 }
 
 export function pendingLoginCount(): number {

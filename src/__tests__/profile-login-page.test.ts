@@ -125,7 +125,7 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
     loginPanelOpen: () => false, lastProfilesRequestedAt: null, updatePollTimer: null,
     afterRender: none, loginSlot: () => null, activeLogin: null, editingProfile: null, renameError: null,
     removingProfile: null, removeError: null, renderProviderChips: none, renderLoginChips: none, providersPresent: [],
-    chatGptOwnerInfo: null, renderAccessNote: none, renderLoginRows: none,
+    chatGptOwnerInfo: null, renderAccessNote: none, renderLoginRows: none, renderLoginWarning: none,
     ICON_PENCIL: "", ICON_CHECK: "", ICON_X: "", ICON_TRASH: "",
   })
   const cards = content.innerHTML.split(/<div class="profile-card(?=[ "])/).slice(1)
@@ -191,4 +191,132 @@ test("an older /profiles/list answer landing after a newer one is not drawn", as
   await older
   expect(drawn).toEqual(["newer"])
   expect(page.last()?.tag).toBe("newer")
+})
+
+// The page's own sign-in finish path, with only its transport and DOM edges as
+// fixtures. A wrong-account outcome is the server's additive answer: the code
+// renewed `other-b`, the profile that asked was `renew-a`.
+function finishFixture(stored = new Map<string, string>()) {
+  const starts: string[] = []
+  const completes: Array<(body: unknown) => void> = []
+  const mints: Promise<unknown>[] = []
+  const beginUpdates: string[] = []
+  const opened: Array<{ profile: string; loginId: string }> = []
+  const calls = { refresh: 0, redraw: 0, stopPoll: 0 }
+  const names = ["mintLoginLink", "loginHrefFor", "ensureLoginLinks", "retireLoginLink", "finishLogin", "submitLogin",
+    "saveLoginWarnings", "restoreLoginWarnings", "renderLoginWarning", "dismissLoginWarning", "retryLogin",
+    "onLoginLinkClick", "attr", "codeSpans"]
+  const source = [pageDictionary("loginLinks"), pageDictionary("mintingLinks"), pageDictionary("loginWarnings"),
+    "var loginBlocked = null; var loopbackOk = false;", ...names.map(pageFunction),
+    "var pageEnsure = ensureLoginLinks; ensureLoginLinks = function (p) { var r = pageEnsure(p); mints.push(r); return r; };"].join("\n")
+  const context: Record<string, unknown> = {
+    starts, mints, activeLogin: null,
+    lastProfiles: { profiles: [{ id: "renew-a", type: "claude-max" }, { id: "other-b", type: "claude-max" }] },
+    esc: (value: unknown) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+    sessionStorage: { setItem: (k: string, v: string) => stored.set(k, v), getItem: (k: string) => stored.get(k) ?? null },
+    loginSlot: () => ({ querySelector: (s: string) => s === ".login-input" ? { value: "synthetic-code", focus() {} } : null,
+      querySelectorAll: () => [] }),
+    setLoginMsg() {}, showLoginMessage() {}, applyLoginHrefs() {}, window: {},
+    stopLoginPoll: () => { calls.stopPoll++ }, refresh: () => { calls.refresh++ }, redraw: () => { calls.redraw++ },
+    setTimeout: (fn: () => void) => fn(),
+    meridianCardStatus: { beginUpdate: (id: string) => beginUpdates.push(id) },
+    openLoginPanel: (profile: string, link: { loginId: string }) => opened.push({ profile, loginId: link.loginId }),
+    fetch: (url: string, init: { body: string }) => {
+      if (url === "/profiles/login/start") {
+        const { profile } = JSON.parse(init.body)
+        starts.push(profile)
+        const loginId = `fresh-${profile}-${starts.length}`
+        return Promise.resolve({ ok: true, json: async () => ({ mode: "paste", loginId,
+          pasteAuthorizeUrl: "https://fixture.invalid/" + loginId, expiresAt: Date.now() + 600000 }) })
+      }
+      if (url === "/profiles/login/complete") return new Promise(resolve => completes.push(body => resolve({ ok: true, json: async () => body })))
+      throw new Error("unexpected request " + url)
+    },
+  }
+  runInNewContext(source, context)
+  const later = Date.now() + 600000
+  const links = context.loginLinks as Record<string, unknown>
+  links["renew-a"] = { loginId: "used-a", hosted: "https://fixture.invalid/used-a", expiresAt: later }
+  links["other-b"] = { loginId: "pending-b", hosted: "https://fixture.invalid/pending-b", expiresAt: later }
+  type Page = { submitLogin(): Promise<void>; finishLogin(login: unknown, actual: string, outcome: unknown): void
+    renderLoginWarning(p: { id: string; type: string }): string; restoreLoginWarnings(): boolean
+    loginHrefFor(id: string): string; retryLogin(ev: unknown, el: unknown): boolean; dismissLoginWarning(id: string): void }
+  return { page: context as unknown as Page, context, stored, starts, completes, mints, beginUpdates, opened, calls }
+}
+
+const wrongAccount = { success: true, profile: "other-b", requestedProfileId: "renew-a",
+  warning: "Renewed other-b instead <img src=x onerror=alert(1)>; renew-a still needs its own account." }
+const cardOf = (id: string) => ({ id, type: "claude-max" })
+const anchorFor = (id: string) => ({ getAttribute: (name: string) => name === "data-profile" ? id : null })
+
+test("a paste that signs in another profile's account warns on the one that asked and offers a fresh sign-in for it", async () => {
+  const f = finishFixture()
+  const login = { profile: "renew-a", loginId: "used-a" }
+  f.context.activeLogin = login
+  const first = f.page.submitLogin()
+  await f.page.submitLogin()
+  expect(f.completes).toHaveLength(1)
+  f.completes[0]!(wrongAccount)
+  await first
+  // A retry before the fresh login is minted does not spend the warning.
+  let prevented = false
+  expect(f.page.retryLogin({ preventDefault: () => { prevented = true } }, anchorFor("renew-a"))).toBe(false)
+  expect(prevented).toBe(true)
+  await Promise.all(f.mints)
+
+  expect(f.context.activeLogin).toBeNull()
+  expect(f.beginUpdates).toEqual(["other-b"])
+  expect(f.calls.refresh).toBe(1)
+  expect(f.starts).toEqual(["renew-a"])
+  const fresh = f.page.loginHrefFor("renew-a")
+  expect(fresh).toBe("https://fixture.invalid/fresh-renew-a-1")
+  const warning = f.page.renderLoginWarning(cardOf("renew-a"))
+  expect(warning).toContain("Renewed other-b instead &lt;img src=x onerror=alert(1)&gt;")
+  expect(warning).not.toContain("<img")
+  expect(warning).toContain(`href="${fresh}"`)
+  expect(warning).toContain('rel="noopener noreferrer"')
+  expect(warning).toContain('data-profile="renew-a"')
+  expect(warning).not.toContain("used-a")
+  expect(f.page.renderLoginWarning(cardOf("other-b"))).toBe("")
+  expect([...f.stored.values()].join()).not.toContain("synthetic-code")
+
+  const reloaded = finishFixture(f.stored)
+  expect(reloaded.page.restoreLoginWarnings()).toBe(true)
+  expect(reloaded.page.renderLoginWarning(cardOf("renew-a"))).toContain("renew-a still needs its own account")
+
+  expect(f.page.retryLogin({ preventDefault() { throw new Error("a minted retry must follow its href") } }, anchorFor("renew-a"))).toBe(true)
+  expect(f.opened).toEqual([{ profile: "renew-a", loginId: "fresh-renew-a-1" }])
+  expect(f.page.renderLoginWarning(cardOf("renew-a"))).toBe("")
+  expect(f.stored.get("meridian.loginWarnings")).toBe("{}")
+})
+
+test("a paste answered after its panel was replaced applies once and leaves the newer panel open", async () => {
+  const f = finishFixture()
+  const login = { profile: "renew-a", loginId: "used-a" }
+  f.context.activeLogin = login
+  const pasted = f.page.submitLogin()
+  const newer = { profile: "other-b", loginId: "pending-b" }
+  f.context.activeLogin = newer
+  f.completes[0]!(wrongAccount)
+  await pasted
+  f.page.finishLogin(login, "other-b", wrongAccount)
+  await Promise.all(f.mints)
+  expect(f.context.activeLogin).toBe(newer)
+  expect(f.calls.stopPoll).toBe(0)
+  expect(f.calls.refresh).toBe(1)
+  expect(f.beginUpdates).toEqual(["other-b"])
+  expect(f.page.renderLoginWarning(cardOf("renew-a"))).toContain("Renewed other-b instead")
+})
+
+test("signing the profile in as itself clears its warning, and dismiss clears it too", async () => {
+  const f = finishFixture()
+  f.page.finishLogin({ profile: "renew-a", loginId: "used-a" }, "other-b", wrongAccount)
+  f.page.finishLogin({ profile: "renew-a", loginId: "fresh-renew-a-1" }, "renew-a", { success: true, profile: "renew-a" })
+  expect(f.page.renderLoginWarning(cardOf("renew-a"))).toBe("")
+  expect(f.beginUpdates).toEqual(["other-b", "renew-a"])
+  f.page.finishLogin({ profile: "renew-a", loginId: "fresh-renew-a-2" }, "other-b", wrongAccount)
+  f.page.dismissLoginWarning("renew-a")
+  expect(f.page.renderLoginWarning(cardOf("renew-a"))).toBe("")
+  expect(f.stored.get("meridian.loginWarnings")).toBe("{}")
+  await Promise.all(f.mints)
 })

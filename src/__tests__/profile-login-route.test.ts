@@ -1,16 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { rememberOrganization } from "../proxy/organizationName"
 import { resetPendingLogins } from "../proxy/profileLogin"
 import { resetDiskProfileDiscovery } from "../proxy/profiles"
 import { createProxyServer } from "../proxy/server"
-import { stopBackgroundRefresh } from "../proxy/tokenRefresh"
+import { createPlatformCredentialStore, stopBackgroundRefresh } from "../proxy/tokenRefresh"
 
 const TOKEN_RESPONSE = {
   access_token: "route-access-token",
   refresh_token: "route-refresh-token",
   expires_in: 3600,
+}
+const renewalIdentity = {
+  accountUuid: "11111111-1111-4111-8111-111111111111",
+  organizationUuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  name: "Personal fixture",
+  email: null,
+} as const
+
+function verifiedProfileResponse(init?: RequestInit): Response {
+  if (new Headers(init?.headers).get("authorization") !== `Bearer ${TOKEN_RESPONSE.access_token}`) {
+    return new Response(null, { status: 401 })
+  }
+  return Response.json({
+    account: { uuid: renewalIdentity.accountUuid },
+    organization: { uuid: renewalIdentity.organizationUuid, name: renewalIdentity.name,
+      organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+  })
 }
 
 // Credential writes are Keychain-backed on darwin; the paths that actually
@@ -20,7 +38,20 @@ const skipOnDarwin = process.platform === "darwin"
 describe("profile login routes", () => {
   let originalFetch: typeof globalThis.fetch
   let tempDir: string
+  let previousMeridianConfig: string | undefined
   let app: ReturnType<typeof createProxyServer>["app"]
+
+  function seedPersonalRenewal(): void {
+    const claudeConfigDir = join(tempDir, "personal")
+    const accessToken = "route-prior-access-token"
+    const expiresAt = Date.now() - 60_000
+    writeFileSync(join(claudeConfigDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+      accessToken, refreshToken: "route-prior-refresh-token", expiresAt,
+    } }), { mode: 0o600 })
+    rememberOrganization("personal", renewalIdentity, expiresAt, {
+      storeKey: createPlatformCredentialStore({ claudeConfigDir }).refreshKey, accessToken,
+    })
+  }
 
   function post(path: string, body: unknown, headers: Record<string, string> = {}) {
     return app.fetch(new Request(`http://localhost${path}`, {
@@ -37,6 +68,8 @@ describe("profile login routes", () => {
   beforeEach(() => {
     originalFetch = globalThis.fetch
     tempDir = mkdtempSync(join(tmpdir(), "meridian-login-route-"))
+    previousMeridianConfig = process.env.MERIDIAN_CONFIG_DIR
+    process.env.MERIDIAN_CONFIG_DIR = join(tempDir, "meridian")
     mkdirSync(join(tempDir, "personal"), { recursive: true })
     resetPendingLogins()
     // The server is built with an explicit profile list; keep disk discovery
@@ -64,6 +97,8 @@ describe("profile login routes", () => {
     resetPendingLogins()
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
     delete process.env.MERIDIAN_API_KEY
+    if (previousMeridianConfig === undefined) delete process.env.MERIDIAN_CONFIG_DIR
+    else process.env.MERIDIAN_CONFIG_DIR = previousMeridianConfig
     rmSync(tempDir, { recursive: true, force: true })
   })
 
@@ -72,7 +107,7 @@ describe("profile login routes", () => {
     globalThis.fetch = Object.assign(
       async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         if (String(_input) === "https://api.anthropic.com/api/oauth/profile") {
-          return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          return verifiedProfileResponse(init)
         }
         expect(String(_input)).toBe("https://platform.claude.com/v1/oauth/token")
         requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
@@ -149,6 +184,7 @@ describe("profile login routes", () => {
   })
 
   it.skipIf(skipOnDarwin)("completes a login from a bare code and writes the profile's credentials", async () => {
+    seedPersonalRenewal()
     const started = await post("/profiles/login/start", { profile: "personal" })
     const { loginId } = await started.json() as { loginId: string }
 
@@ -168,6 +204,7 @@ describe("profile login routes", () => {
   })
 
   it.skipIf(skipOnDarwin)("completes a login from the pasted callback URL", async () => {
+    seedPersonalRenewal()
     const started = await post("/profiles/login/start", { profile: "personal" })
     const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
     const state = new URL(authorizeUrl).searchParams.get("state")
@@ -187,6 +224,7 @@ describe("profile login routes", () => {
   })
 
   it.skipIf(skipOnDarwin)("reports the profile as updating from the completed sign-in until its facts are re-read", async () => {
+    seedPersonalRenewal()
     const started = await post("/profiles/login/start", { profile: "personal" })
     const { loginId } = await started.json() as { loginId: string }
 
@@ -195,9 +233,9 @@ describe("profile login routes", () => {
     const usageHeld = new Promise<void>(resolve => { releaseUsage = resolve })
     let usageAsked = false
     globalThis.fetch = Object.assign(
-      async (input: Parameters<typeof fetch>[0]) => {
+      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const url = String(input)
-        if (url === "https://api.anthropic.com/api/oauth/profile") return Response.json({ organization: { organization_type: "claude_max" } })
+        if (url === "https://api.anthropic.com/api/oauth/profile") return verifiedProfileResponse(init)
         if (new URL(url).origin + new URL(url).pathname === "https://api.anthropic.com/api/oauth/usage") {
           usageAsked = true
           await usageHeld
@@ -231,6 +269,7 @@ describe("profile login routes", () => {
   })
 
   it.skipIf(skipOnDarwin)("410s a replayed completion", async () => {
+    seedPersonalRenewal()
     const started = await post("/profiles/login/start", { profile: "personal" })
     const { loginId } = await started.json() as { loginId: string }
 
@@ -323,6 +362,7 @@ describe("profile login routes", () => {
     })
 
     it.skipIf(skipOnDarwin)("completes a login presented by a client that never initiated it", async () => {
+      seedPersonalRenewal()
       // The point of putting a real URL in an href: the sign-in can be finished
       // in an incognito window, or another browser entirely, which shares no
       // cookies, no storage and no script with the page that started it. That
@@ -393,6 +433,7 @@ describe("profile login routes", () => {
     })
 
     it.skipIf(skipOnDarwin)("completes the login when Claude redirects back, and says so on the page", async () => {
+      seedPersonalRenewal()
       const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
       const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
       const state = new URL(authorizeUrl).searchParams.get("state") ?? ""

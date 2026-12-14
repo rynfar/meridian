@@ -616,10 +616,10 @@ describe("startBackgroundRefresh", () => {
     // Read accounting:
     //   1, 2 — initial scheduleNext reads (one per generation, gated)
     //   3    — doRefresh's read inside refreshOAuthToken (single, dedup'd)
-    //   4..  — one follow-up read per scheduleNext chain that armed a timer
-    // With the fix only the live generation arms a follow-up → 4 total.
-    // With the bug both chains arm follow-ups → 5 total.
-    expect(readCalls).toBe(4)
+    //   4    — current credential read before publishing the refresh
+    //   5..  — one follow-up read per scheduleNext chain that armed a timer
+    // Only the live generation arms a follow-up; a leaked chain reads six times.
+    expect(readCalls).toBe(5)
 
     stopBackgroundRefresh()
   })

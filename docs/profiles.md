@@ -39,6 +39,8 @@ Plans change while a login stays valid - an upgrade from Pro to Max, a Team seat
 
 #### From the web UI: re-authenticate a profile without a terminal
 
+Meridian compares the Claude account and organization before replacing a browser profile's credentials. If you sign in as a different account held by exactly one other profile, Meridian renews only that profile, warns you, and offers to retry the one you chose. A known mismatch with no matching profile, or multiple matching profiles, leaves the stores unchanged. When account evidence is missing and nothing proves a different account, Meridian renews the profile you chose. Direct Claude Code sign-in does not use this guard.
+
 A profile whose credentials expired can be logged in again from the Profiles page, with no shell on the Meridian host. Click **Log in from browser** on the profile's card, sign in to that profile's Claude account, and you are done — Claude sends you back to Meridian, which finishes the login and updates the card. There is nothing to copy and paste.
 
 When `MERIDIAN_API_KEY` is set, opening the Profiles page first sends the browser to `/login`, where the key is entered once; see [Signing in from a browser](configuration.md#signing-in-from-a-browser).
