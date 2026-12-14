@@ -17,7 +17,7 @@ const browser = { hostHeader: "127.0.0.1:3457" } as const
 const hostedCallback = "https://platform.claude.com/oauth/code/callback"
 const issuedLoopback = "http://localhost:3457/callback"
 
-function start(profileId: string, owner: object, client: Pick<StartAddParams, "hostHeader" | "forwardedFor" | "serverPort"> = browser) {
+function start(profileId: string, owner: object, client: Pick<StartAddParams, "hostHeader" | "serverPort"> = browser) {
   const result = startProfileAdd({ profiles: [], profileId, owner, now: startedAt, ...client })
   if (!result.ok) throw new Error(`Add did not start: ${result.code}`)
   const state = new URL(result.pasteAuthorizeUrl).searchParams.get("state")
@@ -55,21 +55,26 @@ afterEach(() => {
   rmSync(configDir, { recursive: true, force: true })
 })
 
-it("offers hosted paste on a remote origin and automatic loopback for a local forwarded browser", () => {
+it.each(["meridian.example.com", "127.1:3457"])("requires a probe for Add Host %s", hostHeader => {
   const owner = {}
-  const proxy = { hostHeader: "meridian.example.com", serverPort: 3456 }
-  const remote = start("remote", owner, { ...proxy, forwardedFor: "192.0.2.10, 127.0.0.1" })
-  const local = start("local", owner, { ...proxy, forwardedFor: "127.0.0.1" })
+  const add = start("work", owner, { hostHeader, serverPort: 3456 })
 
-  expect(remote).toMatchObject({ mode: "paste", decision: "probe" })
-  expect(new URL(remote.authorizeUrl).searchParams.get("redirect_uri")).toBe(hostedCallback)
-  expect(remote.loopbackProbeUrl).toBe(`http://localhost:3456/profiles/add/status?addId=${remote.addId}`)
-  expect(local).toMatchObject({ mode: "redirect", decision: "forwarded" })
-  const redirect = new URL(local.authorizeUrl)
-  const paste = new URL(local.pasteAuthorizeUrl)
+  expect(add).toMatchObject({ mode: "paste", decision: "probe" })
+  expect(add.authorizeUrl).toBe(add.pasteAuthorizeUrl)
+  expect(add.loopbackProbeUrl).toBe(`http://localhost:3456/profiles/add/status?addId=${add.addId}`)
+  const redirect = new URL(add.loopbackAuthorizeUrl ?? "")
+  const paste = new URL(add.pasteAuthorizeUrl)
+  expect(paste.searchParams.get("redirect_uri")).toBe(hostedCallback)
   expect(redirect.searchParams.get("redirect_uri")).toBe("http://localhost:3456/callback")
-  expect(redirect.searchParams.get("state")).toBe(local.state)
+  expect(redirect.searchParams.get("state")).toBe(add.state)
   expect(redirect.searchParams.get("code_challenge")).toBe(paste.searchParams.get("code_challenge"))
+})
+
+it.each(["localhost:3457", "127.0.0.1:3457"])("redirects directly from Add Host %s using the browser's port", hostHeader => {
+  const add = start("work", {}, { hostHeader, serverPort: 3456 })
+
+  expect(add).toMatchObject({ mode: "redirect", decision: "direct" })
+  expect(new URL(add.authorizeUrl).searchParams.get("redirect_uri")).toBe(issuedLoopback)
 })
 
 it("leaves an app's drafts untouched by another app or a callback without loopback evidence", async () => {

@@ -117,6 +117,20 @@ describe("profile add routes", () => {
     expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
   })
 
+  it("starts hosted Add in paste mode even when the proxy saw a local address", async () => {
+    app = createProxyServer({ port: 3457, host: "127.0.0.1", silent: true }).app
+    const res = await post("/profiles/add/start", { profile: "work" }, {
+      host: "meridian.example.com", "x-forwarded-for": "127.0.0.1",
+    })
+    expect(res.status).toBe(200)
+    const body = await res.json() as { addId: string; mode: string; authorizeUrl: string; loopbackProbeUrl: string }
+    expect(body.mode).toBe("paste")
+    expect(new URL(body.authorizeUrl).searchParams.get("redirect_uri")).toBe("https://platform.claude.com/oauth/code/callback")
+    const probe = new URL(body.loopbackProbeUrl)
+    expect(probe.origin).toBe("http://localhost:3457")
+    expect(await (await app.fetch(new Request(probe.href))).json()).toEqual({ status: "waiting", profileId: "work" })
+  })
+
   it("refuses to start on an instance that must not write credentials", async () => {
     process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
     const res = await post("/profiles/add/start", { profile: "work" })

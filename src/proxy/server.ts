@@ -12322,7 +12322,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       profileId: body.profile ?? "",
       owner: claudeSignInOwner,
       hostHeader: c.req.header("host"),
-      forwardedFor: c.req.header("x-forwarded-for"),
       serverPort: finalConfig.port,
     })
     if (!result.ok) {

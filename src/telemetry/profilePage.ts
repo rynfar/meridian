@@ -2071,6 +2071,9 @@ function savePendingAdd(add) {
   }
 }
 
+// A handle past its local expiry is restored too: the server may still be
+// exchanging a callback admitted in time, or hold its result, and its status
+// poll ends the panel either way.
 function restorePendingAdd() {
   try {
     var raw = sessionStorage.getItem('meridian.pendingAdd');
@@ -2079,8 +2082,7 @@ function restorePendingAdd() {
     var add = JSON.parse(raw);
     if (!add || typeof add.profile !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(add.profile)
       || typeof add.addId !== 'string' || !add.addId || typeof add.authorizeUrl !== 'string'
-      || typeof add.expiresAt !== 'number' || !Number.isFinite(add.expiresAt)
-      || add.expiresAt <= Date.now()) throw new Error('Invalid pending sign-in');
+      || typeof add.expiresAt !== 'number' || !Number.isFinite(add.expiresAt)) throw new Error('Invalid pending sign-in');
     var urls = [add.authorizeUrl, add.pasteAuthorizeUrl, add.loopbackAuthorizeUrl];
     for (var i = 0; i < urls.length; i++) {
       if (i > 0 && urls[i] === undefined) continue;

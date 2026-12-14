@@ -80,7 +80,7 @@ test("pending account creation survives returning from the authorization page wi
 })
 
 for (const invalid of [
-  { profile: "live-verification", addId: "expired", authorizeUrl: "https://claude.com/cai/oauth/authorize", expiresAt: 1 },
+  { profile: "live-verification", addId: "unknown-expiry", authorizeUrl: "https://claude.com/cai/oauth/authorize", expiresAt: null },
   { profile: "live-verification", addId: "unsafe", authorizeUrl: "javascript:alert(1)", expiresAt: Date.now() + 600000 },
   { profile: "../unsafe", addId: "bad-name", authorizeUrl: "https://claude.com/cai/oauth/authorize", expiresAt: Date.now() + 600000 },
 ]) {
@@ -195,6 +195,47 @@ function addStatusFixture() {
       "function resetAddForm() { events.push('reset'); activeAdd = null; }",
       "({ check: checkAddStatus, finish: finishAdd });"].join("\n"), context)
   return { context, events, reply: requests.reply, drop: requests.drop, check: page.check, finish: page.finish }
+}
+
+// A reload after the add's local expiry: the server may still be exchanging a
+// callback admitted in time, or hold its result, so the restored panel asks it.
+for (const { name, ok, body, outcome } of [
+  { name: "completed", ok: true, body: { status: "completed", profileId: "work" }, outcome: ["reset ", "update work", "refresh"] },
+  { name: "no longer held", ok: false, body: { code: "expired_add", error: "This sign-in is no longer open. Start it again." },
+    outcome: ["stop", "message err This sign-in is no longer open. Start it again."] },
+]) {
+  test(`a restored add past its local expiry ends as the server reports it: ${name}`, async () => {
+    const events: string[] = []
+    const requests = heldRequests(events)
+    const stored = new Map<string, string>([["meridian.pendingAdd", JSON.stringify({ profile: "work", addId: "expired-draft",
+      expiresAt: Date.now() - 60000, authorizeUrl: HOSTED_URL, pasteAuthorizeUrl: HOSTED_URL })]])
+    const flow = { innerHTML: "", querySelector: () => null }
+    const context: Record<string, unknown> = {
+      activeAdd: null, Date, URL, window: {}, events, fetch: requests.fetch,
+      sessionStorage: { setItem: (key: string, value: string) => stored.set(key, value),
+        getItem: (key: string) => stored.get(key) ?? null, removeItem: (key: string) => stored.delete(key) },
+      document: { getElementById: () => ({ querySelector: (selector: string) => selector === ".add-flow" ? flow : null }) },
+      renderAddPanel: (_id: string, url: string) => `PASTE ${url}`, setAddFormLocked() {},
+      setPanelMsg: (_flow: unknown, text: string, kind: string) => events.push(`message ${kind} ${text}`),
+      scheduleAddPoll: () => events.push("poll"), stopAddPoll: () => events.push("stop"),
+      meridianCardStatus: { beginUpdate: (id: string) => events.push(`update ${id}`) },
+      refresh: () => events.push("refresh"),
+    }
+    const page: { restore: () => boolean; check: () => Promise<void> } = runInNewContext([pageFunction("addSlot"),
+      pageFunction("savePendingAdd"), pageFunction("showAddPanel"), pageFunction("restorePendingAdd"),
+      pageFunction("checkAddStatus"), pageFunction("failAdd"), pageFunction("finishAdd"),
+      "function resetAddForm(prefill) { events.push('reset ' + prefill); activeAdd = null; savePendingAdd(null); }",
+      "({ restore: restorePendingAdd, check: checkAddStatus });"].join("\n"), context)
+
+    expect(page.restore()).toBe(true)
+    expect(flow.innerHTML).toBe(`PASTE ${HOSTED_URL}`)
+    expect(JSON.parse(stored.get("meridian.pendingAdd") ?? "null")?.addId).toBe("expired-draft")
+    const settled = page.check()
+    requests.reply(0, ok, body)
+    await settled
+    expect(events).toEqual(["reset work", "poll", "fetch /profiles/add/status?addId=expired-draft", ...outcome])
+    expect(stored.size).toBe(0)
+  })
 }
 
 test("the add status poll ignores a stale reply and finishes the live add once", async () => {

@@ -35,7 +35,6 @@ import {
   loadProfileIds,
 } from "./profileCli"
 import {
-  clientIsOnThisHost,
   isLoopbackCallbackInput,
   LOGIN_RESULT_TTL_MS,
   LOGIN_TTL_MS,
@@ -46,7 +45,7 @@ import {
 } from "./profileLogin"
 import { getEffectiveProfiles, type ProfileConfig } from "./profiles"
 
-type AddLoopbackDecision = "direct" | "forwarded" | "probe" | "unavailable"
+type AddLoopbackDecision = "direct" | "probe" | "unavailable"
 
 type PendingAdd = {
   readonly profileId: string
@@ -129,7 +128,6 @@ export interface StartAddParams {
   now?: number
   readonly owner?: object
   readonly hostHeader?: string
-  readonly forwardedFor?: string
   readonly serverPort?: number
 }
 
@@ -248,11 +246,13 @@ export function startProfileAdd(params: StartAddParams): StartAddSuccess | AddFa
   }
 
   const { state, codeVerifier, codeChallenge } = createOAuthPkce()
-  const directRedirectUri = resolveLoopbackRedirectUri(params.hostHeader)
+  const hostHeader = params.hostHeader
+  const directRedirectUri = hostHeader && /^(?:localhost|127\.0\.0\.1)(?::[0-9]+)?$/i.test(hostHeader)
+    ? resolveLoopbackRedirectUri(hostHeader)
+    : undefined
   const loopbackRedirectUri = directRedirectUri ?? loopbackRedirectUriForPort(params.serverPort)
   const pasteAuthorizeUrl = buildAuthorizeUrl({ codeChallenge, state, redirectUri: OAUTH_REDIRECT_URI })
-  const decision: AddLoopbackDecision = directRedirectUri ? "direct"
-    : loopbackRedirectUri ? (clientIsOnThisHost(params.forwardedFor) ? "forwarded" : "probe") : "unavailable"
+  const decision: AddLoopbackDecision = directRedirectUri ? "direct" : loopbackRedirectUri ? "probe" : "unavailable"
   const loopbackAuthorizeUrl = loopbackRedirectUri
     ? buildAuthorizeUrl({ codeChallenge, state, redirectUri: loopbackRedirectUri })
     : undefined
@@ -268,7 +268,7 @@ export function startProfileAdd(params: StartAddParams): StartAddSuccess | AddFa
     loopbackProbeUrl.searchParams.set("addId", addId)
   }
 
-  const mode: LoginMode = decision === "direct" || decision === "forwarded" ? "redirect" : "paste"
+  const mode: LoginMode = decision === "direct" ? "redirect" : "paste"
   return {
     ok: true, profileId, addId, expiresAt, mode, decision, pasteAuthorizeUrl,
     authorizeUrl: (mode === "redirect" ? loopbackAuthorizeUrl : undefined) ?? pasteAuthorizeUrl,
