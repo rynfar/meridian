@@ -158,14 +158,31 @@ for (const { name, mode, probe, loopback, probed } of [
   })
 }
 
-// Runs the page's real status poll and outcome handlers; each status request
-// stays open until the test answers it, so replies can land after the panel moved on.
+// Each request stays open until the test answers it, so replies can land after
+// the panel moved on, and a dropped connection is a rejected request.
+function heldRequests(events: string[]) {
+  const held: Array<{ resolve: (reply: FixtureReply) => void; reject: (error: Error) => void }> = []
+  const request = (index: number) => {
+    const open = held[index]
+    if (!open) throw new Error(`No request #${index} is open`)
+    return open
+  }
+  return {
+    fetch: (url: string) => {
+      events.push(`fetch ${url}`)
+      return new Promise<FixtureReply>((resolve, reject) => held.push({ resolve, reject }))
+    },
+    reply: (index: number, ok: boolean, body: unknown) => request(index).resolve({ ok, json: async () => body }),
+    drop: (index: number) => request(index).reject(new TypeError("Failed to fetch")),
+  }
+}
+
+// Runs the page's real status poll and outcome handlers.
 function addStatusFixture() {
   const events: string[] = []
-  const replies: Array<(reply: FixtureReply) => void> = []
+  const requests = heldRequests(events)
   const context: Record<string, unknown> = {
-    activeAdd: null, Date, window: {}, events,
-    fetch: (url: string) => { events.push(`fetch ${url}`); return new Promise(resolve => replies.push(resolve)) },
+    activeAdd: null, Date, window: {}, events, fetch: requests.fetch,
     addFlow: () => ({}),
     setPanelMsg: (_flow: unknown, text: string, kind: string) => events.push(`message ${kind} ${text}`),
     savePendingAdd: (add: unknown) => events.push(add ? "save" : "clear"),
@@ -177,12 +194,7 @@ function addStatusFixture() {
     [pageFunction("checkAddStatus"), pageFunction("failAdd"), pageFunction("finishAdd"),
       "function resetAddForm() { events.push('reset'); activeAdd = null; }",
       "({ check: checkAddStatus, finish: finishAdd });"].join("\n"), context)
-  const reply = (index: number, ok: boolean, body: unknown) => {
-    const resolve = replies[index]
-    if (!resolve) throw new Error(`No status request #${index} is open`)
-    resolve({ ok, json: async () => body })
-  }
-  return { context, events, reply, check: page.check, finish: page.finish }
+  return { context, events, reply: requests.reply, drop: requests.drop, check: page.check, finish: page.finish }
 }
 
 test("the add status poll ignores a stale reply and finishes the live add once", async () => {
@@ -226,6 +238,86 @@ for (const { name, ok, body } of [
     expect(context.activeAdd).toBe(add)
   })
 }
+
+test("an add whose callback was admitted just before expiry still completes from the server's status", async () => {
+  const { context, events, reply, check } = addStatusFixture()
+  const add = { profile: "work", addId: "late", expiresAt: Date.now() - 1000 }
+  context.activeAdd = add
+  const exchanging = check()
+  reply(0, true, { status: "waiting", profileId: "work" })
+  await exchanging
+  const completed = check()
+  reply(1, true, { status: "completed", profileId: "work" })
+  await completed
+  expect(events).toEqual(["fetch /profiles/add/status?addId=late", "poll",
+    "fetch /profiles/add/status?addId=late", "reset", "update work", "refresh"])
+  expect(context.activeAdd).toBeNull()
+})
+
+test("an unreachable add status is retried until the add expires, then the poll ends", async () => {
+  const { context, events, drop, check } = addStatusFixture()
+  const add = { profile: "work", addId: "offline", expiresAt: Date.now() + 600000 }
+  context.activeAdd = add
+  const retried = check()
+  drop(0)
+  await retried
+  add.expiresAt = Date.now() - 1
+  const ended = check()
+  drop(1)
+  await ended
+  await check()
+  expect(events).toEqual(["fetch /profiles/add/status?addId=offline", "poll",
+    "fetch /profiles/add/status?addId=offline", "stop", "clear",
+    "message err Could not reach Meridian to finish this sign-in. Reload the page to see whether the profile was created."])
+  expect(context.activeAdd).toBe(add)
+})
+
+// Runs the page's real renewal paste, status poll and finish; the panel's DOM
+// and card refresh are the fixtures.
+function renewalFixture() {
+  const events: string[] = []
+  const requests = heldRequests(events)
+  const control = { disabled: true, value: "pasted-code#pasted-state", focus() {} }
+  const context: Record<string, unknown> = {
+    activeLogin: null, Date, window: {}, events, fetch: requests.fetch, loginWarnings: {},
+    loginSlot: () => ({ querySelector: () => control, querySelectorAll: () => [] }),
+    setLoginMsg: (text: string, kind: string) => events.push(`message ${kind} ${text}`),
+    scheduleLoginPoll: () => events.push("poll"), stopLoginPoll: () => events.push("stop"),
+    saveLoginWarnings: () => events.push("save warnings"), retireLoginLink: () => events.push("retire"),
+    meridianCardStatus: { beginUpdate: (id: string) => events.push(`update ${id}`) },
+    refresh: () => events.push("refresh"),
+  }
+  const page: { submit: () => Promise<void>; check: () => Promise<void> } = runInNewContext(
+    [pageFunction("checkLoginStatus"), pageFunction("finishLogin"), pageFunction("submitLogin"),
+      "({ submit: submitLogin, check: checkLoginStatus });"].join("\n"), context)
+  return { context, events, reply: requests.reply, submit: page.submit, check: page.check }
+}
+
+test("a renewal paste that loses to the callback keeps polling and shows the winner's wrong-account warning", async () => {
+  const { context, events, reply, submit, check } = renewalFixture()
+  const replaced = { profile: "work", loginId: "replaced", expiresAt: Date.now() + 600000 }
+  const login = { profile: "work", loginId: "live", expiresAt: Date.now() + 600000 }
+  const warning = "That sign-in was personal's Claude account, so it renewed personal instead of work."
+
+  context.activeLogin = replaced
+  const stale = check()
+  context.activeLogin = login
+  reply(0, true, { status: "completed", profileId: "work" })
+  await stale
+
+  const pasted = submit()
+  reply(1, false, { code: "expired_login", error: "This login is no longer open." })
+  await pasted
+  const won = check()
+  reply(2, true, { status: "completed", profileId: "personal", requestedProfileId: "work", warning })
+  await won
+
+  expect(events).toEqual(["fetch /profiles/login/status?loginId=replaced",
+    "message busy Exchanging…", "fetch /profiles/login/complete", "message err This login is no longer open.", "poll",
+    "fetch /profiles/login/status?loginId=live", "stop", "save warnings", "update personal", "retire", "refresh"])
+  expect(context.activeLogin).toBeNull()
+  expect(context.loginWarnings).toEqual({ work: warning })
+})
 
 // Draws the page's real render() over a profile that lost its login and one
 // whose quota read found no token, the two ways / flags an account that cannot

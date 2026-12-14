@@ -76,6 +76,7 @@ interface PendingLogin {
   codeVerifier: string
   state: string
   expiresAt: number
+  readonly owner?: object
   /** Present only when this login was started with a usable loopback origin. */
   loopbackRedirectUri?: string
 }
@@ -83,6 +84,7 @@ interface PendingLogin {
 interface FinishedLogin {
   expiresAt: number
   report: LoginStatusReport
+  readonly owner?: object
 }
 
 /**
@@ -94,7 +96,7 @@ interface FinishedLogin {
  * interfere — each carries its own verifier, state and target directory.
  */
 const pendingLogins = new Map<string, PendingLogin>()
-const exchangingLogins = new Map<string, string>()
+const exchangingLogins = new Map<string, Pick<PendingLogin, "profileId" | "owner">>()
 
 /**
  * `state` → login id.
@@ -202,6 +204,7 @@ export interface StartLoginParams {
    *  `hostHeader` is some other name. */
   serverPort?: number
   now?: number
+  readonly owner?: object
 }
 
 export interface CompleteLoginParams {
@@ -209,6 +212,7 @@ export interface CompleteLoginParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  readonly owner?: object
 }
 
 export interface CallbackParams {
@@ -219,6 +223,7 @@ export interface CallbackParams {
   errorDescription?: string
   now?: number
   fetchFn?: typeof fetch
+  readonly owner?: object
 }
 
 export interface LoginStatusReport {
@@ -242,14 +247,10 @@ function prune(now: number): void {
   }
 }
 
-/** Take a login out of play. Returns it, or undefined if it was not open. */
-function consume(loginId: string): PendingLogin | undefined {
-  const pending = pendingLogins.get(loginId)
-  if (!pending) return undefined
+function consume(loginId: string, { state, profileId, owner }: PendingLogin): void {
   pendingLogins.delete(loginId)
-  loginIdByState.delete(pending.state)
-  exchangingLogins.set(loginId, pending.profileId)
-  return pending
+  loginIdByState.delete(state)
+  exchangingLogins.set(loginId, { profileId, owner })
 }
 
 function restore(loginId: string, pending: PendingLogin): void {
@@ -258,9 +259,14 @@ function restore(loginId: string, pending: PendingLogin): void {
   loginIdByState.set(pending.state, loginId)
 }
 
-function finish(loginId: string, profileId: string, now: number, result: CompleteLoginSuccess | LoginFailure): void {
+function finish(loginId: string, { profileId, owner }: PendingLogin, outcome: {
+  readonly now: number
+  readonly result: CompleteLoginSuccess | LoginFailure
+}): void {
+  const { now, result } = outcome
   exchangingLogins.delete(loginId)
   finishedLogins.set(loginId, {
+    owner,
     expiresAt: now + LOGIN_RESULT_TTL_MS,
     report: result.ok
       ? { status: "completed", profileId: result.profileId,
@@ -530,6 +536,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
     expiresAt,
+    owner: params.owner,
     loopbackRedirectUri,
   })
 
@@ -557,7 +564,7 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
   prune(now)
 
   const pending = pendingLogins.get(params.loginId)
-  if (!pending) {
+  if (!pending || pending.owner !== params.owner) {
     return {
       ok: false,
       code: "expired_login",
@@ -622,7 +629,7 @@ export async function completeProfileLoginFromCallback(
 
   const loginId = params.state ? loginIdByState.get(params.state) : undefined
   const pending = loginId ? pendingLogins.get(loginId) : undefined
-  if (!loginId || !pending) {
+  if (!loginId || !pending || pending.owner !== params.owner) {
     return {
       ok: false,
       code: "expired_login",
@@ -638,8 +645,8 @@ export async function completeProfileLoginFromCallback(
       status: 400,
       message: `Claude did not authorize this login (${params.error}${params.errorDescription ? `: ${params.errorDescription}` : ""}).`,
     }
-    consume(loginId)
-    finish(loginId, pending.profileId, now, failure)
+    consume(loginId, pending)
+    finish(loginId, pending, { now, result: failure })
     return failure
   }
 
@@ -652,8 +659,8 @@ export async function completeProfileLoginFromCallback(
       status: 400,
       message: "That sign-in came back without an authorization code. Start the login again.",
     }
-    consume(loginId)
-    finish(loginId, pending.profileId, now, failure)
+    consume(loginId, pending)
+    finish(loginId, pending, { now, result: failure })
     return failure
   }
 
@@ -665,7 +672,7 @@ export async function completeProfileLoginFromCallback(
 async function exchangeProfileLogin(loginId: string, pending: PendingLogin, grant: {
   readonly code: string; readonly returnedState?: string; readonly redirectUri: string; readonly fetchFn?: typeof fetch; readonly now?: number
 }): Promise<CompleteLoginSuccess | LoginFailure> {
-  consume(loginId)
+  consume(loginId, pending)
   let outcome: CompleteLoginSuccess | LoginFailure = renewalRefusal("renewal_target_changed")
   try {
     const observation = await observeRenewalTargets(pending.renewalTarget)
@@ -684,7 +691,7 @@ async function exchangeProfileLogin(loginId: string, pending: PendingLogin, gran
     if (!(error instanceof Error)) throw error
     return outcome
   } finally {
-    finish(loginId, pending.profileId, grant.now ?? Date.now(), outcome)
+    finish(loginId, pending, { now: grant.now ?? Date.now(), result: outcome })
   }
 }
 
@@ -715,13 +722,12 @@ function exchangeFailure(
  * What became of a login. `null` once nothing is known about the id — either it
  * was never issued, or both its TTLs have passed.
  */
-export function getProfileLoginStatus(loginId: string, now: number = Date.now()): LoginStatusReport | null {
+export function getProfileLoginStatus(loginId: string, now: number = Date.now(), owner?: object): LoginStatusReport | null {
   prune(now)
-  const pending = pendingLogins.get(loginId)
-  if (pending) return { status: "waiting", profileId: pending.profileId }
-  const exchangingProfile = exchangingLogins.get(loginId)
-  if (exchangingProfile) return { status: "waiting", profileId: exchangingProfile }
-  return finishedLogins.get(loginId)?.report ?? null
+  const waiting = pendingLogins.get(loginId) ?? exchangingLogins.get(loginId)
+  if (waiting) return waiting.owner === owner ? { status: "waiting", profileId: waiting.profileId } : null
+  const finished = finishedLogins.get(loginId)
+  return finished && finished.owner === owner ? finished.report : null
 }
 
 export function pendingLoginCount(): number {

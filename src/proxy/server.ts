@@ -12105,6 +12105,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // /status is how the page learns which happened. Decisions live in
   // profileLogin.ts.
 
+  const claudeSignInOwner = {}
+
   app.post("/profiles/login/start", async (c) => {
     let body: { profile?: string }
     try {
@@ -12115,6 +12117,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const result = startProfileLogin({
       profiles: finalConfig.profiles,
       profileId: body.profile ?? "",
+      owner: claudeSignInOwner,
       hostHeader: c.req.header("host"),
       forwardedFor: c.req.header("x-forwarded-for"),
       serverPort: finalConfig.port,
@@ -12141,11 +12144,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   })
 
   app.get("/profiles/login/status", (c) => {
+    c.header("Cache-Control", "no-store")
     const loginId = c.req.query("loginId")
     if (!loginId) {
       return c.json({ error: "Missing 'loginId' query parameter", code: "invalid_request" }, 400)
     }
-    const status = getProfileLoginStatus(loginId)
+    const status = getProfileLoginStatus(loginId, Date.now(), claudeSignInOwner)
     if (!status) {
       return c.json({
         error: "This login is no longer open — it expired, or it was already completed. Start it again.",
@@ -12228,7 +12232,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.loginId) {
       return c.json({ error: "Missing 'loginId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileLogin({ loginId: body.loginId, input: body.code ?? "" })
+    const result = await completeProfileLogin({ loginId: body.loginId, input: body.code ?? "", owner: claudeSignInOwner })
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.login_failed", { reason: result.code })
@@ -12252,8 +12256,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}) })
   })
 
-  const profileAddOwner = {}
-
   // PUBLIC — no requireAuth. Anthropic redirects the user's browser here and
   // that redirect carries no API key, so gating it would break the flow for
   // every instance running with MERIDIAN_API_KEY set. The path and root
@@ -12268,9 +12270,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       code: c.req.query("code"),
       error: c.req.query("error"),
       errorDescription: c.req.query("error_description"),
+      owner: claudeSignInOwner,
     }
     c.header("Cache-Control", "no-store")
-    const added = await completeProfileAddFromCallback({ ...params, owner: profileAddOwner })
+    const added = await completeProfileAddFromCallback(params)
     if (added.ok) {
       profileAdded(added, "callback")
       return c.html(renderLoginCallbackPage({ ok: true, profileId: added.profileId }))
@@ -12317,7 +12320,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const result = startProfileAdd({
       profiles: finalConfig.profiles,
       profileId: body.profile ?? "",
-      owner: profileAddOwner,
+      owner: claudeSignInOwner,
       hostHeader: c.req.header("host"),
       forwardedFor: c.req.header("x-forwarded-for"),
       serverPort: finalConfig.port,
@@ -12347,7 +12350,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     c.header("Cache-Control", "no-store")
     const addId = c.req.query("addId")
     if (!addId) return c.json({ error: "Missing 'addId' query parameter", code: "invalid_request" }, 400)
-    const status = getProfileAddStatus(addId, Date.now(), profileAddOwner)
+    const status = getProfileAddStatus(addId, Date.now(), claudeSignInOwner)
     if (!status) return c.json({
       error: "This sign-in is no longer open — it expired, or it was already completed. Start it again.", code: "expired_add",
     }, 410)
@@ -12364,7 +12367,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.addId) {
       return c.json({ error: "Missing 'addId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileAdd({ addId: body.addId, input: body.code ?? "", owner: profileAddOwner })
+    const result = await completeProfileAdd({ addId: body.addId, input: body.code ?? "", owner: claudeSignInOwner })
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.add_failed", { reason: result.code })

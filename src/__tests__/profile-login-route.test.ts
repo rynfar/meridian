@@ -102,7 +102,7 @@ describe("profile login routes", () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  function stubTokenEndpoint(makeResponse: () => Response) {
+  function stubTokenEndpoint(makeResponse: () => Response | Promise<Response>) {
     const requests: Array<Record<string, unknown>> = []
     globalThis.fetch = Object.assign(
       async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -347,6 +347,63 @@ describe("profile login routes", () => {
   })
 
   describe("browser redirect flow", () => {
+    it("keeps a renewal owned by its issuing app before, during, and after exchange", async () => {
+      const otherApp = createProxyServer({
+        port: 0,
+        host: "127.0.0.1",
+        profiles: [{ id: "personal", claudeConfigDir: join(tempDir, "personal") }],
+        defaultProfile: "personal",
+        silent: true,
+      }).app
+      const started = await post("/profiles/login/start", { profile: "personal" }, { host: "localhost:3457" })
+      expect(started.status).toBe(200)
+      const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
+      const state = new URL(authorizeUrl).searchParams.get("state")
+      if (!state) throw new Error("Expected a minted OAuth state")
+      const callback = new URL("http://localhost:3457/callback")
+      callback.searchParams.set("state", state)
+      callback.searchParams.set("code", "owner-fixture-code")
+      const statusPath = `/profiles/login/status?loginId=${encodeURIComponent(loginId)}`
+      const foreignStatus = () => otherApp.fetch(new Request(`http://localhost${statusPath}`))
+      const foreignRequests = stubTokenEndpoint(() => new Response(null, { status: 400 }))
+
+      expect((await foreignStatus()).status).toBe(410)
+      const foreignPaste = await otherApp.fetch(new Request("http://localhost/profiles/login/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ loginId, code: callback.href }),
+      }))
+      expect(foreignPaste.status).toBe(410)
+      expect(await foreignPaste.json()).toMatchObject({ code: "expired_login" })
+      expect((await otherApp.fetch(new Request(callback.href))).status).toBe(410)
+      expect(foreignRequests).toEqual([])
+      expect(await (await get(statusPath)).json()).toEqual({ status: "waiting", profileId: "personal" })
+
+      const tokenEntered = Promise.withResolvers<void>()
+      const tokenReply = Promise.withResolvers<Response>()
+      const requests = stubTokenEndpoint(() => {
+        tokenEntered.resolve()
+        return tokenReply.promise
+      })
+      const completion = app.fetch(new Request(callback.href))
+      try {
+        await Promise.race([tokenEntered.promise, Promise.resolve(completion).then(response => {
+          throw new Error(`Issuing app returned ${response.status} before redemption`)
+        })])
+        expect((await foreignStatus()).status).toBe(410)
+        expect(await (await get(statusPath)).json()).toEqual({ status: "waiting", profileId: "personal" })
+      } finally {
+        tokenReply.resolve(new Response(null, { status: 400 }))
+        await completion
+      }
+
+      expect((await completion).status).toBe(502)
+      expect(requests).toEqual([expect.objectContaining({ code: "owner-fixture-code", state })])
+      expect(await (await get(statusPath)).json()).toMatchObject({ status: "failed", code: "exchange_failed" })
+      expect((await foreignStatus()).status).toBe(410)
+      expect((await app.fetch(new Request(callback.href))).status).toBe(410)
+    })
+
     it("offers a loopback redirect to a browser on this host, and a paste to any other", async () => {
       const local = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
       const localBody = await local.json() as { mode: string; authorizeUrl: string; pasteAuthorizeUrl: string }

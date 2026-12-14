@@ -1698,7 +1698,7 @@ function openLoginPanel(id, link) {
   if (activeLogin && activeLogin.profile !== id) cancelLogin();
   var slot = loginSlot(id);
   if (!slot) return;
-  activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted };
+  activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted, expiresAt: link.expiresAt };
   if (loopbackOk && link.loopback) {
     slot.innerHTML = renderWaitingPanel({
       title: 'Sign in as ' + esc(id),
@@ -1828,27 +1828,34 @@ function stopLoginPoll() {
   loginPollTimer = null;
 }
 
+// The server's answer decides: a callback admitted just before the login
+// expired still reports waiting, then its outcome. Only with no answer at all
+// does the poll give up, once the login has expired.
 async function checkLoginStatus() {
-  if (!activeLogin || activeLogin.spent) return;
-  var loginId = activeLogin.loginId;
+  var login = activeLogin;
+  if (!login || login.spent || login.finished) return;
 
   var res, data;
   try {
-    res = await fetch('/profiles/login/status?loginId=' + encodeURIComponent(loginId));
+    res = await fetch('/profiles/login/status?loginId=' + encodeURIComponent(login.loginId));
     data = await res.json();
   } catch (err) {
-    scheduleLoginPoll();
+    if (activeLogin !== login) return;
+    if (Date.now() < login.expiresAt) { scheduleLoginPoll(); return; }
+    setLoginMsg('Could not reach Meridian to finish this login. Reload the page to see whether it signed in.', 'err');
+    login.spent = true;
+    stopLoginPoll();
     return;
   }
 
   // The login may have been cancelled or replaced while this was in flight.
-  if (!activeLogin || activeLogin.loginId !== loginId) return;
+  if (activeLogin !== login || login.spent || login.finished) return;
 
   if (res.ok && data.status === 'waiting') { scheduleLoginPoll(); return; }
-  if (res.ok && data.status === 'completed') { finishLogin(activeLogin, data.profileId, data); return; }
+  if (res.ok && data.status === 'completed') { finishLogin(login, data.profileId, data); return; }
 
   setLoginMsg(data.error || 'Login failed.', 'err');
-  activeLogin.spent = true;
+  login.spent = true;
   stopLoginPoll();
 }
 
@@ -1914,6 +1921,10 @@ async function submitLogin() {
       var submitBtn = slot ? slot.querySelector('.login-submit') : null;
       if (submitBtn) submitBtn.disabled = false;
       if (input) input.focus();
+    } else if (data.code === 'expired_login') {
+      // The loopback callback or another tab may have won the race; the
+      // status poll reports the winner, wrong-account warning included.
+      scheduleLoginPoll();
     } else {
       // Keep the panel — and with it the paused poll — so the reason stays
       // readable. render() rebuilds #content wholesale, so resuming here would
@@ -2237,11 +2248,11 @@ function stopAddPoll() {
 
 // Every reply is checked against the add it was asked about: Cancel, a paste
 // or a newer add can land while it is in flight, and a stale reply must not
-// close or fail the panel now on screen.
+// close or fail the panel now on screen. As for a login, the server's answer
+// decides expiry; only with no answer does the poll give up once it expired.
 async function checkAddStatus() {
   var add = activeAdd;
   if (!add || add.spent || add.finished) return;
-  if (Date.now() >= add.expiresAt) { failAdd(add, 'This sign-in expired. Start it again.'); return; }
   if (add.submitting) { scheduleAddPoll(); return; }
 
   var res, data;
@@ -2249,7 +2260,9 @@ async function checkAddStatus() {
     res = await fetch('/profiles/add/status?addId=' + encodeURIComponent(add.addId), { cache: 'no-store' });
     data = await res.json();
   } catch (err) {
-    if (activeAdd === add) scheduleAddPoll();
+    if (activeAdd !== add) return;
+    if (Date.now() < add.expiresAt) scheduleAddPoll();
+    else failAdd(add, 'Could not reach Meridian to finish this sign-in. Reload the page to see whether the profile was created.');
     return;
   }
 
