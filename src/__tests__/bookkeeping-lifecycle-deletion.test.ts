@@ -465,3 +465,64 @@ it("real child preserves session-specific not-found and ordinary SDK failure cla
   expect(await runDeletionPhase([], { ...options, sdkModuleUrl: pathToFileURL(sdk).href, deletionTimeoutMs: 2000 }))
     .toEqual({ deleted: 0, notFound: 1, failed: 1, deferred: 1 })
 })
+
+it("batched real child deletes same-configDir rows in one process and isolates distinct configDirs", async () => {
+  const dirA = realpathSync(mkdtempSync(join(tmpdir(), "gc-batch-a-")))
+  const dirB = realpathSync(mkdtempSync(join(tmpdir(), "gc-batch-b-")))
+  const logFile = join(directory, "batch-log.ndjson")
+  const sdk = join(directory, "batch-sdk.mjs")
+  writeFileSync(sdk, `import { appendFileSync } from 'node:fs';
+    export async function deleteSession(id) {
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ id, pid: process.pid, configDir: process.env.CLAUDE_CONFIG_DIR }) + '\\n');
+      if (id === 'a-absent') throw new Error('Session a-absent not found');
+      if (id === 'a-fail') throw new Error('transient disk error');
+    }`)
+  try {
+    withBookkeepingWrite(directory, {}, (tx) => {
+      for (const id of ["a-1", "a-2", "a-absent", "a-fail", "a-3", "a-4"]) {
+        allocateResource(tx, canonicalizeLocator({ configDir: dirA, sessionId: id }),
+          { state: "retired", createdAt: 1, updatedAt: 1, attempts: 0 })
+      }
+      for (const id of ["b-1", "b-2"]) {
+        allocateResource(tx, canonicalizeLocator({ configDir: dirB, sessionId: id }),
+          { state: "retired", createdAt: 1, updatedAt: 2, attempts: 0 })
+      }
+    })
+    const res = await runDeletionPhase([], {
+      ...options,
+      sdkModuleUrl: pathToFileURL(sdk).href,
+      deletionTimeoutMs: 5000,
+      deletionBatchSize: 8,
+    })
+    expect(res).toEqual({ deleted: 6, notFound: 1, failed: 1, deferred: 1 })
+    const entries = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { id: string; pid: number; configDir: string })
+    expect(entries).toHaveLength(8)
+    const pidsA = new Set(entries.filter((e) => e.configDir === dirA).map((e) => e.pid))
+    const pidsB = new Set(entries.filter((e) => e.configDir === dirB).map((e) => e.pid))
+    expect(pidsA.size).toBe(1)
+    expect(pidsB.size).toBe(1)
+    expect([...pidsA][0]).not.toBe([...pidsB][0])
+  } finally {
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  }
+})
+
+it("batched real child counts a joined batch against a mid-run maxRemainingDeletes drop", async () => {
+  for (let i = 0; i < 10; i++) seed(`drop-${i}`, "retired", i + 1)
+  const sdk = join(directory, "noop-sdk.mjs")
+  writeFileSync(sdk, "export async function deleteSession() {}")
+  let calls = 0
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 5000,
+    maxDeletesPerRun: 10,
+    deletionBatchSize: 4,
+    maxRemainingDeletes: () => {
+      calls++
+      return calls === 1 ? 10 : 2
+    },
+  })
+  expect(res).toEqual({ deleted: 4, notFound: 0, failed: 0, deferred: 6 })
+})
