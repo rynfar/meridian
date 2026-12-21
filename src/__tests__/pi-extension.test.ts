@@ -137,6 +137,26 @@ describe("Pi extension request identity", () => {
     expect(activeAgent["x-parent-session-id"]).toBeNull()
   })
 
+  test("does not send x-parent-session-id when fork-side-call comes from an override or environment", () => {
+    const declared = shape({
+      sessionId: "other-session",
+      headers: { "X-Meridian-Source": "fork-side-call", "x-parent-session-id": "stale" },
+    })
+    expect(declared["x-meridian-source"]).toBe("fork-side-call")
+    expect(declared["x-parent-session-id"]).toBeNull()
+    expect(sent(declared)["x-parent-session-id"]).toBeUndefined()
+
+    const envSource = childSourceFromEnvironment({ MERIDIAN_SOURCE: "fork-side-call" })
+    expect(envSource).toBe("fork-side-call")
+    const fromEnv = shape(
+      { sessionId: "other-session", headers: { "x-parent-session-id": "stale" } },
+      { session: rootSession(), childSource: envSource },
+    )
+    expect(fromEnv["x-meridian-source"]).toBe("fork-side-call")
+    expect(fromEnv["x-parent-session-id"]).toBeNull()
+    expect(sent(fromEnv)["x-parent-session-id"]).toBeUndefined()
+  })
+
   test("Pi adapter reads x-parent-session-id only for distinct fork-side-call requests", async () => {
     const read = (headers: Record<string, string>) =>
       readWithAdapter(headers, c => piAdapter.getExtendedContextBenchParentSessionId?.(c))
