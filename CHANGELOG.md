@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.99.0](https://github.com/rynfar/meridian/compare/meridian-v1.98.0...meridian-v1.99.0) (2026-12-21)
+
+
+### Features
+
+* **antigravity:** validate agy 1.5.17 and use its 1M Gemini window ([#1611](https://github.com/rynfar/meridian/issues/1611)) ([f5ccb72](https://github.com/rynfar/meridian/commit/f5ccb72449f908a8d1abe1bbc98353b1ffe3abb6))
+* **auth:** cookie login for the admin pages when MERIDIAN_API_KEY is set ([#1594](https://github.com/rynfar/meridian/issues/1594)) ([67a3eb3](https://github.com/rynfar/meridian/commit/67a3eb3e88e7238a598ff37a767ef4e4d74eaab3))
+* **passthrough:** bound client tool results by a fraction of the context window ([#1596](https://github.com/rynfar/meridian/issues/1596)) ([dad8ae3](https://github.com/rynfar/meridian/commit/dad8ae356e1398ce17d46df4211e797a37dcfaee))
+* **proxy:** tell the person when Claude Code compacted the context ([#1597](https://github.com/rynfar/meridian/issues/1597)) ([41fa90e](https://github.com/rynfar/meridian/commit/41fa90efbbdbb1339635e5d353dc0aade84e7973))
+
+
+### Bug Fixes
+
+* **antigravity:** accept replayed Claude Code requests and resolve bare-family effort ([#1665](https://github.com/rynfar/meridian/issues/1665)) ([e4dd2d2](https://github.com/rynfar/meridian/commit/e4dd2d2f1562f7290c0e9da55702841706e0ed3e))
+* **antigravity:** hold the newest tool-result round instead of double-charging it ([#1662](https://github.com/rynfar/meridian/issues/1662)) ([c83cee6](https://github.com/rynfar/meridian/commit/c83cee6e8358a1dbbc1daa22cfeec0148db48d17))
+* **antigravity:** reduce 2-byte UTF-8 token overestimate and honor MERIDIAN_AGY_CHUNKED_HISTORY=0 ([#1689](https://github.com/rynfar/meridian/issues/1689)) ([0905c79](https://github.com/rynfar/meridian/commit/0905c7933d59a54828bf19e4f423dc89981f55bc))
+* **chatgpt:** distinguish cancelled dispatch from connection failure ([#1674](https://github.com/rynfar/meridian/issues/1674)) ([9523b68](https://github.com/rynfar/meridian/commit/9523b68b4c43e58536d61aa4be786388778d64fa))
+* **deps:** update bundled brace-expansion, fast-uri, and hono ([#1688](https://github.com/rynfar/meridian/issues/1688)) ([affa66e](https://github.com/rynfar/meridian/commit/affa66ec8a5a5932691799f21aa512591d90b36c))
+* **instance-import:** merge chatgpt.seatRenewalHours by seat id ([#1687](https://github.com/rynfar/meridian/issues/1687)) ([221b310](https://github.com/rynfar/meridian/commit/221b31071eb209c87fddcd0d35345793c498ba01))
+* **openai:** translate Chat Completions tool_choice ([#1666](https://github.com/rynfar/meridian/issues/1666)) ([#1690](https://github.com/rynfar/meridian/issues/1690)) ([27c9df3](https://github.com/rynfar/meridian/commit/27c9df36a51a90153b53f317b9318b671b97f1ca))
+* pass grep tool pattern with -e so a leading dash is not an option ([#1667](https://github.com/rynfar/meridian/issues/1667)) ([5140d2a](https://github.com/rynfar/meridian/commit/5140d2aff7885e6bc2edd122e885563a5c68c460))
+* **pi:** write a cold side-call fork at the default cache tier ([#1634](https://github.com/rynfar/meridian/issues/1634)) ([6f9e2db](https://github.com/rynfar/meridian/commit/6f9e2db7e2a089c6550de43690d3a8d264556b6f))
+* **plugin:** load the OpenCode 2 plugin on released hosts ([#1540](https://github.com/rynfar/meridian/issues/1540)) ([cdb329f](https://github.com/rynfar/meridian/commit/cdb329fc33b3b552e88dffc054f449ca421f9977))
+* preserve refused tool-call batches in JSON passthrough ([#1538](https://github.com/rynfar/meridian/issues/1538)) ([010d5d1](https://github.com/rynfar/meridian/commit/010d5d149aa13b981fc29902b1b46762058a0d24))
+* **proxy:** register tools added mid-conversation ([#1664](https://github.com/rynfar/meridian/issues/1664)) ([038dd82](https://github.com/rynfar/meridian/commit/038dd820d78b0f8e96bfd70963803ca1b8ff2c8f))
+* **proxy:** respect oauth usage retry delays ([#1587](https://github.com/rynfar/meridian/issues/1587)) ([dc8bfce](https://github.com/rynfar/meridian/commit/dc8bfced585824366e250f64f1d1f492fa6bb626))
+* **storage:** use rollback journals for telemetry and Antigravity state ([#1677](https://github.com/rynfar/meridian/issues/1677)) ([900ad6d](https://github.com/rynfar/meridian/commit/900ad6d90094ad57eaa9d11fa083930d8c06531d))
+
+
+### Performance
+
+* **bookkeeping:** skip clean pinned pages in reconcile and batch SDK child deletions ([#1682](https://github.com/rynfar/meridian/issues/1682)) ([fd85cea](https://github.com/rynfar/meridian/commit/fd85ceac54e7d4608040b5248c2bc8695e024ba1))
+
 ## [1.98.0](https://github.com/rynfar/meridian/compare/meridian-v1.97.0...meridian-v1.98.0) (2026-12-08)
 
 
