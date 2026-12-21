@@ -28,15 +28,23 @@ function errorResponse(error: unknown): Response {
   const e = error instanceof AntigravityError ? error : new AntigravityError(error instanceof Error ? error.message : String(error), 503, "api_error")
   return Response.json({ type: "error", error: { type: e.type, message: e.message } }, { status: e.status, headers: e.retryAfter ? { "retry-after": String(e.retryAfter) } : {} })
 }
+/** Maximum request body in MiB (default 8; integers 1-256). */
+export function agMaxRequestMiB(): number {
+  const raw = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return 8
+  const value = Number(raw)
+  return Number.isSafeInteger(value) && value >= 1 ? Math.min(value, 256) : 8
+}
 async function readBody(request: Request): Promise<unknown> {
   if (!request.body) throw new AntigravityError("Missing request body")
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []; let length = 0
+  const limitMiB = agMaxRequestMiB()
   try {
     while (true) {
       const { done, value } = await reader.read(); if (done) break
       length += value.length
-      if (length > 8 * 1024 * 1024) { await reader.cancel(); throw new AntigravityError("Request exceeds 8 MiB", 413) }
+      if (length > limitMiB * 1024 * 1024) { await reader.cancel(); throw new AntigravityError(`Request exceeds ${limitMiB} MiB; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB`, 413) }
       chunks.push(value)
     }
     return JSON.parse(Buffer.concat(chunks).toString("utf8"))

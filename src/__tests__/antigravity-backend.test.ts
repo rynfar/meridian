@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
+import { agMaxRequestMiB, agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
@@ -1220,6 +1220,36 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(runtime.runs.size).toBe(0)
     const native = fixture({ allowNativeSubagents: true })
     expect((await native.send({ ...initial(), meridian_request_id: "native" })).status).toBe(400)
+  })
+  it("parses MERIDIAN_AGY_MAX_REQUEST_MIB strictly, defaulting to 8 and capping at 256", () => {
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    try {
+      const cases: Array<[string | undefined, number]> = [
+        [undefined, 8], ["", 8], ["0", 8], ["-1", 8], ["1.5", 8], ["abc", 8],
+        ["1", 1], [" 64 ", 64], ["256", 256], ["1000", 256], ["999999999999999999999", 8],
+      ]
+      for (const [raw, expected] of cases) {
+        if (raw === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+        else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = raw
+        expect(agMaxRequestMiB()).toBe(expected)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
+  })
+  it("rejects request bodies above MERIDIAN_AGY_MAX_REQUEST_MIB with 413", async () => {
+    const { send } = fixture()
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "1"
+    try {
+      const response = await send({ ...initial("x".repeat(1024 * 1024 + 1)) })
+      expect(response.status).toBe(413)
+      expect(JSON.stringify(await response.json())).toContain("Request exceeds 1 MiB")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
   })
   it("parses MERIDIAN_AGY_STREAM_HOLD_MS strictly and caps it at 90 seconds", () => {
     const previous = process.env.MERIDIAN_AGY_STREAM_HOLD_MS
