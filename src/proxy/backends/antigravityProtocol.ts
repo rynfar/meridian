@@ -153,18 +153,97 @@ function normalizeBlockList(blocksInput: unknown[], insideResult: boolean): unkn
 }
 function systemMessageText(content: unknown): string | undefined {
   if (typeof content === "string") return content
-  if (Array.isArray(content) && content.every(item => isRecord(item) && item.type === "text" && typeof item.text === "string")) {
-    return content.map(item => (item as { text: string }).text).join("\n")
+  if (!Array.isArray(content)) return undefined
+  // A replayed system entry may carry unknown non-media announcements (such as Claude Code's
+  // tool_addition/tool_removal). Known non-text blocks, thinking blocks, and malformed entries
+  // are never narrated, truncated, or silently dropped.
+  const parts: string[] = []
+  for (const item of content) {
+    if (!isRecord(item) || typeof item.type !== "string") {
+      throw new AntigravityError("Invalid content block in system message; expected a block object with a string type")
+    }
+    if (KNOWN_MESSAGE_BLOCKS.has(item.type)) {
+      if (item.type !== "text" || typeof item.text !== "string") {
+        throw new AntigravityError(`Unsupported or malformed "${item.type}" block in system message; system messages support text and unknown non-media announcements only`)
+      }
+      parts.push(item.text)
+      continue
+    }
+    if (DROPPED_THINKING_BLOCKS.has(item.type)) {
+      throw new AntigravityError(`Unsupported "${item.type}" block in system message`)
+    }
+    parts.push(describeUnknownBlock(item))
   }
-  return undefined
+  return parts.join("\n")
 }
 const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
-const HOSTED_SERVER_TOOL_TYPE = /^(web_search|web_fetch|code_execution)_/
-
+// Schema-less typed entries the CLI cannot advertise: hosted Anthropic server tools
+// (search, fetch, code execution, advisor) and Claude Code tool-search stubs.
+// Client-executed and name-only custom tools stay rejected.
+const DROPPABLE_SERVER_TOOL_TYPE = /^(?:web_search|web_fetch|code_execution|advisor|tool_search_tool)(?:_|$)/
 function isEmptyMessageContent(content: AgMessage["content"]): boolean {
   if (typeof content === "string") return content.trim().length === 0
   if (content.length === 0) return true
   return content.every(block => block.type === "text" && block.text.trim().length === 0)
+}
+
+const SCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"])
+const SCHEMA_CHILD_KEYWORDS = new Set(["additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems", "contains", "propertyNames", "not", "if", "then", "else"])
+const SCHEMA_ARRAY_KEYWORDS = new Set(["anyOf", "oneOf", "allOf", "prefixItems"])
+
+function backfillArraySchemaList(list: unknown[], depth: number): { value: unknown[]; changed: boolean } {
+  let changed = false
+  const out = list.map(entry => {
+    const rep = backfillArrayItems(entry, depth)
+    if (rep.changed) changed = true
+    return rep.value
+  })
+  return { value: changed ? out : list, changed }
+}
+
+function backfillArrayMap(map: Record<string, unknown>, depth: number): { value: Record<string, unknown>; changed: boolean } {
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [name, nested] of Object.entries(map)) {
+    const rep = backfillArrayItems(nested, depth)
+    out[name] = rep.value
+    if (rep.changed) changed = true
+  }
+  return { value: changed ? out : map, changed }
+}
+
+// Gemini requires `items` on every array-typed schema property. Claude Code workflow tools
+// declare bare `{ type: "array" }`; walk only schema-valued JSON Schema keywords so literal
+// data keywords (`const`, `enum`, `default`, `examples`) are never mutated.
+function backfillArrayItems(node: unknown, depth: number): { value: unknown; changed: boolean } {
+  if (depth > 32 || !isRecord(node)) return { value: node, changed: false }
+  const out: Record<string, unknown> = { ...node }
+  let changed = false
+  for (const [key, child] of Object.entries(node)) {
+    if (SCHEMA_MAP_KEYWORDS.has(key) && isRecord(child)) {
+      const rep = backfillArrayMap(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    } else if (SCHEMA_CHILD_KEYWORDS.has(key) && isRecord(child)) {
+      const rep = backfillArrayItems(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    } else if (key === "items") {
+      if (Array.isArray(child)) {
+        const rep = backfillArraySchemaList(child, depth + 1)
+        if (rep.changed) { out[key] = rep.value; changed = true }
+      } else if (isRecord(child)) {
+        const rep = backfillArrayItems(child, depth + 1)
+        if (rep.changed) { out[key] = rep.value; changed = true }
+      }
+    } else if (SCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(child)) {
+      const rep = backfillArraySchemaList(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    }
+  }
+  if (node.type === "array" && node.items === undefined) {
+    out.items = {}
+    changed = true
+  }
+  return { value: changed ? out : node, changed }
 }
 
 function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools: string[]; steering: Map<number, number[]> } {
@@ -218,11 +297,18 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
   const dropped = new Set<string>()
   if (Array.isArray(value.tools)) {
     const kept: unknown[] = []
+    let schemaDefaults = false
     for (const tool of value.tools) {
+      // MCP tool definitions may legitimately omit inputSchema (MCP spec: no arguments).
+      if (isRecord(tool) && tool.input_schema === undefined && typeof tool.name === "string" && tool.name.startsWith("mcp__")) {
+        kept.push({ ...tool, input_schema: { type: "object", properties: {}, additionalProperties: false } })
+        schemaDefaults = true
+        continue
+      }
       if (
         isRecord(tool) &&
         typeof tool.type === "string" &&
-        HOSTED_SERVER_TOOL_TYPE.test(tool.type) &&
+        DROPPABLE_SERVER_TOOL_TYPE.test(tool.type) &&
         tool.input_schema === undefined &&
         typeof tool.name === "string" &&
         VALID_TOOL_NAME.test(tool.name) &&
@@ -231,9 +317,13 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
         dropped.add(tool.name)
         continue
       }
+      if (isRecord(tool) && isRecord(tool.input_schema)) {
+        const rep = backfillArrayItems(tool.input_schema, 0)
+        if (rep.changed) { kept.push({ ...tool, input_schema: rep.value }); schemaDefaults = true; continue }
+      }
       kept.push(tool)
     }
-    if (dropped.size) {
+    if (dropped.size || schemaDefaults) {
       next.tools = kept
       const keptNames = new Set(kept.filter(isRecord).map(t => t.name).filter((n): n is string => typeof n === "string"))
       if (isRecord(value.tool_choice)) {
@@ -330,6 +420,13 @@ function applyAgEffortAndBudget(request: AgRequest, availableModels?: readonly s
         return request
       }
     }
+    // A bare family slug (claude-opus-5-5) plus effort selects the account's matching
+    // variant when it exists; a suffixed slug is not rewritten (mismatch still throws).
+    if (!gemini && availableModels?.includes(`${request.model}-${effort}`)) {
+      request.model = `${request.model}-${effort}`
+      request.output_config = { ...request.output_config, effort }
+      return request
+    }
     if (!request.model.endsWith("-" + effort)) {
       throw new AntigravityError("This agy model does not support the requested effort override; select the matching low/medium/high/xhigh model slug from /v1/models")
     }
@@ -359,7 +456,7 @@ export async function resolveAgRequest(
   const inputEffort = isRecord(value) && isRecord(value.output_config) ? value.output_config.effort : undefined
   const budgetAdapted = request.thinking?.type === "enabled"
   const gemini = parseGeminiModel(inputModel)
-  const needsDiscovery = gemini && (budgetAdapted || (!gemini.suffix && request.output_config?.effort !== undefined))
+  const needsDiscovery = (gemini && (budgetAdapted || !gemini.suffix && request.output_config?.effort !== undefined)) || (request.output_config?.effort !== undefined && !/-(low|medium|high|xhigh)$/.test(inputModel))
   applyAgEffortAndBudget(request, needsDiscovery ? await discoverModels() : undefined)
   return { ...result, budgetAdapted, effortAdapted: request.model !== inputModel || request.output_config?.effort !== inputEffort }
 }

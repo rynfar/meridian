@@ -175,6 +175,53 @@ describe("Antigravity effort and thinking budget mapping", () => {
       async () => { throw new Error("probe failed") },
     )).rejects.toThrow("probe failed")
 
+    // Bare non-Gemini family slugs discover variants asynchronously; suffixed slugs skip
+    // discovery and reject conflicting effort instead of rewriting the slug.
+    let bareProbes = 0
+    const discoverClaude = async () => { bareProbes++; return ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"] }
+    const bareMatched = await resolveAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      false,
+      discoverClaude,
+    )
+    expect(bareProbes).toBe(1)
+    expect(bareMatched.request.model).toBe("claude-opus-5-5-medium")
+    expect(bareMatched.request.output_config?.effort).toBe("medium")
+    expect(bareMatched.effortAdapted).toBe(true)
+
+    const bareClamped = await resolveAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "xhigh" } },
+      false,
+      discoverClaude,
+    )
+    expect(bareProbes).toBe(2)
+    expect(bareClamped.request.model).toBe("claude-opus-5-5-high")
+    expect(bareClamped.request.output_config?.effort).toBe("high")
+    expect(bareClamped.effortAdapted).toBe(true)
+
+    await expect(resolveAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      false,
+      async () => { bareProbes++; return ["claude-opus-5-5-high"] },
+    )).rejects.toThrow("model slug")
+    expect(bareProbes).toBe(3)
+
+    let suffixedProbes = 0
+    const discoverNever = async () => { suffixedProbes++; return ["claude-opus-5-5-low", "claude-opus-5-5-high"] }
+    await expect(resolveAgRequest(
+      { ...base(), model: "claude-opus-5-5-low", output_config: { effort: "high" } },
+      false,
+      discoverNever,
+    )).rejects.toThrow("model slug")
+    const suffixedMatched = await resolveAgRequest(
+      { ...base(), model: "claude-opus-5-5-high", output_config: { effort: "high" } },
+      false,
+      discoverNever,
+    )
+    expect(suffixedProbes).toBe(0)
+    expect(suffixedMatched.request.model).toBe("claude-opus-5-5-high")
+    expect(suffixedMatched.effortAdapted).toBe(false)
+
     const executable = fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url))
     const defaultRuntime = new AntigravityRuntime({ executable, reuseConversations: false, turnTimeoutMs: 10000 })
     const defaultServer = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, defaultRuntime)
@@ -211,6 +258,21 @@ describe("Antigravity effort and thinking budget mapping", () => {
       { ...base(), model: "claude-sonnet-low", output_config: { effort: "high" } },
       true,
       ["claude-sonnet-low", "claude-sonnet-high"],
+    )).toThrow("model slug")
+
+    // A bare family slug plus effort resolves to the account's matching variant.
+    const resolved = parseAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      true,
+      ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"],
+    )
+    expect(resolved.model).toBe("claude-opus-5-5-medium")
+    expect(resolved.output_config?.effort).toBe("medium")
+    // With no matching variant on the account the request still fails explicitly.
+    expect(() => parseAgRequest(
+      { ...base(), model: "claude-opus-5-5", output_config: { effort: "medium" } },
+      true,
+      ["claude-opus-5-5-high"],
     )).toThrow("model slug")
 
     expect(() => parseAgRequest(

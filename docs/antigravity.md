@@ -274,9 +274,12 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   `-low`/`-medium`/`-high`/`-xhigh` suffix on a Gemini model slug remains
   authoritative over `output_config.effort`, while unsuffixed Gemini models
   select the closest discovered effort variant. Adaptive thinking is accepted,
-  but no private reasoning transcript is synthesized. Google-hosted Claude does
-  not support this effort override: select its account model as advertised, with
-  client thinking controls off. Gemini effort variants can always be selected as
+  but no private reasoning transcript is synthesized. On Google-hosted Claude,
+  a suffixed slug is not rewritten (a conflicting `output_config.effort` is
+  rejected with 400), while a bare family slug (for example
+  `claude-opus-5-5`) plus effort selects the matching discovered variant when the
+  account offers it (with `xhigh`/`max` clamped to `high`); keep client thinking
+  controls off. Gemini effort variants can always be selected as
   separate model slugs.
 - `max_tokens` is included as a prompt instruction; the CLI does not expose a
   native hard output-token cap. Health reports this as `advisory`.
