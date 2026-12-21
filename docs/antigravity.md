@@ -739,7 +739,7 @@ UTF-8 code points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic,
 Armenian, Hebrew, Arabic, etc.) at `0.75` tokens/char (`0.375` per byte), and
 3+/4-byte UTF-8 code points (CJK, emoji, etc.) at `1` token per UTF-8 byte,
 avoiding the former 2-token/char overestimate on Cyrillic while keeping a
-conservative upper bound for dense CJK/emoji and Arabic/Hebrew steps. With the
+conservative allowance for dense CJK/emoji and an empirical safety margin across the measured Arabic/Hebrew prose samples (the estimate is not a strict upper bound for arbitrary input). With the
 default settings, a CJK-only input
 around 54 KB may still need splitting even though it fit the older byte guard.
 The 52,000-token step estimate leaves a margin below the observed
