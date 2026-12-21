@@ -2,7 +2,14 @@
 
 Claude is the default backend. Set `MERIDIAN_BACKEND=antigravity` to select the
 official agy CLI backend; its permissions, models and environment variables are
-documented in the [Antigravity guide](antigravity.md). Claude SDK settings below
+documented in the [Antigravity guide](antigravity.md). In particular,
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly disables both opt-in chunked history
+and multi-step request splitting (leaving it unset keeps single-input cold trim
+with lossless splitting only when a newest turn, contract, or delta cannot fit
+one input), and Antigravity's token estimator charges ASCII at `bytes / 4`,
+2-byte UTF-8 code points (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic,
+Hebrew, Latin Extended) at `0.75` tokens/char, and 3+/4-byte UTF-8 bytes at
+`1` token/byte. Claude SDK settings below
 do not automatically apply to Antigravity.
 
 [← Back to README](../README.md)
@@ -66,6 +73,13 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_PRICING_CONFIG` | `CLAUDE_PROXY_PRICING_CONFIG` | `~/.config/meridian/model-pricing.json` | Path to the model pricing overrides file used by cost estimation |
 | `MERIDIAN_PROFILES` | — | unset | JSON array of profile configs (overrides disk discovery). See [Multi-Profile Support](profiles.md). |
 | `MERIDIAN_DEFER_TOOL_THRESHOLD` | — | `15` | Number of tools before non-core tools are deferred via ToolSearch. A client that marks any tool `defer_loading: true` manages deferral itself and is never auto-deferred. Set to `0` to disable. |
+| `MERIDIAN_MAX_TOOL_RESULT_PCT` | — | unset (off) | **Opt-in.** Largest client tool result passed to the model, as a percentage of the model's context window (tokens estimated at 2 bytes each: e.g. `5` sets 100 KB on a 1M window, 20 KB on 200k). Counts text, non-text/media blocks, and emitted notices. `0` disables. See [Oversized tool results](#oversized-tool-results). |
+| `MERIDIAN_MAX_TURN_RESULTS_PCT` | — | unset (off) | **Opt-in.** Same, as a strict per-turn byte cap across all results and notices in one turn (applied independently per turn so fresh replays match live history). `0` disables. |
+| `MERIDIAN_MAX_TOOL_RESULT_BYTES` | — | unset | **Opt-in.** Absolute per-result limit in bytes; overrides `MERIDIAN_MAX_TOOL_RESULT_PCT`. `0` disables. |
+| `MERIDIAN_TOOL_RESULT_NOTE` | — | unset (off) | Set to `1` (or `true`) to also prepend a one-line `[meridian] Withheld …` note into the first real assistant text block for live-turn cuts. Disabled by default; out-of-band `x-meridian-tool-results-withheld*` headers are always emitted instead. |
+| `MERIDIAN_NO_TOOL_RESULT_NOTE` | — | unset | Set to `1` (or `true`) as a kill-switch to suppress `[meridian] Withheld …` notes even if `MERIDIAN_TOOL_RESULT_NOTE=1` is set. Out-of-band headers, model notices, and logs stay. |
+| `MERIDIAN_COMPACTION_NOTE` | — | unset (off) | **Opt-in.** Set to `1` (or `true`) to include a `[meridian] Claude Code compacted …` note in assistant prose when Claude Code compacts the session's context during that request — see [Compaction notice](#compaction-notice). Disabled by default; logs and non-stream `x-meridian-context-compacted*` headers stay always on. |
+| `MERIDIAN_NO_COMPACTION_NOTE` | — | unset | Set to `1` (or `true`) as a kill-switch to suppress `[meridian] Claude Code compacted …` notes even if `MERIDIAN_COMPACTION_NOTE=1` is set. Non-stream headers and logs stay. |
 | `MERIDIAN_TELEMETRY_PERSIST` | `CLAUDE_PROXY_TELEMETRY_PERSIST` | unset | Enable SQLite telemetry persistence. Data survives proxy restarts. |
 | `MERIDIAN_TELEMETRY_DB` | `CLAUDE_PROXY_TELEMETRY_DB` | `~/.config/meridian/telemetry.db` | SQLite database path (when persistence is enabled) |
 | `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `7` | Days to retain telemetry data before cleanup |
@@ -388,6 +402,8 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `GET /profiles/login/status` | Poll a started login: `waiting`, `completed` or `failed` |
 | `POST /profiles/login/complete` | Finish that login with the code the user pasted back |
 | `GET /callback` | Anthropic's OAuth redirect target. **Not** behind `MERIDIAN_API_KEY` — the redirect carries no key; acts only on a single-use `state` minted by `/profiles/login/start` |
+| `GET /login`, `POST /login` | Admin browser sign-in when `MERIDIAN_API_KEY` is set: verifies the key once on a same-origin `POST` and issues an opaque revocable `meridian_session` cookie (admin UI routes only, never `/v1/messages` or `/antigravity/*`), redirecting to `next` (same-origin paths only); see [Signing in from a browser](#signing-in-from-a-browser) |
+| `POST /logout` | Revokes the active server-side admin session and clears the session cookie (same-origin `POST`) |
 | `POST /profiles/add/start` | Begin creating a new profile — validates the name and returns the authorize URL (see [Adding from the web UI](profiles.md#from-the-web-ui-add-a-profile)) |
 | `POST /profiles/add/complete` | Finish that creation — writes the profile only once Anthropic returns credentials |
 | `GET /v1/usage/quota` | Usage windows for the active profile (JSON) |
@@ -1271,6 +1287,20 @@ extension) is not checked after a stop yet. Its next message resumes the
 session as it always has, so a client that kept the partial output (OpenCode)
 is answered without it.
 
+### Prompt-cache lifetime per request
+
+A batch client that can reuse its prompt cache within five minutes can opt
+into the cheaper five-minute write tier on a Claude subscription. Send
+`x-meridian-cache-ttl: 5m` with a Claude request to `/v1/messages`,
+`/v1/chat/completions`, or `/v1/responses`. Claude Code clients can set
+`ANTHROPIC_CUSTOM_HEADERS="x-meridian-cache-ttl: 5m"`.
+
+Meridian sets `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code
+subprocess. The value is case-insensitive and surrounding whitespace is
+ignored. Omit the header or leave it blank to keep the CLI default. Other
+values receive `400 invalid_request_error`. Existing cache entries keep
+their original lifetime.
+
 ### Prompt-cache keepalive
 
 Off by default. When a session sits idle long enough for its prompt cache to
@@ -1434,9 +1464,37 @@ MERIDIAN_API_KEY=your-secret-key meridian
 ```
 
 When set:
-- All API routes (`/v1/messages`, `/v1/chat/completions`, etc.) and admin routes (`/telemetry`, `/metrics`, `/profiles`) require a matching key
+- All API routes (`/v1/messages`, `/v1/chat/completions`, `/metrics`, etc.) require a matching `x-api-key` or `Authorization: Bearer` header
+- Admin pages and their backing admin API routes (`/profiles`, `/settings`, `/telemetry`, `/plugins`, `/providers`, `/build-status`) accept either the key header or a browser session cookie
 - `/` and `/health` remain open (monitoring tools need unauthenticated health checks)
-- Keys are accepted via `x-api-key` header or `Authorization: Bearer` header
+- API keys are accepted via `x-api-key` header or `Authorization: Bearer` header
+- Browsers sign in once at `/login` (see below) and carry an admin-only session cookie
+
+### Signing in from a browser
+
+A browser opening `/profiles`, `/settings`, `/telemetry`, `/plugins` or `/providers`
+has no header to put the key in, so a navigation to a gated admin page (a `GET`
+asking for HTML with no key header) is redirected to `/login` and back again
+after the key is accepted. `GET /login` and `POST /login` are open: the one place
+a browser can present the key is before it has a session. `POST /logout` revokes
+that session on the server and clears the cookie.
+
+The cookie (`meridian_session`, `HttpOnly`, `SameSite=Strict`, 30-day server TTL,
+`Secure` when served over HTTPS directly or behind a TLS-terminating proxy that
+preserves the public `Host` header — forwarding headers are never trusted) carries
+an opaque random session token, never the API key. Sessions are stored hashed in
+memory per server process (bounded to 256 active sessions): `/logout`, key rotation,
+expiry, and proxy restarts invalidate prior cookies immediately, and cookies
+authorize only the admin UI routes (never `/v1/messages`, `/v1/models`, `/v1/sessions/*`,
+`/metrics`, `/drain`, or `/antigravity/*`). All cookie-authenticated mutations plus
+`POST /login` and `POST /logout` enforce strict same-origin checks (`403` otherwise).
+A request carrying a key header is judged by that header alone; a wrong header is
+not rescued by a valid cookie. Scripts and API clients continue to receive `401` JSON.
+
+**Transport note:** Put Meridian behind TLS (such as a reverse proxy preserving `Host`)
+whenever exposed beyond loopback or a private encrypted overlay: on plain HTTP,
+the cookie cannot be marked `Secure`, and both the submitted key and session cookie
+cross the wire in cleartext.
 
 Clients just set their `ANTHROPIC_API_KEY` to the shared secret — since most tools already send this header, no workflow changes are needed:
 
@@ -1692,6 +1750,7 @@ Every adapter Meridian can route to appears on that page — the list is derived
 | **Auto-Dream** | on / off | Background memory consolidation between sessions |
 | **Thinking** | disabled / adaptive / enabled | Extended thinking mode for complex reasoning |
 | **Thinking Passthrough** | on / off | Forward thinking blocks to the client for display |
+| **Default Effort** | none / low / medium / high / xhigh / max | Reasoning effort applied when the request carries none Claude accepts (`zed` defaults to `high`: Zed's `openai_compatible` provider sends `"none"`, which is dropped). A request that sends a valid effort keeps it |
 | **Shared Memory** | on / off | Share memory directory with Claude Code (`~/.claude`) instead of isolated storage |
 | **WebFetch Preflight** | on / off | Check each WebFetch hostname against the Anthropic blocklist before fetching (default on, `cherry` only — see below) |
 | **claude.ai Connectors** | on / off | Load the MCP connectors attached to your claude.ai account (default off) |
@@ -1826,6 +1885,20 @@ A lifted budget still stops at the tool boundary. Deferred tools and an advisor 
 > safe precisely because nothing had reached the client yet. An explicit
 > `MERIDIAN_PASSTHROUGH_MAX_TURNS` suppresses the reissue too: the budget is
 > then the operator's, and a second identical attempt would only spend a turn.
+
+### Oversized tool results
+
+A client that runs its own tools sends every result back verbatim, and some tools have no ceiling of their own: Zed's `grep` paginates by match count, not size, so a few matches on a file with multi-megabyte lines come back as one multi-megabyte result. Observed live: a 3.8 MB `grep` result landed on a 176k-token thread and every retry failed with `Prompt is too long`, because the client resends its history on each turn — the replay budget can drop earlier history, but never the live turn that carries the result.
+
+Tool-result limits are **opt-in and disabled by default** (unset leaves all client results unchanged). When configured via `MERIDIAN_MAX_TOOL_RESULT_PCT` (e.g. `5` -> 100 KB on a 1M window, 20 KB on 200k at 2 bytes/token), `MERIDIAN_MAX_TURN_RESULTS_PCT` (e.g. `20` for a turn total), or `MERIDIAN_MAX_TOOL_RESULT_BYTES` (absolute per-result bytes, overriding `MERIDIAN_MAX_TOOL_RESULT_PCT`; `0` in any disables), Meridian bounds each client `tool_result` before it reaches the model on both resumed continuations and fresh replays. Size accounting counts text, non-text/media blocks (such as images), and emitted notices, and replaces the entire withheld `tool_result.content` with a UTF-8/code-point-safe `[Tool result withheld by the proxy]` `is_error` notice bounded within the remaining allowance (including a sample of at most 2 KB when budget permits). Every turn is bounded independently so a fresh replay reproduces live cuts without withholding later turns; the model treats the call as failed and narrows it while the client retains its full original output.
+
+Every cut is logged as `tool_result_withheld` in `/telemetry/logs` and `session.tool_result_withheld` in structured logs, and responses carry out-of-band `x-meridian-tool-results-withheld`, `x-meridian-tool-results-withheld-live`, and `x-meridian-tool-results-withheld-tools` headers on `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` without altering assistant prose. Set `MERIDIAN_TOOL_RESULT_NOTE=1` to also prepend a one-line `[meridian] Withheld …` note into the first real assistant text block of a live-cut turn; structured output, auxiliary/keyless one-shots (such as Zed title requests), tool-only turns, empty/silent turns, and `MERIDIAN_NO_TOOL_RESULT_NOTE=1` always suppress the inline note.
+
+### Compaction notice
+
+Claude Code compacts a session's context automatically once it grows past its auto-compact threshold (or manually on `/compact`), and the SDK reports it as a `system` message with subtype `compact_boundary`. Meridian always logs every compaction (`context_compacted` in `/telemetry/logs` and `session.context_compacted` in structured logs) and sets out-of-band `x-meridian-context-compacted` and `x-meridian-context-compacted-trigger` headers on non-stream `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` JSON responses without altering assistant prose by default (SSE HTTP headers flush before mid-turn compaction arrives).
+
+Set `MERIDIAN_COMPACTION_NOTE=1` to also surface a `[meridian] Claude Code compacted this conversation's context …` note with the trigger and token counts (prepended into the first real text delta/block, appended cleanly once no block is open when trailing on a pure-prose stream, or returned as the turn's answer on a manual `/compact` compaction-only turn). Structured outputs, auxiliary/keyless one-shots (such as Zed title/summary calls), tool-only turns, and `MERIDIAN_NO_COMPACTION_NOTE=1` always suppress the inline note. Failed (`result.is_error`) and refused (`stop_reason: "refusal"`) turns suppress compaction notes completely on non-stream and unstreamed responses and suppress any unemitted, compaction-only, or trailing notes on live streams (notes already flushed ahead of streamed text cannot be retracted later in the same stream).
 
 ### Silent turns
 

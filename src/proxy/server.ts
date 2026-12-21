@@ -1,4 +1,5 @@
 import { mapStoreMutation } from "./session/storeMutationResult"
+import { effectiveClientTools } from "./toolChanges"
 import { providerPageHtml } from '../telemetry/providerPage'
 import { providerOverview, isProviderFilter } from '../telemetry/providerView'
 import { PAGE_LAYOUTS, isPageLayout, resolvePageLayout, withSavedLayout } from '../telemetry/pageLayout'
@@ -44,6 +45,7 @@ import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } 
 import {
   CacheKeepaliveScheduler,
   cacheKeepaliveAccountBlock,
+  PROMPT_CACHE_TTL_MS,
   classifyCacheTier,
   resolveCacheKeepaliveMode,
   resolveCacheKeepaliveMaxBeats,
@@ -65,7 +67,7 @@ import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
-import { isSameOriginRequest } from "../sameOrigin"
+import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
 import { DEFAULT_PROXY_CONFIG, resolveBackendConfig } from "./types"
@@ -94,7 +96,32 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import { contextWindowFor, replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import {
+  capClientToolResults,
+  formatBytes,
+  formatWithheldHeaders,
+  formatWithheldNote,
+  isToolResultLimitsActive,
+  isToolResultNoteEnabled,
+  priorSameTurnPrefix,
+  resolveToolResultLimits,
+  TOOL_RESULTS_WITHHELD_HEADER,
+  TOOL_RESULTS_WITHHELD_LIVE_HEADER,
+  TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
+  type ToolResultCut,
+  type ToolResultLimits,
+} from "./toolResultLimits"
+import {
+  COMPACTION_HEADER,
+  COMPACTION_TRIGGER_HEADER,
+  describeCompaction,
+  extractCompaction,
+  formatCompactionHeaders,
+  formatCompactionNote,
+  isCompactionNoteEnabled,
+  type Compaction,
+} from "./compactionNote"
 import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
@@ -107,7 +134,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -134,7 +161,7 @@ import {
   DESIGN_UPSTREAM_ORIGIN,
 } from "./design"
 import { checkPluginConfigured, isPluginlessOpenCodeRequest, notePluginlessOpenCodeRequest } from "./setup"
-import { checkPiExtensionConfigured, notePluginlessPiRequest } from "./piSetup"
+import { checkPiExtensionConfigured, noteMissingPiScrubRequest, notePluginlessPiRequest } from "./piSetup"
 import { describeBuildDrift } from "./buildInfo"
 import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
@@ -148,13 +175,26 @@ import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
+import { extractZedSessionId, isZedUserAgent, ZED_SESSION_HEADER } from "./adapters/zed"
 import { isClaudeCodeClient } from "./adapters/claudecode"
 import { openAiAdapter, deriveToolLoopSessionId, SYNTHESIZED_SESSION_HEADER } from "./adapters/openai"
 import { translateResponsesToAnthropic, translateAnthropicToResponses, createResponsesSseTranslator, reasoningRequested, buildResponsesToolAliases, resolveCodexThreadIdentity, type ResponsesRequest, type AnthropicSseEvent as ResponsesAnthropicSseEvent } from "./openaiResponses"
 import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, layoutReplayBlocks, type ReplayPart } from "./replay"
 import { unstreamedAssistantBlockFrames } from "./unstreamedAssistant"
 import { extractAdvisorModel, extractSystemText, getLastUserMessage, stripAdvisorTools, stripNonStandardStreamFields, MULTIMODAL_TYPES, buildToolUseIndex, frameReplayTurns } from "./messages"
-import { requireAuth, authEnabled } from "./auth"
+import {
+  requireAuth,
+  authEnabled,
+  keyMatches,
+  loginCookieOptions,
+  logoutCookieOptions,
+  LOGIN_COOKIE,
+  createAdminSessionStore,
+  createAdminAuthMiddleware,
+  hasValidAdminAuth,
+  safeNextPath,
+} from "./auth"
+import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
 import { rootSessionIdOf } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
@@ -181,6 +221,7 @@ import { inspectExecutionHistory } from "./executionHistory"
 import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
+import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
 import { authKeepaliveTargets, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, type ResolvedProfile } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
@@ -477,6 +518,8 @@ interface CacheKeepaliveRegistration {
 interface PriorityAttemptExposure {
   committed: boolean
   reason?: string
+  /** Explicit local validation refusal before this hop reaches the SDK. */
+  rejectedBeforeSdk?: boolean
 }
 
 interface HandleMessagesOptions {
@@ -666,7 +709,17 @@ function buildFreshPrompt(
   renderToolName?: (name: string) => string,
   budget?: number,
   attempt = "fallback",
+  toolResultLimits?: ToolResultLimits,
 ): string | AsyncIterable<any> {
+  if (toolResultLimits && isToolResultLimitsActive(toolResultLimits)) {
+    // Bound client tool results before the replay budget estimates them: a
+    // result the model will never see must not drop history to make room.
+    const capped = capClientToolResults(messages, toolResultLimits, buildToolUseIndex(messages))
+    messages = capped.messages
+    for (const cut of capped.cuts) {
+      claudeLog("session.tool_result_withheld", { ...cut, windowTokens: toolResultLimits.windowTokens, attempt })
+    }
+  }
   if (budget !== undefined) {
     const trimmed = trimReplayHistory(messages, budget)
     messages = trimmed.messages
@@ -722,6 +775,48 @@ function buildFreshPrompt(
       return { role: m.role, text: flattenUserContent(m.content, sanitizeOpts, toolIndex, renderToolName) }
     })
   )
+}
+
+/** Log every client tool result the proxy replaced while building a prompt. */
+function logToolResultCuts(cuts: readonly ToolResultCut[], limits: ToolResultLimits, requestId: string): void {
+  for (const cut of cuts) {
+    const scope = cut.reason === "result" ? "per-result" : "per-turn"
+    const message = `${requestId} tool_result_withheld: ${cut.tool} result of ${formatBytes(cut.originalBytes)} exceeds the ${scope} limit of ${formatBytes(cut.limitBytes)} (${limits.windowTokens.toLocaleString("en-US")}-token window)`
+    plog(`[PROXY] ${message}`)
+    diagnosticLog.log({ level: "warn", category: "token", message, requestId })
+    claudeLog("session.tool_result_withheld", { ...cut, windowTokens: limits.windowTokens, attempt: "primary" })
+  }
+}
+
+function copyHeaders(from: Headers, names: readonly string[]): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const name of names) {
+    const value = from.get(name)
+    if (value !== null) headers[name] = value
+  }
+  return headers
+}
+
+function copyWithheldHeaders(from: Headers): Record<string, string> {
+  return copyHeaders(from, [
+    TOOL_RESULTS_WITHHELD_HEADER,
+    TOOL_RESULTS_WITHHELD_LIVE_HEADER,
+    TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
+  ])
+}
+
+function copyCompactionHeaders(from: Headers): Record<string, string> {
+  return copyHeaders(from, [
+    COMPACTION_HEADER,
+    COMPACTION_TRIGGER_HEADER,
+  ])
+}
+
+/** Log a compaction Claude Code ran inside this request's session. */
+function logCompaction(compaction: Compaction, requestId: string): void {
+  const message = `${requestId} ${describeCompaction(compaction)}`
+  plog(`[PROXY] ${message}`)
+  diagnosticLog.log({ level: "info", category: "token", message, requestId })
 }
 
 function logLateIdleDeadline(mode: string): (late: LateIdleDeadline) => void {
@@ -1183,6 +1278,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // exempted by a per-instance token rather than a fixed header name, so the
   // exemption can never be claimed from the wire.
   const internalHopToken = randomUUID()
+  const packedChatHeader = "x-meridian-packed-chat"
+  const suppressProxyNotesHeader = "x-meridian-suppress-proxy-notes"
   /** Which error envelope a public route speaks. */
   type ErrorShape = "anthropic" | "openai"
   const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
@@ -1628,25 +1725,37 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // forgot to gate it" mistake (issue #477 was the catalyst — `/settings/*`
   // was registered without going through requireAuth, so unauthenticated
   // callers could mutate adapter SDK feature config via PATCH).
+  const adminSessions = createAdminSessionStore()
+  const requireAdminPageAuth = createAdminAuthMiddleware(adminSessions, { redirectHtml: true })
+  const requireAdminApiAuth = createAdminAuthMiddleware(adminSessions, { redirectHtml: false })
+
   app.use("/v1/usage/quota/reset", async (c, next) => {
     c.header("Cache-Control", "no-store")
     await next()
   })
-  app.use("/v1/*", requireAuth)
+  app.use("/v1/*", (c, next) => {
+    if (
+      (c.req.method === "GET" && c.req.path === "/v1/usage/quota/all") ||
+      (c.req.method === "POST" && c.req.path === "/v1/usage/quota/reset")
+    ) {
+      return requireAdminApiAuth(c, next)
+    }
+    return requireAuth(c, next)
+  })
   app.use("/messages", requireAuth)
-  app.use("/telemetry/*", requireAuth)
-  app.use("/telemetry", requireAuth)
+  app.use("/telemetry/*", requireAdminPageAuth)
+  app.use("/telemetry", requireAdminPageAuth)
   app.use("/metrics", requireAuth)
-  app.use("/build-status", requireAuth)
-  app.use("/profiles/*", requireAuth)
-  app.use("/profiles", requireAuth)
-  app.use("/plugins/*", requireAuth)
-  app.use("/plugins", requireAuth)
-  app.use("/settings/*", requireAuth)
-  app.use("/settings", requireAuth)
+  app.use("/build-status", requireAdminApiAuth)
+  app.use("/profiles/*", requireAdminPageAuth)
+  app.use("/profiles", requireAdminPageAuth)
+  app.use("/plugins/*", requireAdminPageAuth)
+  app.use("/plugins", requireAdminPageAuth)
+  app.use("/settings/*", requireAdminPageAuth)
+  app.use("/settings", requireAdminPageAuth)
   app.use("/design-login", requireAuth)
-  app.use("/providers", requireAuth)
-  app.use("/providers/*", requireAuth)
+  app.use("/providers", requireAdminPageAuth)
+  app.use("/providers/*", requireAdminPageAuth)
   app.use("/antigravity/*", requireAuth)
   app.use("/drain", requireAuth)
   app.use("/upstream-reachability", async (c, next) => {
@@ -2199,6 +2308,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ? start
               : await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken, requestAbort, activeExposure)
             lastInner = inner
+            if (attemptOwnerToken && exposure.rejectedBeforeSdk && !isCancelled() && !(await settle("release"))) {
+              await enqueue(unavailableFrame())
+              return
+            }
             const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled })
             if (verdict.kind === "suppressed") {
               // Cancel BEFORE joining cleanup, then read the final exposure
@@ -2404,6 +2517,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     for (const [attempt, candidate] of options.candidateIds.entries()) {
       if (sharedQuota.has(candidate)) continue
       const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken)
+      const requestSignal = options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+      if (attemptOwnerToken && exposure.rejectedBeforeSdk && !requestSignal.aborted) {
+        if (!(await settleAttempt("release"))) return unavailableAttemptResponse()
+        return inner
+      }
       // A non-SSE answer is decided here and keeps its HTTP status. Once an
       // account streams, headers go out and the remaining candidates are
       // tried inside the stream.
@@ -2511,6 +2629,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
     }
     return c.html(withSavedLayout(landingHtml))
+  })
+
+  // Browser sign-in for the admin pages when MERIDIAN_API_KEY is set. API
+  // clients present the key in a header; a browser opening /profiles has no
+  // header to put it in, so requireAdminPageAuth sends HTML navigations here.
+  // The key is verified once and exchanged for an opaque, server-side
+  // revocable admin cookie (never accepted on /v1/* inference or /antigravity/*).
+  app.get("/login", async (c) => {
+    c.header("Cache-Control", "no-store")
+    const next = safeNextPath(c.req.query("next"))
+    if (!authEnabled() || hasValidAdminAuth(c.req.raw.headers, adminSessions)) return c.redirect(next, 302)
+    const { renderLoginPage } = await import("../telemetry/loginPage")
+    return c.html(renderLoginPage({ next }))
+  })
+  app.post("/login", async (c) => {
+    c.header("Cache-Control", "no-store")
+    if (authEnabled() && !isSameOriginCookieWrite(c.req.raw)) {
+      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-in requires a same-origin request" } }, 403)
+    }
+    let form: Record<string, unknown> = {}
+    try {
+      form = await c.req.parseBody()
+    } catch {
+      // Unparseable bodies are treated as missing credentials.
+      form = {}
+    }
+    const next = safeNextPath(form.next)
+    if (!authEnabled()) return c.redirect(next, 302)
+    const key = typeof form.key === "string" ? form.key : ""
+    if (!keyMatches(key)) {
+      const { renderLoginPage } = await import("../telemetry/loginPage")
+      return c.html(renderLoginPage({ next, error: "That key was not accepted." }), 401)
+    }
+    const token = adminSessions.issue(key)
+    setCookie(c, LOGIN_COOKIE, token, loginCookieOptions(isSecureCookieRequest(c.req.raw)))
+    return c.redirect(next, 302)
+  })
+  app.post("/logout", (c) => {
+    c.header("Cache-Control", "no-store")
+    if (!isSameOriginCookieWrite(c.req.raw)) {
+      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-out requires a same-origin request" } }, 403)
+    }
+    adminSessions.revoke(c.req.header("cookie"))
+    deleteCookie(c, LOGIN_COOKIE, logoutCookieOptions(isSecureCookieRequest(c.req.raw)))
+    return c.redirect("/login", 302)
   })
 
   const handleMessages = async (
@@ -2842,6 +3005,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (unknownPin !== undefined) {
           claudeLog("profile.pin_unknown", { requestId: requestMeta.requestId, profile: unknownPin })
           return unknownProfileResponse(unknownPin)
+        }
+        const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
+        if (!cacheTtl.ok) {
+          claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
+          return invalidCacheTtlResponse()
         }
         const body = options.body
         // #874: `max_tokens` is required on /v1/messages and is a hard cap on
@@ -3276,13 +3444,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // (layoutReplayBlocks). The API rejects a longer-lived breakpoint
         // after a shorter one, and the CLI may choose 1h for its own, so pin
         // the CLI to 5 minutes for these requests. The pin is decided before
-        // the lineage and also covers an auxiliary fork: the fork still reads
-        // the conversation's cache (TTL is not part of a cache hit), and the
-        // tail only it writes, which no later turn of the conversation reads,
-        // is written at the cheaper 5-minute rate.
-        const envOverrides = requestMeta.auxiliaryRequest
-          ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" }
+        // the lineage and also covers an auxiliary fork: a fork over a warm
+        // conversation reads its cache, and the tail only it writes, which no
+        // later turn of the conversation reads, is written at the cheaper
+        // 5-minute rate. A fork over a cold conversation drops it (forkCold
+        // below). Other requests may also opt in to the same pin with
+        // x-meridian-cache-ttl.
+        const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
+        const requestEnvOverrides = cacheTtlEnv
+          ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
+        // A cold side-call fork resumes without the 5-minute pin (forkCold).
+        let envOverrides = requestEnvOverrides
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
         // clientWorkingDirectory = the client's local path (may not exist here);
         // used for per-project fingerprint bucketing and a system-prompt hint.
@@ -3553,6 +3726,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
 
 
+        // NOTE: Zed-specific. Its OpenAI provider emits "none" when the
+        // person switches thinking off in the agent panel.
+        if (adapterBase === "zed" && body.reasoning_effort === "none") {
+          thinking = { type: "disabled" }
+          effort = undefined
+        }
+        if (!effort && thinking?.type !== "disabled" && sdkFeatures.defaultEffort) {
+          effort = normalizeEffort(sdkFeatures.defaultEffort)
+          if (effort) plog(`[PROXY] ${requestMeta.requestId} effort=${effort} applied from per-adapter default`)
+        }
         // Resolve thinking against the per-adapter setting.
         //
         // An *explicitly* configured "disabled" is authoritative: it overrides
@@ -3589,6 +3772,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
         const thinkingCompatibilityError = haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
         if (thinkingCompatibilityError) {
+          if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
           return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingCompatibilityError } }, 400)
         }
         const requestedDisplay = thinking && thinking.type !== "disabled" ? thinking.display : undefined
@@ -3620,10 +3804,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           sessionId: agentSessionId,
         })
         const pluginlessPiWarning = notePluginlessPiRequest({
-          adapterName: adapter.baseName ?? adapter.name,
+          adapterName: adapterBase,
           sessionId: agentSessionId,
         })
-        for (const warning of [pluginlessWarning, pluginlessPiWarning]) {
+        const missingPiScrubWarning = adapterBase === "pi"
+          ? noteMissingPiScrubRequest(loadedPlugins.some(plugin => plugin.name === "pi-scrub" && plugin.status === "active"))
+          : undefined
+        for (const warning of [pluginlessWarning, pluginlessPiWarning, missingPiScrubWarning]) {
           if (!warning) continue
           plog(`[PROXY] ${requestMeta.requestId} ${warning}`)
           diagnosticLog.log({
@@ -3723,8 +3910,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // adapter selection untouched.
         const ownsToolLoopWithResume = adapterBase === "claude-code" || isClaudeCodeClient(c)
         const isClientDrivenLoop = !ownsToolLoopWithResume && !agentSessionId && lastIsToolResult
+        const packedChat = c.req.header("x-meridian-internal-hop") === internalHopToken
+          && c.req.header(packedChatHeader) === "1"
         const durableMappingKey = profileSessionId
-          || getConversationFingerprint(lineageMessages, profileScopedCwd)
+          || (packedChat ? undefined : getConversationFingerprint(lineageMessages, profileScopedCwd))
         // NOTE: A headerless Pi tool round must stay independent of the fingerprint's
         // SDK checkpoint: concurrent loops can share its first user message.
         // The refused tool-use ID keys only a one-shot tool-schema grant, so
@@ -3760,6 +3949,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           forkSource: Boolean(requestSource?.startsWith("fork-")),
           isSubagent: isSubagentRequest,
           clientDrivenLoop: isClientDrivenLoop,
+          packedChat,
           hasDurableKey: Boolean(durableMappingKey),
           isAuxiliary: requestMeta.auxiliaryRequest === true,
         })
@@ -3818,26 +4008,98 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const advancedAcrossProcesses = arrivalRevision !== undefined
           ? arrivalRevision !== currentDurableRevision && !waitedOutOwnInterruption(arrivalRevision, interruptedClaim)
           : durableMappingAtTurn.status === "found"
+        // NOTE: agent-specific (claude-code, pi, opencode, passthrough) — trailing system reminder: claude-cli's
+        // mid-conversation-system feature, Oh My Pi upgrading developer-origin notes to a
+        // mid-conversation `system` turn after tool results, and OpenCode 2 sending an instruction
+        // update (a changed AGENTS.md, a date rollover, an MCP or skill catalog change) as a native
+        // `system` update after tool results. LiteLLM tool loops can send the same tail.
+        // Fresh replay already delivers the reminder as user text, so resuming only avoids
+        // rewriting the whole history cache. The opencode adapter is
+        // also the default for unrecognised clients: safety comes from the single echo of the
+        // exact pending tool IDs plus the validated stored history prefix, not from knowing
+        // the client. See allowTrailingSystemReminder.
+        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi"
+          || adapterBase === "opencode" || adapterBase === "passthrough"
+          ? { allowTrailingSystemReminder: true }
+          : undefined
+        // Passthrough mode — resolved early so the concurrent-conflict guards
+        // below can gate on passthrough status. When enabled, ALL tool execution
+        // is forwarded to OpenCode instead of being handled internally.
+        // Adapter can override the global passthrough env var per-agent.
+        // Instance passthrough override (#476) beats the adapter transform's
+        // default, which beats the global env var.
+        // NOTE: Polytoken-specific. Passthrough is MANDATORY for this protocol:
+        // the client owns the tool loop, so an instance passthrough:false or a
+        // global MERIDIAN_PASSTHROUGH=0 would strand every tool call on the
+        // proxy host. The setting is ineffective for polytoken (documented);
+        // every other adapter's precedence is unchanged.
+        const passthrough = adapterBase === "polytoken"
+          ? true
+          : adapter.instancePassthrough !== undefined
+            ? adapter.instancePassthrough
+            : pipelineCtx.passthrough !== undefined
+              ? pipelineCtx.passthrough
+              : envBool("PASSTHROUGH")
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
         // (forksAuxiliaryRequests) has it read the conversation's lineage, to
-        // fork the conversation's session when it adds nothing but user text
-        // to a completed turn (auxiliaryLineage). A legacy mapping without a
-        // transcript locator would need a durable write to attach one first,
-        // so it replays fresh instead.
+        // fork the conversation's session when the request adds nothing but
+        // the turn in flight and a side prompt (auxiliaryLineage). A legacy
+        // mapping without a transcript locator would need a durable write to
+        // attach one first, so it replays fresh instead.
         const auxiliaryFork = independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
           ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
           : undefined
         const forkLineage = auxiliaryFork?.lineage
-        const auxiliaryResume = forkLineage?.type === "continuation"
+        // The fork's SDK delta: what follows the stored session, without the
+        // reply still streaming when the side call started. The indices come
+        // from lineageMessages; a forking adapter keeps them aligned with the
+        // body (see forksAuxiliaryRequests).
+        const forkDelta = forkLineage?.type === "continuation"
+          ? (auxiliaryFork?.inFlight
+            ? [...(body.messages || []).slice(forkLineage.resumeFrom, auxiliaryFork.inFlight.from), ...(body.messages || []).slice(auxiliaryFork.inFlight.to)]
+            : (body.messages || []).slice(forkLineage.resumeFrom))
+          : undefined
+        // Over a pending tool checkpoint the fork resumes at the tool call, as
+        // the conversation's next turn does, so its delta must settle that
+        // batch the way the checkpoint resume below requires.
+        const forkSession = forkLineage?.type === "continuation" ? forkLineage.session : undefined
+        const forkPending = forkSession?.passthroughToolCallIds
+        const forkCheckpoint = forkSession?.passthroughToolCallAssistantUuid
+        const forkHasCheckpoint = Boolean(forkCheckpoint || forkPending?.length)
+        const forkCheckpointDelta = passthrough && forkCheckpoint && forkPending?.length && forkDelta
+          ? coalesceCompleteToolResultContinuation(forkDelta, forkPending, trailingSystemReminderOptions)
+          : undefined
+        // A structured resume sends only user messages, so a system note
+        // before the last message would be lost; a fresh replay keeps it.
+        const forkLosesNote = forkDelta !== undefined && forkDelta.some((m: { content: unknown }) => hasMultimodalContent(m.content))
+          && forkDelta.slice(0, -1).some((m: { role: string }) => m.role === "system")
+        const forkRefusal = forkHasCheckpoint && !forkCheckpointDelta ? "checkpoint-delta"
+          : forkLosesNote ? "structured-system-note"
+          : undefined
+        const auxiliaryResume = forkLineage?.type === "continuation" && !forkRefusal
           && forkLineage.session.currentTranscript?.sessionId === forkLineage.session.claudeSessionId
           ? forkLineage
           : undefined
+        // A fork over a conversation idle past the one-hour cache tier
+        // (durable lastUsedAt: its last published turn; a fork never moves it)
+        // drops the 5-minute pin once it is certain to resume; see proxy-core
+        // SPEC, Per-request cache lifetime.
+        const forkMapping = auxiliaryResume && durableMappingAtTurn.status === "found"
+          && durableMappingAtTurn.session.claudeSessionId === auxiliaryResume.session.claudeSessionId
+          ? durableMappingAtTurn.session
+          : undefined
+        const forkCold = forkMapping !== undefined && Date.now() - forkMapping.lastUsedAt > PROMPT_CACHE_TTL_MS
         // Why a forking adapter's side call replays fresh, for the request log.
         let auxiliaryRefusal: string | undefined = auxiliaryFork && !auxiliaryResume
-          ? auxiliaryFork.refusal ?? "no-transcript-locator"
+          ? auxiliaryFork.refusal ?? forkRefusal ?? "no-transcript-locator"
           : undefined
+        // What a fork had to bridge, for the request log: a pending tool
+        // checkpoint and the reply still in flight.
+        const auxiliaryForkShape = auxiliaryResume
+          ? [forkPending?.length ? "checkpoint" : "", auxiliaryFork?.inFlight ? "in-flight" : "", forkCold ? "cold" : ""].filter(Boolean).join("+")
+          : ""
         let lineageResult: LineageResult = auxiliaryResume
           ?? (isIndependentSession
             ? { type: "diverged", reason: "independent-request" }
@@ -3961,48 +4223,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const durableCheckpointIds = durableMappingAtTurn.status === "found"
           ? durableMappingAtTurn.session.passthroughToolCallIds
           : undefined
-        // NOTE: agent-specific (claude-code, pi, opencode) — trailing system reminder: claude-cli's
-        // mid-conversation-system feature, Oh My Pi upgrading developer-origin notes to a
-        // mid-conversation `system` turn after tool results, and OpenCode 2 sending an instruction
-        // update (a changed AGENTS.md, a date rollover, an MCP or skill catalog change) as a native
-        // `system` update after tool results. Fresh replay already delivers the reminder as user
-        // text, so resuming only avoids rewriting the whole history cache. The opencode adapter is
-        // also the default for unrecognised clients: safety comes from the single echo of the
-        // exact pending tool IDs plus the validated stored history prefix, not from knowing
-        // the client. See allowTrailingSystemReminder.
-        const trailingSystemReminderOptions = adapterBase === "claude-code" || adapterBase === "pi" || adapterBase === "opencode"
-          ? { allowTrailingSystemReminder: true }
-          : undefined
-        // An auxiliary request carries the working session key but must not
-        // continue its pending tool checkpoint.
-        const durableCheckpointContinuation = independentCause !== "auxiliary-request" && durableCheckpointIds?.length
+        // An auxiliary request carries the working session key but never
+        // advances its pending tool checkpoint: a fork over it is unpublished.
+        const durableCheckpointRawDelta = independentCause !== "auxiliary-request" && durableCheckpointIds?.length
           && durableMappingAtTurn.status === "found"
           && matchesStoredLineagePrefix(interruptedResumeProof ?? durableMappingAtTurn.session, lineageMessages)
+          ? (body.messages || []).slice(durableMappingAtTurn.session.messageCount)
+          : undefined
+        const durableCheckpointContinuation = durableCheckpointRawDelta && durableCheckpointIds
           ? coalesceCompleteToolResultContinuation(
-            (body.messages || []).slice(durableMappingAtTurn.session.messageCount),
+            durableCheckpointRawDelta,
             durableCheckpointIds,
             trailingSystemReminderOptions,
           )
           : undefined
         const advancesDurableCheckpoint = Boolean(durableCheckpointContinuation)
-        // Passthrough mode — resolved early so the concurrent-conflict guards
-        // below can gate on passthrough status. When enabled, ALL tool execution
-        // is forwarded to OpenCode instead of being handled internally.
-        // Adapter can override the global passthrough env var per-agent.
-        // Instance passthrough override (#476) beats the adapter transform's
-        // default, which beats the global env var.
-        // NOTE: Polytoken-specific. Passthrough is MANDATORY for this protocol:
-        // the client owns the tool loop, so an instance passthrough:false or a
-        // global MERIDIAN_PASSTHROUGH=0 would strand every tool call on the
-        // proxy host. The setting is ineffective for polytoken (documented);
-        // every other adapter's precedence is unchanged.
-        const passthrough = adapterBase === "polytoken"
-          ? true
-          : adapter.instancePassthrough !== undefined
-            ? adapter.instancePassthrough
-            : pipelineCtx.passthrough !== undefined
-              ? pipelineCtx.passthrough
-              : envBool("PASSTHROUGH")
         if (
           advancesDurableCheckpoint &&
           lineageResult.type !== "continuation" &&
@@ -4179,8 +4414,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const resumeContentFrom = lineageResult.type === "continuation"
           ? lineageResult.resumeContentFrom
           : undefined
-        // For undo: fork the session at the rollback point
-        let undoRollbackUuid = isUndo && lineageResult.type === "undo" ? lineageResult.rollbackUuid : undefined
+        // For undo: fork the session at the rollback point.
+        const toolUndo = passthrough && lineageResult.type === "undo" && !lineageResult.rollbackUuid && !lineageResult.regrouped
+          ? toolResultUndoPlan(body.messages, lineageResult.prefixOverlap, cachedSession?.sdkMessageUuids)
+          : undefined
+        let undoRollbackUuid = lineageResult.type === "undo"
+          ? lineageResult.rollbackUuid ?? toolUndo?.rollbackUuid
+          : undefined
         let sdkUndo = isUndo && Boolean(undoRollbackUuid)
         if (isUndo && !undoRollbackUuid) {
           // Forks remap copied-history UUIDs. Without a valid boundary in the
@@ -4272,7 +4512,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const msgCount = Array.isArray(body.messages) ? body.messages.length : 0
         const toolCount = body.tools?.length ?? 0
         const sdkSnapshot = sdkSemaphore.snapshot
-        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? " auxiliary=fork" : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
+        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? ` auxiliary=fork${auxiliaryForkShape ? `:${auxiliaryForkShape}` : ""}` : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
         plog(`[PROXY] ${requestLogLine} msgs=${msgSummary}`)
         diagnosticLog.session(`${requestLogLine}`, requestMeta.requestId)
 
@@ -4322,16 +4562,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // When resuming, only send new messages the SDK doesn't have.
       const allMessages = body.messages || []
       let messagesToConvert: typeof allMessages
+      let priorTurnPrefix: typeof allMessages | undefined
+      let coalesceCappedDelta: ((capped: typeof allMessages) => typeof allMessages) | undefined
 
-      if (passthroughToolCallAssistantUuid && durableCheckpointContinuation) {
+      const activeToolUndo = isUndo && undoRollbackUuid ? toolUndo : undefined
+      if (activeToolUndo) {
+        messagesToConvert = activeToolUndo.rawDelta
+        coalesceCappedDelta = (capped) =>
+          coalesceCompleteToolResultContinuation(capped, activeToolUndo.expectedIds) ?? activeToolUndo.delta
+      } else if (passthroughToolCallAssistantUuid && durableCheckpointContinuation && durableCheckpointRawDelta) {
         // Use the complete delta following the verified stored prefix. Never
         // search past intervening user turns to find a matching tool echo.
-        messagesToConvert = durableCheckpointContinuation
+        if (durableMappingAtTurn.status === "found") {
+          priorTurnPrefix = priorSameTurnPrefix(allMessages, durableMappingAtTurn.session.messageCount)
+        }
+        messagesToConvert = durableCheckpointRawDelta
+        coalesceCappedDelta = (capped) =>
+          coalesceCompleteToolResultContinuation(capped, durableCheckpointIds!, trailingSystemReminderOptions) ?? durableCheckpointContinuation
       } else if ((isResume || isUndo) && cachedSession) {
-        if (isUndo && undoRollbackUuid) {
-          // Undo with SDK rollback: the SDK will fork to the correct point,
-          // so we only need to send the new user message.
-          messagesToConvert = getLastUserMessage(allMessages)
+        if (isUndo && undoRollbackUuid && lineageResult.type === "undo") {
+          // The rollback covers the verified prefix. Send the entire new user
+          // turn, including client context supplied as a separate message.
+          messagesToConvert = getLastUserMessage(allMessages.slice(lineageResult.prefixOverlap))
         } else if (isResume) {
           if (
             resumeFrom !== undefined &&
@@ -4342,6 +4594,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ) {
             const boundaryMessage = allMessages[resumeFrom]!
             const canonicalBoundary = lineageMessages[resumeFrom]!
+            priorTurnPrefix = priorSameTurnPrefix(allMessages, resumeFrom, {
+              ...boundaryMessage,
+              content: canonicalBoundary.content.slice(0, resumeContentFrom),
+            })
             // resumeContentFrom is measured against canonical lineage blocks.
             // Slice that same block list so request-scoped blocks filtered by
             // the adapter cannot shift the append-only tool-result boundary.
@@ -4353,7 +4609,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ...allMessages.slice(resumeFrom + 1),
             ]
           } else if (resumeFrom !== undefined && resumeFrom < allMessages.length) {
-            messagesToConvert = allMessages.slice(resumeFrom)
+            priorTurnPrefix = priorSameTurnPrefix(allMessages, resumeFrom)
+            messagesToConvert = auxiliaryResume && lineageResult === auxiliaryResume && forkDelta
+              ? forkDelta
+              : allMessages.slice(resumeFrom)
           } else {
             messagesToConvert = getLastUserMessage(allMessages)
           }
@@ -4369,11 +4628,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Rewinding to a tool-use checkpoint is valid only when the immediate
         // delta settles that exact batch. Coalesce any subsequent queued user
         // turns so multimodal tool results remain on the final SDK input.
-        const checkpointContinuation = coalesceCompleteToolResultContinuation(
-          messagesToConvert,
-          passthroughToolCallIds ?? [],
-          trailingSystemReminderOptions,
-        )
+        // An auxiliary fork already settled its delta before it was logged.
+        const checkpointContinuation = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
+          ? forkCheckpointDelta
+          : coalesceCompleteToolResultContinuation(
+            messagesToConvert,
+            passthroughToolCallIds ?? [],
+            trailingSystemReminderOptions,
+          )
         // A settled batch followed by an interrupted turn: a full replay would
         // re-read the entire session and can exceed the context window the
         // resumed session fits in.
@@ -4383,7 +4645,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           trailingSystemReminderOptions,
         )
         if (checkpointContinuation) {
-          messagesToConvert = checkpointContinuation
+          const checkpointIds = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
+            ? (forkPending ?? [])
+            : (passthroughToolCallIds ?? [])
+          coalesceCappedDelta = (capped) =>
+            coalesceCompleteToolResultContinuation(capped, checkpointIds, trailingSystemReminderOptions)
+            ?? checkpointContinuation
         } else if (carriesSynthesizedSessionKey || settledThenContinued) {
           // The checkpoint is Meridian's own inference, not a client contract.
           // A synthesized key means the client sent no session header and never
@@ -4405,6 +4672,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             reason: carriesSynthesizedSessionKey ? "synthesized_session_key" : "settled_then_continued",
           })
           passthroughToolCallAssistantUuid = undefined
+          coalesceCappedDelta = undefined
           // Keep isResume, resumeSessionId and the resume delta already in
           // messagesToConvert; clearing the marker drops the resumeSessionAt
           // rewind and the structured tool-result expectation.
@@ -4418,9 +4686,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           isResume = false
           resumeSessionId = undefined
           passthroughToolCallAssistantUuid = undefined
+          priorTurnPrefix = undefined
+          coalesceCappedDelta = undefined
           messagesToConvert = executionMessages
         }
       }
+      // Decided only now, once every check that turns a fork into a fresh
+      // replay has run: a replay keeps the pin its 5-minute breakpoint needs.
+      if (forkCold && isResume && !cacheTtl.env) envOverrides = explicitModelPin(requestedModel)
 
       // What this turn leaves if the client stops it mid-stream after output
       // reached it: the published session it resumed, kept behind the
@@ -4435,6 +4708,37 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         resumeSessionId,
         messages: lineageMessages,
       })
+
+      // Opt-in client tool result bounds (disabled by default): applied before
+      // replay budgeting or rendering so withheld results neither drop history
+      // nor overflow the live turn, while fresh replays stay consistent per turn.
+      const toolResultLimits = resolveToolResultLimits(
+        contextWindowFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel()),
+      )
+      const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
+      const cappedToolResults = toolLimitsActive
+        ? capClientToolResults(messagesToConvert, toolResultLimits, buildToolUseIndex(executionMessages), { priorTurnPrefix })
+        : { messages: messagesToConvert, cuts: [], liveCuts: [], limits: toolResultLimits }
+      messagesToConvert = coalesceCappedDelta
+        ? coalesceCappedDelta(cappedToolResults.messages)
+        : cappedToolResults.messages
+      if (cappedToolResults.cuts.length > 0) {
+        logToolResultCuts(cappedToolResults.cuts, toolResultLimits, requestMeta.requestId)
+      }
+      const withheldHeaders = formatWithheldHeaders(cappedToolResults.cuts, cappedToolResults.liveCuts)
+      // Out-of-band headers are always emitted when results are withheld;
+      // inline assistant notes are opt-in (MERIDIAN_TOOL_RESULT_NOTE=1) and
+      // never added on auxiliary one-shots (including keyless Zed title calls)
+      // or structured-output requests even when tools dropped `output_config`.
+      const suppressProxyNotes = c.req.header("x-meridian-internal-hop") === internalHopToken
+        && c.req.header(suppressProxyNotesHeader) === "1"
+      const proxyNotesOff = suppressProxyNotes
+        || requestMeta.auxiliaryRequest === true
+        || adapter.isAuxiliaryRequest?.(c, body) === true
+      const withheldNote = !isToolResultNoteEnabled() || proxyNotesOff
+        ? ""
+        : formatWithheldNote(cappedToolResults.liveCuts, toolResultLimits)
+      const compactionNoteEnabled = isCompactionNoteEnabled() && !proxyNotesOff && !outputFormat
 
       // Budget only the replay payload, never the lineage or SDK UUID mapping.
       const replaySource = messagesToConvert
@@ -4463,7 +4767,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // In particular, a continuation resumed at an assistant tool_use expects
       // the client's real tool_result blocks, not a flattened transcript string.
       const hasMultimodal = messagesToConvert?.some((m: any) => hasMultimodalContent(m.content))
-      const hasPassthroughToolResults = Boolean(passthroughToolCallAssistantUuid) &&
+      const preservesCheckpointToolResults = Boolean(passthroughToolCallAssistantUuid || activeToolUndo)
+      const hasPassthroughToolResults = preservesCheckpointToolResults &&
         messagesToConvert?.some((m: any) =>
           m.role === "user" && Array.isArray(m.content) &&
           m.content.some((block: any) => block?.type === "tool_result"))
@@ -4576,10 +4881,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // client tool call must name the MCP tool the SDK actually registered;
       // otherwise the model may copy a bare client name and call a tool the
       // CLI cannot dispatch (#1107). Keep the same set for MCP registration.
-      let requestTools = Array.isArray(body.tools) ? body.tools : []
       const clientOmittedTools = !Object.hasOwn(body, "tools")
-      const advisorModel = extractAdvisorModel(requestTools)
-      if (advisorModel) requestTools = stripAdvisorTools(requestTools)
+      let requestTools = Array.isArray(body.tools) ? body.tools : []
+      const initialAdvisorModel = extractAdvisorModel(requestTools)
+      if (initialAdvisorModel) requestTools = stripAdvisorTools(requestTools)
       let firstResultId: string | undefined
       // NOTE: Pi's headerless result needs the refused tool ID to find its one-shot grant.
       if (!profileSessionId && adapterBase === "pi" && Array.isArray(toolResultContent)) {
@@ -4624,6 +4929,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           plog(`[PROXY] ${requestMeta.requestId} tools_restored: client sent 0 tools but continued branch had ${cached.tools.length} — reusing cached tools to preserve prompt cache`)
         }
       }
+      // Fold mid-conversation tool_addition/tool_removal blocks after cache
+      // restoration so removals can clear the entire set without resurrecting
+      // cached tools and additions on omitted-tools turns keep cached tools.
+      requestTools = effectiveClientTools(requestTools, body.messages)
+      const foldedAdvisorModel = extractAdvisorModel(requestTools)
+      const advisorModel = initialAdvisorModel ?? foldedAdvisorModel
+      if (foldedAdvisorModel) requestTools = stripAdvisorTools(requestTools)
       // NOTE: agent-specific MCP namespace comes from the selected adapter.
       const passthroughMcpName = adapter.getPassthroughMcpName?.() ?? PASSTHROUGH_MCP_NAME
       const clientToolPrefix = passthroughMcpPrefix(passthroughMcpName)
@@ -4673,7 +4985,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: "user" as const,
                   message: { role: "user" as const, content: normalizeStructuredUserContent(
                     stripCacheControlDeep(m.content),
-                    Boolean(passthroughToolCallAssistantUuid),
+                    preservesCheckpointToolResults,
                     undefined,
                     renderReplayToolName,
                     !clientToolSearch,
@@ -4691,7 +5003,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: "user" as const,
                   message: { role: "user" as const, content: normalizeStructuredUserContent(
                     stripCacheControlDeep(m.content),
-                    Boolean(passthroughToolCallAssistantUuid),
+                    preservesCheckpointToolResults,
                     undefined,
                     renderReplayToolName,
                     !clientToolSearch,
@@ -4823,6 +5135,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // and started repeating, which the non-streaming loop uses to return the
       // distinct set immediately rather than burning the whole turn budget.
       const capturedToolUses: Array<{ id: string; name: string; input: any }> = []
+      // First-seen causal sequence for non-stream passthrough tool_use IDs
+      // (content_block_start, PreToolUse capture, or assistant block arrival).
+      let nonStreamToolOrderSeq = 0
+      const toolUseCausalOrder = new Map<string, number>()
+      const noteToolUseOrder = (id: unknown): void => {
+        if (typeof id === "string" && id.length > 0 && !toolUseCausalOrder.has(id)) {
+          toolUseCausalOrder.set(id, nonStreamToolOrderSeq++)
+        }
+      }
+      const resetToolUseCausalOrder = (): void => {
+        nonStreamToolOrderSeq = 0
+        toolUseCausalOrder.clear()
+      }
       const capturedSignatures = new Set<string>()
       const capturedToolNames = new Set<string>()
       // Calls the hook DROPPED (exact duplicate / forced-single overflow /
@@ -5179,6 +5504,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 } else {
                   capturedSignatures.add(signature)
                   capturedToolNames.add(toolName)
+                  if (!stream) noteToolUseOrder(input.tool_use_id)
                   capturedToolUses.push({
                     id: input.tool_use_id,
                     name: toolName,
@@ -5268,7 +5594,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         if (!stream) {
           const contentBlocks: Array<Record<string, unknown>> = []
+          const compactions: Compaction[] = []
+          const compactionNotes: string[] = []
           let assistantMessages = 0
+          let passthroughToolTurnMessageId: string | undefined
           let hasStructuredOutput = false
           let structuredOutput: unknown
           const upstreamStartAt = Date.now()
@@ -5306,6 +5635,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           let nextPassthroughToolCallAssistantUuid: string | undefined
           let nextPassthroughToolCallIds: string[] | undefined
           let sawCanonicalResult = false
+          let sawResultError = false
+          let assistantRefusal: AssistantRefusal | null = null
           let mappingInvalidated = false
           const invalidateNonStreamMapping = async (): Promise<boolean> => {
             if (isIndependentSession || mappingInvalidated) return true
@@ -5360,6 +5691,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               let managedCreationAttemptStarted = false
               let singleTurnCapLifted = false
               while (true) {
+                compactions.length = 0
+                compactionNotes.length = 0
+                sawResultError = false
+                assistantRefusal = null
+                resetToolUseCausalOrder()
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
                     await rotateManagedCreationTarget("non_stream_retry")
@@ -5489,10 +5825,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay"),
+                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                       effort, thinking, taskBudget, outputFormat, betas, settingSources,
                       codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -5544,10 +5881,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                    compactions.length = 0
+                    compactionNotes.length = 0
+                    sawResultError = false
+                    assistantRefusal = null
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback"),
+                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                       effort, thinking, taskBudget, outputFormat, betas, settingSources,
                       codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -5664,6 +6006,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   : returnedSessionId
                 validateManagedForkResult(returnedSessionId)
               }
+              const compaction = extractCompaction(message)
+              if (compaction) {
+                logCompaction(compaction, requestMeta.requestId)
+                claudeLog("session.context_compacted", {
+                  mode: "non_stream",
+                  trigger: compaction.trigger,
+                  preTokens: compaction.preTokens,
+                  postTokens: compaction.postTokens,
+                  durationMs: compaction.durationMs,
+                })
+                if (!earlyStopFired) {
+                  compactions.push(compaction)
+                  if (compactionNoteEnabled) compactionNotes.push(formatCompactionNote(compaction))
+                }
+              }
               // Passthrough single-turn guard: once the model re-emits a call it
               // already made (detected in the PreToolUse hook between turns), it
               // has stopped making progress and is looping against the blocked
@@ -5678,7 +6035,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // Checkpoint settlement: the deny tool_results identify when all
               // visible calls have been handled. Freeze that assistant boundary,
               // then keep draining; iterator observation alone is not durable.
-              let assistantAddedForwardedCall = false
               if (
                 passthrough &&
                 message.type === "assistant" &&
@@ -5689,9 +6045,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // assistant metadata for call N+1. Keep extending the candidate
                 // until the full client-visible ID set is covered; internal and
                 // duplicate calls are filtered by noteAssistantMessage.
-                const expectedBefore = earlyStop.expected.size
                 noteAssistantMessage(earlyStop, message, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)
-                assistantAddedForwardedCall = earlyStop.expected.size > expectedBefore
               } else if (passthrough && message.type === "user" && !earlyStopFired) {
                 noteUserContent(earlyStop, (message as any).message?.content)
               }
@@ -5748,15 +6102,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // The predicate the tracker arms `expected` with, so the two
                   // sets are comparable by construction.
                   const block = event.content_block
-                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) streamedToolUseIds.add(block.id)
+                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) {
+                    streamedToolUseIds.add(block.id)
+                    noteToolUseOrder(block.id)
+                  }
                 }
               }
               if (message.type === "assistant") {
+                assistantRefusal = assistantRefusalOf(message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
-                // One Anthropic assistant response may combine several SDK
-                // assistant fragments (for example parallel tool calls).
-                if (!passthrough || earlyStop.expected.size === 0 || assistantAddedForwardedCall) {
+                const hasVisibleToolUse = passthrough && contentBlocks.some(b => b.type === "tool_use")
+                const hasVisibleClientCall = passthrough && contentBlocks.some(b =>
+                  isClientForwardedToolUse(b, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch))
+                const messageId = message.message.id
+                const samePassthroughToolResponse =
+                  typeof messageId === "string" && messageId.length > 0 &&
+                  messageId === passthroughToolTurnMessageId
+                const isPassthroughTurn2 = hasVisibleToolUse && !samePassthroughToolResponse
+                if (!hasVisibleClientCall || samePassthroughToolResponse) {
                   sdkUuidMap = withClientAssistantUuid(
                     sdkUuidMap,
                     replyPosition,
@@ -5791,11 +6155,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 //    contain an encrypted signature that is only valid inside Claude's
                 //    native context. Non-native clients (OpenCode, GPT-compat) have no
                 //    renderer for them and may misinterpret or choke on the signature.
-                const isPassthroughTurn2 =
-                  passthrough &&
-                  assistantMessages > 1 &&
-                  contentBlocks.some((b) => b.type === "tool_use")
-
                 if (isPassthroughTurn2) {
                   // Skip all content from Turn 2 onwards in passthrough mode
                   claudeLog("passthrough.turn2_skipped", { mode: "non_stream", assistantMessages })
@@ -5830,12 +6189,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (passthrough && b.type === "tool_use" && typeof b.name === "string") {
                       b.name = resolveClientToolName(b.name as string, passthroughMcp?.clientNameByAlias, passthroughMcpName)
                     }
+                    if (passthrough && b.type === "tool_use") noteToolUseOrder(b.id)
                     contentBlocks.push(b)
                   }
                 }
                 // Capture token usage from the assistant message
                 const msgUsage = message.message.usage as TokenUsage | undefined
                 if (msgUsage) lastUsage = { ...lastUsage, ...msgUsage }
+                if (passthrough && !hasVisibleToolUse && contentBlocks.some(b => b.type === "tool_use")) {
+                  passthroughToolTurnMessageId = typeof messageId === "string" && messageId.length > 0 ? messageId : undefined
+                }
                 if (!isPassthroughTurn2 && typeof message.message.stop_reason === "string") {
                   // Hidden digest turns are consumed only for durability; they
                   // must not replace the client-visible tool_use stop reason.
@@ -5851,6 +6214,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // Prefer the result usage when present. See issue #449.
               if (message.type === "result") {
                 sawCanonicalResult = true
+                if ((message as { is_error?: unknown }).is_error === true) sawResultError = true
                 const resultUsage = (message as { usage?: unknown }).usage as TokenUsage | undefined
                 if (resultUsage) {
                   lastUsage = { ...lastUsage, ...resultUsage }
@@ -6030,8 +6394,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // The PreToolUse hook normalizes tool input (e.g., subagent_type casing,
           // parameter name mapping). If the SDK already included the tool_use in
           // its content blocks, replace the input with the normalized version.
-          // If the SDK omitted it (blocked tools may not appear), add it.
-          if (passthrough && capturedToolUses.length > 0) {
+          // If the SDK omitted it (blocked tools may not appear), insert it at
+          // its first-seen causal position relative to existing tool_use blocks.
+          // Also strip calls the hook dropped and enforce forceSingleToolUse
+          // even when overflow calls skipped PreToolUse (e.g. CLI-refused
+          // parallel calls accepted from the same response).
+          if (passthrough && (capturedToolUses.length > 0 || droppedToolUseIds.size > 0 || forceSingleToolUse)) {
             // Strip calls the hook dropped — the model was told they were NOT
             // forwarded ("do not repeat" / forced-single overflow), so
             // delivering them anyway diverges the client's view from the
@@ -6040,28 +6408,94 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             if (droppedToolUseIds.size > 0) {
               for (let i = contentBlocks.length - 1; i >= 0; i--) {
                 const b = contentBlocks[i]!
-                if (b.type === "tool_use" && droppedToolUseIds.has((b as any).id)) {
+                if (b.type === "tool_use" && typeof b.id === "string" && droppedToolUseIds.has(b.id)) {
                   contentBlocks.splice(i, 1)
                 }
               }
             }
             const capturedById = new Map(capturedToolUses.map(tu => [tu.id, tu]))
             for (const block of contentBlocks) {
-              if (block.type === "tool_use" && capturedById.has((block as any).id)) {
-                const captured = capturedById.get((block as any).id)!
-                ;(block as any).name = captured.name
-                ;(block as any).input = captured.input
-                capturedById.delete((block as any).id)
+              if (block.type === "tool_use" && typeof block.id === "string" && capturedById.has(block.id)) {
+                const captured = capturedById.get(block.id)!
+                block.name = captured.name
+                block.input = captured.input
+                capturedById.delete(block.id)
               }
             }
-            // Add any remaining captured tool_use blocks not in content
-            for (const tu of capturedById.values()) {
-              contentBlocks.push({
+            // Insert any remaining captured tool_use blocks not in content at
+            // their first-seen causal position relative to existing tool_use
+            // blocks rather than blindly appending at the tail.
+            const orderOf = (id: string): number => toolUseCausalOrder.get(id) ?? Number.POSITIVE_INFINITY
+            const remainingCaptured = [...capturedById.values()].sort((a, b) => {
+              const orderA = orderOf(a.id)
+              const orderB = orderOf(b.id)
+              if (orderA === orderB) return 0
+              return orderA < orderB ? -1 : 1
+            })
+            for (const tu of remainingCaptured) {
+              const block: Record<string, unknown> = {
                 type: "tool_use",
                 id: tu.id,
                 name: tu.name,
                 input: tu.input,
+              }
+              const tuOrder = toolUseCausalOrder.get(tu.id)
+              if (tuOrder === undefined) {
+                contentBlocks.push(block)
+                continue
+              }
+              const insertIndex = contentBlocks.findIndex((existing) => {
+                if (existing.type !== "tool_use") return false
+                const existingOrder = typeof existing.id === "string"
+                  ? toolUseCausalOrder.get(existing.id)
+                  : undefined
+                return existingOrder !== undefined && existingOrder > tuOrder
               })
+              if (insertIndex === -1) {
+                contentBlocks.push(block)
+              } else {
+                contentBlocks.splice(insertIndex, 0, block)
+              }
+            }
+            if (forceSingleToolUse) {
+              let keptToolUse = false
+              let keptToolUseId: string | undefined
+              const overflowIds = new Set<string>()
+              let splicedAny = false
+              for (let i = 0; i < contentBlocks.length; ) {
+                const b = contentBlocks[i]!
+                if (b.type !== "tool_use") {
+                  i += 1
+                  continue
+                }
+                const blockId = typeof b.id === "string" && b.id.length > 0 ? b.id : undefined
+                if (!keptToolUse) {
+                  keptToolUse = true
+                  keptToolUseId = blockId
+                  i += 1
+                  continue
+                }
+                contentBlocks.splice(i, 1)
+                splicedAny = true
+                if (blockId && blockId !== keptToolUseId) {
+                  overflowIds.add(blockId)
+                  droppedToolUseIds.add(blockId)
+                }
+                claudeLog("passthrough.extra_tool_use_dropped", {
+                  name: typeof b.name === "string" ? b.name : undefined,
+                  reason: "forced_single",
+                })
+              }
+              if (splicedAny) {
+                sawDuplicateToolUse = true
+                if (overflowIds.size > 0) {
+                  for (let i = capturedToolUses.length - 1; i >= 0; i--) {
+                    if (overflowIds.has(capturedToolUses[i]!.id)) {
+                      capturedToolUses.splice(i, 1)
+                    }
+                  }
+                }
+              }
             }
           }
 
@@ -6096,13 +6530,39 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
           }
 
-          // If no content at all, add a fallback text block
+          // Opt-in tool-result and compaction notes: prepend to the first real
+          // assistant text block only, so tool-only turns, empty-response
+          // fallbacks, auxiliary/keyless requests, and structured outputs never
+          // receive proxy prose. A compaction-only turn (e.g. manual `/compact`)
+          // answers with its note when opted in instead of a generic fallback.
+          const firstModelTextBlock = contentBlocks.find(
+            (b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string" && b.text.length > 0,
+          )
+          if (!outputFormat && firstModelTextBlock) {
+            let leadingPrefix = ""
+            if (withheldNote) {
+              leadingPrefix += withheldNote
+              claudeLog("response.tool_results_withheld", { mode: "non_stream", count: cappedToolResults.liveCuts.length })
+            }
+            if (compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+              leadingPrefix += compactionNotes.join("")
+              claudeLog("response.context_compacted", { mode: "non_stream", placement: "leading", count: compactionNotes.length })
+            }
+            if (leadingPrefix) firstModelTextBlock.text = leadingPrefix + firstModelTextBlock.text
+          }
+
+          // If no content at all, emit opt-in compaction note (when present) or fallback text block.
           if (contentBlocks.length === 0) {
-            contentBlocks.push({
-              type: "text",
-              text: "I can help with that. Could you provide more details about what you'd like me to do?"
-            })
-            claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
+            if (!outputFormat && compactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+              contentBlocks.push({ type: "text", text: compactionNotes.join("") })
+              claudeLog("response.context_compacted", { mode: "non_stream", placement: "compaction_only", count: compactionNotes.length })
+            } else {
+              contentBlocks.push({
+                type: "text",
+                text: "I can help with that. Could you provide more details about what you'd like me to do?"
+              })
+              claudeLog("response.fallback_used", { mode: "non_stream", reason: "no_content_blocks" })
+            }
           }
 
           const totalDurationMs = Date.now() - requestStartAt
@@ -6311,6 +6771,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             headers: {
               "Content-Type": "application/json",
               "X-Claude-Session-ID": responseSessionId,
+              ...withheldHeaders,
+              ...formatCompactionHeaders(compactions),
             }
           })
         }
@@ -6454,6 +6916,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             let currentClientAssistantUuid: string | null = null
 
             let messageStartEmitted = false
+            let withheldNoteEmitted = false
+            // Opt-in compaction notes waiting for the next real non-empty text
+            // delta or clean turn-end closure (never emitted on open blocks or
+            // tool-only turns).
+            const pendingCompactionNotes: string[] = []
             // Claude Code re-sends a turn without streaming when its stream fails
             // before message_start (a burst rate_limit_error does this). Such a
             // turn arrives only as assistant messages, never as stream events, so
@@ -6472,6 +6939,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             let nextPassthroughToolCallAssistantUuid: string | undefined
             let nextPassthroughToolCallIds: string[] | undefined
             let sawCanonicalResult = false
+            let sawResultError = false
             let assistantRefusal: AssistantRefusal | null = null
             // The CLI sometimes refuses a client call before the PreToolUse
             // hook runs: a bare tool name, or arguments it cannot parse. A
@@ -6692,7 +7160,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               for (const turn of turns) {
                 for (const block of turn.content ?? []) {
-                  const frames = unstreamedAssistantBlockFrames(block, nextClientBlockIndex, allowUnstreamedThinking)
+                  let blockToForward = block
+                  const rawBlock = block !== null && typeof block === "object"
+                    ? block as { type?: unknown; text?: unknown }
+                    : undefined
+                  if (
+                    rawBlock?.type === "text" &&
+                    typeof rawBlock.text === "string" &&
+                    rawBlock.text.length > 0 &&
+                    !outputFormat
+                  ) {
+                    let notePrefix = ""
+                    if (withheldNote && !withheldNoteEmitted) {
+                      withheldNoteEmitted = true
+                      notePrefix += withheldNote
+                      claudeLog("response.tool_results_withheld", { mode: "stream", source: "unstreamed_envelope", count: cappedToolResults.liveCuts.length })
+                    }
+                    if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+                      const count = pendingCompactionNotes.length
+                      notePrefix += pendingCompactionNotes.splice(0).join("")
+                      claudeLog("response.context_compacted", { mode: "stream", source: "unstreamed_envelope", placement: "leading", count })
+                    }
+                    if (notePrefix) blockToForward = { ...rawBlock, text: notePrefix + rawBlock.text }
+                  }
+                  const frames = unstreamedAssistantBlockFrames(blockToForward, nextClientBlockIndex, allowUnstreamedThinking)
                   if (frames.length === 0) continue
                   nextClientBlockIndex++
                   for (const frame of frames) {
@@ -6802,6 +7293,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 let singleTurnCapLifted = false
 
                 while (true) {
+                  pendingCompactionNotes.length = 0
+                  sawResultError = false
+                  assistantRefusal = null
                   if (managedForkTarget) {
                     if (managedCreationAttemptStarted) {
                       await rotateManagedCreationTarget("stream_retry")
@@ -6905,9 +7399,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       yield* runSdkQueryAttempt(buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay"),
+                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                         effort, thinking, taskBudget, outputFormat, betas, settingSources,
                         codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -6955,10 +7449,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                      pendingCompactionNotes.length = 0
+                      sawResultError = false
+                      assistantRefusal = null
                       yield* runSdkQueryAttempt(buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback"),
+                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                         effort, thinking, taskBudget, outputFormat, betas, settingSources,
                         codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
@@ -7131,6 +7628,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       : returnedSessionId
                     validateManagedForkResult(returnedSessionId)
                   }
+                  const compaction = extractCompaction(message)
+                  if (compaction) {
+                    logCompaction(compaction, requestMeta.requestId)
+                    claudeLog("session.context_compacted", {
+                      mode: "stream",
+                      trigger: compaction.trigger,
+                      preTokens: compaction.preTokens,
+                      postTokens: compaction.postTokens,
+                      durationMs: compaction.durationMs,
+                    })
+                    if (compactionNoteEnabled && !awaitingEarlyStopDrain && !earlyStopFired && !streamClosed) {
+                      pendingCompactionNotes.push(formatCompactionNote(compaction))
+                    }
+                  }
                   let assistantAddedForwardedCall = false
                   if (earlyStopEnabled && message.type === "assistant" && !earlyStopFired) {
                     const expectedBefore = earlyStop.expected.size
@@ -7180,6 +7691,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (message.type === "result") {
                     sawCanonicalResult = true
+                    if ((message as { is_error?: unknown }).is_error === true) sawResultError = true
                     const resultUsage = (message as { usage?: unknown }).usage as TokenUsage | undefined
                     if (resultUsage) lastUsage = { ...lastUsage, ...resultUsage }
                     if (outputFormat && "structured_output" in message) {
@@ -7438,6 +7950,47 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       // gets exactly one, after any recovered content.
                       pendingTerminalDelta = payload
                     } else {
+                      if (
+                        eventType === "content_block_delta" &&
+                        (event as { delta?: { type?: unknown; text?: unknown } }).delta?.type === "text_delta" &&
+                        typeof (event as { delta?: { text?: unknown } }).delta?.text === "string" &&
+                        (event as { delta: { text: string } }).delta.text.length > 0 &&
+                        !outputFormat
+                      ) {
+                        const hadTextBeforeNotes = textEventsForwarded > 0
+                        if (withheldNote && !withheldNoteEmitted) {
+                          withheldNoteEmitted = true
+                          const noteEvent = {
+                            type: "content_block_delta",
+                            index: (event as { index?: number }).index,
+                            delta: { type: "text_delta", text: withheldNote },
+                          }
+                          if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "withheld_note_delta")) {
+                            break
+                          }
+                          eventsForwarded += 1
+                          textEventsForwarded += 1
+                          textCharsForwarded += withheldNote.length
+                          claudeLog("response.tool_results_withheld", { mode: "stream", source: "stream_event", count: cappedToolResults.liveCuts.length })
+                        }
+                        if (pendingCompactionNotes.length > 0 && !sawResultError && !assistantRefusal) {
+                          const placement = hadTextBeforeNotes ? "mid_turn" : "leading"
+                          const count = pendingCompactionNotes.length
+                          const compactionText = pendingCompactionNotes.splice(0).join("")
+                          const noteEvent = {
+                            type: "content_block_delta",
+                            index: (event as { index?: number }).index,
+                            delta: { type: "text_delta", text: compactionText },
+                          }
+                          if (!safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify(noteEvent)}\n\n`), "compaction_note_delta")) {
+                            break
+                          }
+                          eventsForwarded += 1
+                          textEventsForwarded += 1
+                          textCharsForwarded += compactionText.length
+                          claudeLog("response.context_compacted", { mode: "stream", source: "stream_event", placement, count })
+                        }
+                      }
                       if (!safeEnqueue(payload, `stream_event:${eventType}`)) {
                         break
                       }
@@ -8182,6 +8735,63 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
               if (!streamClosed) {
                 const unstreamedStopReason = openUnstreamedEnvelope()
+                const emitClosedCompactionBlock = (
+                  noteText: string,
+                  source: string,
+                  placement: string,
+                  count: number,
+                ): boolean => {
+                  const noteIndex = nextClientBlockIndex++
+                  const frames: Array<[string, Record<string, unknown>]> = [
+                    ["content_block_start", { type: "content_block_start", index: noteIndex, content_block: { type: "text", text: "" } }],
+                    ["content_block_delta", { type: "content_block_delta", index: noteIndex, delta: { type: "text_delta", text: noteText } }],
+                    ["content_block_stop", { type: "content_block_stop", index: noteIndex }],
+                  ]
+                  for (const [frameType, data] of frames) {
+                    if (!safeEnqueue(encoder.encode(`event: ${frameType}\ndata: ${JSON.stringify(data)}\n\n`), `${source}_${frameType}`)) {
+                      return false
+                    }
+                    eventsForwarded += 1
+                    if (frameType === "content_block_start") contentBlocksForwarded += 1
+                    if (frameType === "content_block_delta") {
+                      textEventsForwarded += 1
+                      textCharsForwarded += noteText.length
+                    }
+                  }
+                  claudeLog("response.context_compacted", { mode: "stream", source, placement, count })
+                  return true
+                }
+                let noteOnlyStopReason: string | undefined
+                if (!messageStartEmitted && pendingCompactionNotes.length > 0 && !outputFormat && capturedToolUses.length === 0 && !assistantRefusal && !sawResultError) {
+                  if (safeEnqueue(encoder.encode(
+                    `event: message_start\ndata: ${JSON.stringify({
+                      type: "message_start",
+                      message: {
+                        id: `msg_${Date.now()}`, type: "message", role: "assistant", model,
+                        content: [], stop_reason: null, stop_sequence: null, usage: lastUsage ?? {},
+                      },
+                    })}\n\n`
+                  ), "compaction_only_message_start")) {
+                    messageStartEmitted = true
+                    eventsForwarded += 1
+                    noteOnlyStopReason = "end_turn"
+                    const count = pendingCompactionNotes.length
+                    emitClosedCompactionBlock(pendingCompactionNotes.splice(0).join(""), "compaction_only_turn", "compaction_only", count)
+                  }
+                } else if (
+                  messageStartEmitted &&
+                  pendingCompactionNotes.length > 0 &&
+                  !outputFormat &&
+                  textEventsForwarded > 0 &&
+                  streamedToolUseIds.size === 0 &&
+                  capturedToolUses.length === 0 &&
+                  openClientBlocks.size === 0 &&
+                  !assistantRefusal &&
+                  !sawResultError
+                ) {
+                  const count = pendingCompactionNotes.length
+                  emitClosedCompactionBlock(pendingCompactionNotes.splice(0).join(""), "trailing_compaction", "trailing", count)
+                }
                 const unseenToolUses = capturedToolUses.filter(tu => !streamedToolUseIds.has(tu.id))
 
                 // In passthrough mode, emit captured tool_use blocks as stream events
@@ -8271,7 +8881,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 assertPriorityPublicationReady()
                 await finalizePriorityPublication()
                 if (messageStartEmitted) {
-                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason)
+                  sendTerminalDelta(streamedToolUseIds.size > 0 ? "tool_use" : unstreamedStopReason ?? noteOnlyStopReason)
                   sendTerminalStop("final_message_stop")
                 }
 
@@ -9273,6 +9883,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",
             Connection: "keep-alive",
+            ...withheldHeaders,
           }
         })
         responseCompletions.set(streamResponse, streamCompletion)
@@ -9942,7 +10553,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...(usage ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
       ...(decoration.fallbackFromModel ? { fallbackFromModel: decoration.fallbackFromModel } : {}),
     })
-    plog(`[PROXY] ${event.requestId} chatgpt model=${event.model ?? event.requestModel ?? "unknown"} seat=${profileId ?? "none"} status=${event.status}${event.servedOnCredits ? " credits=1" : ""} attempts=${event.attempts.length} adapted=${event.adaptations.join(",") || "none"}${usage ? ` in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens} reasoning=${usage.reasoningTokens}` : ""}${decoration.fallbackFromModel ? ` fallback_from=${decoration.fallbackFromModel}` : ""}${decoration.error ? ` error=${decoration.error}` : ""}`)
+    const dispatchDiagnostic = event.errorStage
+      ? ` error_stage=${event.errorStage}${event.errorName ? ` error_name=${event.errorName}` : ""}${event.errorCode ? ` error_code=${event.errorCode}` : ""}`
+      : ""
+    plog(`[PROXY] ${event.requestId} chatgpt model=${event.model ?? event.requestModel ?? "unknown"} seat=${profileId ?? "none"} status=${event.status}${event.servedOnCredits ? " credits=1" : ""} attempts=${event.attempts.length} adapted=${event.adaptations.join(",") || "none"}${usage ? ` in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens} reasoning=${usage.reasoningTokens}` : ""}${decoration.fallbackFromModel ? ` fallback_from=${decoration.fallbackFromModel}` : ""}${decoration.error ? ` error=${decoration.error}` : ""}${dispatchDiagnostic}`)
   }
 
   const chatGptBackend = chatGptSource ? createChatGptBackend<Context>({
@@ -11937,7 +12551,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // No network roundtrip — Hono resolves the route in-process.
   // See src/proxy/openai.ts for the translation logic and design rationale.
   app.post("/v1/chat/completions", (c) => withTranslatedAdmission(c, "anthropic", async (owner, token) => {
-    const rawBody = await c.req.json() as Record<string, unknown>
+    let parsedBody: unknown
+    try {
+      parsedBody = await c.req.json<unknown>()
+    } catch (error) {
+      if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return cancelledResponse()
+      }
+      if (!(error instanceof SyntaxError)) throw error
+      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be valid JSON"), 400)
+    }
+    if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
+      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be a JSON object"), 400)
+    }
+    const rawBody = parsedBody as Record<string, unknown>
     if (chatGptBackend && providerForModel(typeof rawBody.model === "string" ? rawBody.model : undefined) === "chatgpt") {
       return c.json({
         error: {
@@ -11949,7 +12576,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const refused = admissionRefusal(owner, "anthropic")
     if (refused) return refused
     const userAgent = c.req.header("user-agent") ?? ""
-    const jcodeSessionId = userAgent.startsWith("jcode/")
+    // NOTE: Zed-specific. Zed identifies itself by User-Agent and sends its
+    // thread id as `prompt_cache_key`, on thread turns and on its title and
+    // summary one-shots alike. The id is the session key; the one-shots are
+    // told apart by the adapter (no agent system prompt) and never resume or
+    // store. A Zed request keeps its real history even without the id.
+    const isZed = c.req.header("x-meridian-agent")?.toLowerCase() === "zed" || isZedUserAgent(userAgent)
+    const zedSessionId = isZed ? extractZedSessionId(rawBody) : undefined
+    const jcodeSessionId = !isZed && userAgent.startsWith("jcode/")
       ? normalizeJcodeSessionId(c.req.header("x-jcode-session"))
       : undefined
     const isJcode = jcodeSessionId !== undefined
@@ -11961,9 +12595,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // adapters/letta.ts). Parsing it here both selects the adapter and supplies
     // the key: a body without one is not a Letta request and keeps today's
     // generic behaviour.
-    const lettaConversationId = isJcode ? undefined : extractLettaConversationId(rawBody)
+    const lettaConversationId = isJcode || isZed ? undefined : extractLettaConversationId(rawBody)
     const isLetta = lettaConversationId !== undefined
-    const adapterName = isJcode ? "jcode" : isLetta ? "letta" : "openai"
+    const adapterName = isZed ? "zed" : isJcode ? "jcode" : isLetta ? "letta" : "openai"
     // A generic client that carries a session key the adapter recognizes
     // (x-opencode-session / x-session-affinity / x-session-id) keeps its real
     // messages and resumes, like Jcode — packing re-sends the whole conversation as fresh
@@ -11971,7 +12605,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // The key is forwarded on the internal hop below so the inner handler
     // resolves the same session. The forwarded headers are gated on a resolved
     // key below.
-    const openAiHeaderSessionId = isJcode ? undefined : openAiAdapter.getSessionId(c)
+    const openAiHeaderSessionId = isJcode || isZed ? undefined : openAiAdapter.getSessionId(c)
     // NOTE: agent-specific (OpenAI). A client running its own tool loop and
     // sending no header gets a key derived from the loop's first tool-call id
     // (see deriveToolLoopSessionId).
@@ -11979,12 +12613,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // packed, the headerless-tool-result guard skips lookup, and nothing is
     // stored for the next round. The derived key is a fallback only — a client
     // that sends its own key keeps it, and an ordinary chat derives none.
-    const toolLoopSessionId = isJcode || openAiHeaderSessionId !== undefined
+    const toolLoopSessionId = isJcode || isZed || openAiHeaderSessionId !== undefined
       ? undefined
       : deriveToolLoopSessionId(rawBody)
     const openAiSessionId = openAiHeaderSessionId ?? toolLoopSessionId
     const anthropicBody = translateOpenAiToAnthropic(rawBody, {
-      preserveConversationHistory: isJcode || isLetta || openAiSessionId !== undefined,
+      preserveConversationHistory: isZed || isJcode || isLetta || openAiSessionId !== undefined,
     })
 
     if (!anthropicBody) {
@@ -12042,7 +12676,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       "Content-Type": "application/json",
       "x-meridian-agent": adapterName,
     }
-    if (jcodeSessionId) {
+    if (zedSessionId) {
+      // Resolved from the OpenAI body above; the inner hop sees the
+      // translated Anthropic body, so hand it the id (see adapters/zed.ts).
+      internalHeaders[ZED_SESSION_HEADER] = zedSessionId
+    } else if (jcodeSessionId) {
       internalHeaders["x-jcode-session"] = jcodeSessionId
     } else if (lettaConversationId) {
       // The inner hop rebuilds headers from scratch, so hand it the id the
@@ -12079,10 +12717,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const requestedProfile = c.req.header("x-meridian-profile")
     if (requestedProfile) internalHeaders["x-meridian-profile"] = requestedProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
     const xApiKey = c.req.header("x-api-key")
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
     if (authz) internalHeaders["authorization"] = authz
+    // Only generic Chat Completions without a session key packs its history.
+    if (adapterName === "openai" && openAiSessionId === undefined) {
+      internalHeaders[packedChatHeader] = "1"
+    }
+    if (
+      rawBody.response_format !== undefined &&
+      rawBody.response_format !== null &&
+      typeof rawBody.response_format === "object" &&
+      (rawBody.response_format as { type?: unknown }).type !== "text"
+    ) {
+      internalHeaders[suppressProxyNotesHeader] = "1"
+    }
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
     const internalReq = new Request("http://internal/v1/messages", {
@@ -12103,8 +12755,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const { getFeaturesForAdapter } = require("./sdkFeatures") as typeof import("./sdkFeatures")
     const sdkFeatures = getFeaturesForAdapter(adapterName)
 
+    const withheldHeaders = copyWithheldHeaders(internalRes.headers)
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
+      for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
+      for (const [k, v] of Object.entries(copyCompactionHeaders(internalRes.headers))) c.header(k, v)
       return c.json(translateAnthropicToOpenAi(anthropicRes, completionId, model, created, {
         thinkingPassthrough: sdkFeatures.thinkingPassthrough
       }))
@@ -12127,6 +12782,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const includeUsage = streamOptions?.include_usage === true
 
         const translate = createSseTranslator({ completionId, model, created, thinkingPassthrough: sdkFeatures.thinkingPassthrough, includeUsage })
+
+        // NOTE: Zed-specific. A turn that fails after message_start is closed
+        // with a max_tokens message_delta followed by an error event. Zed ends
+        // the turn at finish_reason "length" with "Output Limit Reached" and
+        // never reads the error behind it, so a stalled upstream looked like a
+        // truncated answer. The length finish waits for the next event: an
+        // error replaces it, anything else releases it unchanged.
+        let heldLengthFinish: Uint8Array | null = null
+        const releaseHeldLengthFinish = () => {
+          if (heldLengthFinish === null) return
+          controller.enqueue(heldLengthFinish)
+          heldLengthFinish = null
+        }
 
         try {
           while (true) {
@@ -12156,18 +12824,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // preceding max_tokens finish chunk.
               const errorChunk = translateAnthropicSseError(event)
               if (errorChunk) {
+                heldLengthFinish = null
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorChunk)}\n\n`))
                 continue
               }
+              releaseHeldLengthFinish()
 
               const chunk = translate(event as unknown as AnthropicSseEvent)
-              if (chunk) controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
+              if (!chunk) continue
+              const frame = encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`)
+              const stopReason = event.type === "message_delta"
+                ? (event.delta as { stop_reason?: unknown } | undefined)?.stop_reason
+                : undefined
+              if (isZed && stopReason === "max_tokens") heldLengthFinish = frame
+              else controller.enqueue(frame)
             }
           }
         } catch (err) {
           streamError = err instanceof Error ? err : new Error(String(err))
         } finally {
           if (!streamError) {
+            releaseHeldLengthFinish()
             const usageChunk = translate.buildUsageChunk()
             if (usageChunk) {
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(usageChunk)}\n\n`))
@@ -12187,6 +12864,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
+        ...withheldHeaders,
       },
     })
   }))
@@ -12200,9 +12878,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // the codex adapter is selected (forces passthrough; preset OFF).
   // See src/proxy/openaiResponses.ts for the translation logic.
   const handleResponsesClaude = (c: Context) => withTranslatedAdmission(c, "openai", async (owner, token) => {
-    const rawBody = await c.req.json() as ResponsesRequest
+    let parsed: unknown
+    try {
+      parsed = await c.req.json<unknown>()
+    } catch (error) {
+      if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return cancelledResponse("openai")
+      }
+      if (!(error instanceof SyntaxError)) throw error
+      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be valid JSON"), 400)
+    }
     const refused = admissionRefusal(owner, "openai")
     if (refused) return refused
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be a JSON object"), 400)
+    }
+    const rawBody = parsed as ResponsesRequest
+    if (rawBody.input != null && typeof rawBody.input !== "string" && !Array.isArray(rawBody.input)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "input: Expected a string or an array"), 400)
+    }
+    if (rawBody.tools != null && !Array.isArray(rawBody.tools)) {
+      return c.json(errorEnvelope("openai", "invalid_request_error", "tools: Expected an array"), 400)
+    }
     const anthropicBody = translateResponsesToAnthropic(rawBody)
 
     if (!anthropicBody) {
@@ -12238,6 +12935,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (authz) internalHeaders["authorization"] = authz
     const xProfile = c.req.header("x-meridian-profile")
     if (xProfile) internalHeaders["x-meridian-profile"] = xProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
+
+    const responsesFormat = (rawBody as { text?: { format?: { type?: unknown } | null } }).text?.format
+    if (responsesFormat && typeof responsesFormat === "object" && responsesFormat.type !== "text") {
+      internalHeaders[suppressProxyNotesHeader] = "1"
+    }
 
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
@@ -12259,8 +12963,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const toolAliases = buildResponsesToolAliases(rawBody.tools)
     const ctx = { responseId, model, created, reasoningRequested: reasoningRequested(rawBody), toolAliases }
 
+    const withheldHeaders = copyWithheldHeaders(internalRes.headers)
     if (!anthropicBody.stream) {
       const anthropicRes = await internalRes.json() as Record<string, unknown>
+      for (const [k, v] of Object.entries(withheldHeaders)) c.header(k, v)
+      for (const [k, v] of Object.entries(copyCompactionHeaders(internalRes.headers))) c.header(k, v)
       return c.json(translateAnthropicToResponses(anthropicRes, ctx))
     }
 
@@ -12321,6 +13028,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
+        ...withheldHeaders,
       },
     })
   })

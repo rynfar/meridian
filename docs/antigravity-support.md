@@ -2,9 +2,9 @@
 
 Meridian uses the official, signed-in `agy` CLI for subscription-backed generation.
 It does not use a Google model SDK, copy credentials, or fall back to a paid API.
-The validated CLI version is **1.5.13** (Linux x64, Pi **1.3.0**). Earlier
-evidence covers **agy 1.2.7** with **Pi 0.72.1** and **OpenCode V1 1.18.31** on
-macOS arm64; that platform still needs a 1.5.13 re-run. See [live evidence](../E2E.md) and the
+The CLI gate pins **1.5.27**, with Linux x64 evidence (and earlier **1.5.17** Linux arm64 evidence).
+Earlier macOS arm64 evidence covers **agy 1.2.7**, **Pi 0.72.1**, and
+**OpenCode V1 1.18.31**. macOS still needs a 1.5.27 re-run. See [live evidence](../E2E.md) and the
 [setup guide](antigravity.md). New CLI versions require validation.
 
 ## Everyday supported use
@@ -111,8 +111,11 @@ agy keeps only about 192,000 bytes of one input step and silently drops the rest
 a started or replayed conversation sends its whole history in one step, history last.
 `MERIDIAN_AGY_MAX_PROMPT_BYTES` (default 190,000) keeps that prompt under the limit by
 shortening the oldest large tool results, arguments and text first and the newest round
-last, with a note to the model to re-read what it needs. A current request that alone does
-not fit fails with 400 `prompt is too long` instead of being answered from part of it.
+last, with a note to the model to re-read what it needs. A current request whose text or
+client contract alone does not fit is split verbatim across several input steps instead.
+A request that still does not fit (for example oversized newest tool results), or that uses
+structured output or native grants, fails with 400 `prompt is too long` instead of being
+answered from part of it.
 Request/response/attachment buffers are also bounded; see the backend guide.
 
 These controls do not cap the entire multi-turn task's tokens, number of tool

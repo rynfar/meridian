@@ -17,7 +17,7 @@ Record what Meridian did and show it to the operator:
   API-equivalent cost estimates (static Claude rates, generated OpenAI rates,
   user overrides);
 - the server-rendered HTML pages (except `/plugins`, owned by `plugins`) — landing, `/telemetry`, `/profiles`,
-  `/providers`, `/settings`, login callback, the terminal landing — and the
+  `/providers`, `/settings`, `/login`, login callback, the terminal landing — and the
   shared site header (`profileBar.ts`), which is the single home of the color
   tokens;
 - pure presentation shared with the desktop app (`providerView.ts`,
@@ -46,6 +46,7 @@ Record what Meridian did and show it to the operator:
 
 ## Decisions
 
+- **Persistent metrics and diagnostic logs prefer a rollback journal** (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Startup converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch leaves the database in its existing mode so an older connection can keep it open through an upgrade; a later uncontended open completes the conversion. Other mode-switch failures follow the existing startup fallback to memory.
 - **`/` and `/profiles` update in place.** Their polls patch `#content` from
   the fresh markup (`domPatch.ts`) instead of replacing it: nodes are matched
   by `data-key`/`id` (cards by profile id) or by position among unkeyed

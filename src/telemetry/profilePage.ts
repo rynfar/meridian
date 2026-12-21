@@ -1226,6 +1226,7 @@ function render(data, quotaData) {
 
   let html = '';
   let anyUpdating = false;
+  const selectionLabels = { priority: 'selected', sticky: 'default', 'active+priority': 'preferred' };
   if (profiles.length > 1) html += meridianReorder.noteHtml(reorderable, profiles.some(isChatGptProfile), grouped);
 
   for (let idx = 0; idx < slots.length; idx++) {
@@ -1235,10 +1236,13 @@ function render(data, quotaData) {
     // Per profile rather than against data.activeProfile: an instance serving
     // both providers has an active Claude account AND an active ChatGPT seat.
     const isActive = !!p.isActive;
+    const routing = slot.provider === 'claude' ? data.routing : 'active';
+    const selectionLabel = Object.hasOwn(selectionLabels, routing) ? selectionLabels[routing] : 'active';
+    const highlightsSelection = isActive && routing !== 'priority';
     const needsLogin = isUnusable({ loggedIn: p.loggedIn, error: (quotaById[p.id] || {}).error });
     const update = meridianCardStatus.updateOf(p, lastProfilesRequestedAt);
     if (update && update.state === 'updating') anyUpdating = true;
-    html += '<div class="profile-card provider-' + esc(slot.provider) + (isActive ? ' active' : '') + (needsLogin ? ' needs-login' : '') + (update && update.state === 'updating' ? ' updating" aria-busy="true' : '') + '" id="' + esc(profileAnchorElementId(p.id)) + '" data-id="' + esc(p.id) + '" data-index="' + idx + '" data-group="' + esc(slot.provider) + '" data-login-state="' + esc(loginStateById[p.id]) + '">';
+    html += '<div class="profile-card provider-' + esc(slot.provider) + (highlightsSelection ? ' active' : '') + (needsLogin ? ' needs-login' : '') + (update && update.state === 'updating' ? ' updating" aria-busy="true' : '') + '" id="' + esc(profileAnchorElementId(p.id)) + '" data-id="' + esc(p.id) + '" data-index="' + idx + '" data-group="' + esc(slot.provider) + '" data-login-state="' + esc(loginStateById[p.id]) + '">';
     html += '<div class="profile-card-header">';
     if (editingProfile === p.id) {
       html += "<input class=\\"rename-input\\" id=\\"rename-input\\" type=\\"text\\" value=\\"" + esc(p.id) + "\\" " + PROFILE_INPUT_ATTRS
@@ -1252,7 +1256,7 @@ function render(data, quotaData) {
     } else {
       if (reorderable && slot.size > 1) html += meridianReorder.handleHtml(p.id, idx, slot.place, slot.size);
       html += "<a class=\\"profile-name\\" href=\\"#" + esc(encodeURIComponent(p.id)) + "\\" title=\\"Link to this profile\\">" + esc(p.id) + "</a>";
-      if (isActive) html += "<span class=\\"profile-badge badge-active\\">active</span>";
+      if (isActive) html += '<span class="profile-badge' + (highlightsSelection ? ' badge-active' : '') + '">' + selectionLabel + '</span>';
       html += meridianProviders.badgeHtml(slot.provider, "profile-badge");
       // The allowance (20x, 5x) tells accounts apart; the type does not, as
       // every claude-max profile shares it. Without an allowance the type
@@ -1314,7 +1318,8 @@ function render(data, quotaData) {
     if (!isActive) {
       html += '<button class="switch-btn switch-to" onclick="switchProfile(&quot;'+esc(p.id)+'&quot;)">Switch to ' + esc(p.id) + '</button>';
     } else {
-      html += '<button class="switch-btn current" disabled>Currently active</button>';
+      const currentLabel = routing === 'priority' ? 'Selected for active routing' : 'Currently ' + selectionLabel;
+      html += '<button class="switch-btn current" disabled>' + currentLabel + '</button>';
     }
 
     html += '</div>';

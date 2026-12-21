@@ -6,7 +6,7 @@
  * happen and the same spy sees it; the no-plugin assertions against the
  * Claude path, where the same plugin does run.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -135,7 +135,7 @@ async function server(mode: string | undefined, plugin?: string) {
   else process.env.MERIDIAN_CHATGPT_CREDENTIALS = mode
   const pluginConfigPath = join(dir, "plugins.json")
   writeFileSync(pluginConfigPath, JSON.stringify({ plugins: plugin ? [{ path: plugin, enabled: true }] : [] }))
-  const proxy = createProxyServer({ port: 0, host: "127.0.0.1", pluginDir: join(dir, "no-plugins"), pluginConfigPath })
+  const proxy = createProxyServer({ port: 0, host: "127.0.0.1", silent: false, pluginDir: join(dir, "no-plugins"), pluginConfigPath })
   await proxy.initPlugins?.()
   return proxy
 }
@@ -207,6 +207,7 @@ describe("ChatGPT gateway routing", () => {
     const res = await app.fetch(responses(LUNA))
     expect(res.status).toBe(200)
     expect(res.headers.get("set-cookie")).toBeNull()
+    expect(res.headers.get("content-type")).toBe("text/event-stream")
     expect(await res.text()).toContain('"delta":"pong"')
 
     expect(upstreamCalls).toHaveLength(1)
@@ -394,6 +395,98 @@ describe("ChatGPT image generation", () => {
     expect(sdkCalls).toBe(0)
     expect(upstreamCalls).toHaveLength(0)
   })
+})
+
+describe("ChatGPT dispatch diagnostics", () => {
+  const message = "private-fixture-message https://example.test/?token=fixture-query-value"
+  const unknownName = "PrivateFixtureError"
+  const unknownCode = "PRIVATE_FIXTURE_CODE"
+  const getterMessage = "private-fixture-getter-error"
+
+  const cases = [
+    {
+      scenario: "the request aborts with a generic fetch rejection",
+      abort: true, result: new Error(message),
+      reason: "cancelled", name: "Error", code: undefined,
+    },
+    {
+      scenario: "fetch throws AbortError without aborting the request",
+      abort: false, result: new DOMException(message, "AbortError"),
+      reason: "upstream_unreachable", name: "AbortError", code: undefined,
+    },
+    {
+      scenario: "fetch wraps a network cause",
+      abort: false, result: new TypeError(message, { cause: Object.assign(new Error(message), { code: "ECONNREFUSED" }) }),
+      reason: "upstream_unreachable", name: "TypeError", code: "ECONNREFUSED",
+    },
+    {
+      scenario: "Bun fetch reports a direct network code",
+      abort: false, result: Object.assign(new Error(message), { code: "ConnectionRefused" }),
+      reason: "upstream_unreachable", name: "Error", code: "ConnectionRefused",
+    },
+    {
+      scenario: "fetch rejects with unrecognized metadata",
+      abort: false, result: Object.assign(new Error(message), { name: unknownName, code: unknownCode }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+    {
+      scenario: "reading the exception metadata throws",
+      abort: false,
+      result: Object.defineProperty(Object.assign(new Error(message), { code: "ECONNREFUSED" }), "name", {
+        get() { throw new Error(getterMessage) },
+      }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+    {
+      scenario: "a response throws during stream relabeling after fetch succeeds",
+      abort: false,
+      result: Object.defineProperty(new Response("fixture"), "headers", {
+        get() { throw new TypeError(getterMessage) },
+      }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+  ]
+
+  for (const { scenario, abort, result, reason, name, code } of cases) {
+    it(`records only safe diagnostics when ${scenario}`, async () => {
+      writePool([account(0), account(1)])
+      const { app } = await server("follow-external")
+      const controller = new AbortController()
+      respond = async () => {
+        if (abort) controller.abort(new Error("private-fixture-abort-reason"))
+        if (result instanceof Response) return result
+        throw result
+      }
+      const stderr = spyOn(console, "error").mockImplementation(() => undefined)
+
+      try {
+        const response = await app.fetch(new Request(responses(LUNA), { signal: controller.signal }))
+        expect(response.status).toBe(502)
+        expect(upstreamCalls.map(call => [call.url, call.accountId])).toEqual([[CODEX_URL, "workspace-0"]])
+        const body = await response.text()
+        if (abort) expect(body).toBe("")
+        else expect(JSON.parse(body)).toMatchObject({ error: { type: "api_error", code: null } })
+        const [metric] = telemetryStore.getRecent({ limit: 1 })
+        expect(metric).toMatchObject({ adapter: "chatgpt", status: 502, error: reason })
+        for (const key of ["errorStage", "errorName", "errorCode"]) expect(metric).not.toHaveProperty(key)
+
+        const logs = stderr.mock.calls.map(call => call.join("\n"))
+        const turnLogs = logs.filter(line => line.includes(` ${metric?.requestId} chatgpt `))
+        expect(turnLogs).toHaveLength(1)
+        const fields = [...(turnLogs[0]?.match(/\b(?:attempts|error(?:_stage|_name|_code)?)=\S+/g) ?? [])]
+        expect(fields.sort()).toEqual([
+          "attempts=0", `error=${reason}`, ...(result instanceof Response ? [] : ["error_stage=fetch"]),
+          ...(name ? [`error_name=${name}`] : []), ...(code ? [`error_code=${code}`] : []),
+        ].sort())
+        const diagnostics = JSON.stringify({ body, metric, logs })
+        for (const privateValue of ["private-fixture-message", "https://example.test/", "fixture-query-value", "private-fixture-abort-reason", unknownName, unknownCode, getterMessage]) {
+          expect(diagnostics).not.toContain(privateValue)
+        }
+      } finally {
+        stderr.mockRestore()
+      }
+    })
+  }
 })
 
 describe("follow-external never refreshes and never writes", () => {
@@ -924,33 +1017,30 @@ describe("owned mode signs its own seats in", () => {
   const post = (app: { fetch: (r: Request) => Response | Promise<Response> }, path: string, body: unknown) =>
     app.fetch(new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }))
 
+  async function awaitGatewayEvent<T>(event: Promise<T>, description: string): Promise<T> {
+    const deadline = Promise.withResolvers<never>()
+    const timeout = setTimeout(() => deadline.reject(new Error(`Timed out waiting for ${description}`)), 10_000)
+    try {
+      return await Promise.race([event, deadline.promise])
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
   let storeDir: string
   let storePath: string
   let codeExchanges = 0
-  let devicePolls = 0
-  let deviceEntered = false
   beforeEach(() => {
     storeDir = join(dir, "meridian-gpt")
     storePath = join(storeDir, "chatgpt-accounts.json")
     process.env.MERIDIAN_CHATGPT_STORE_PATH = storePath
     codeExchanges = 0
-    devicePolls = 0
-    deviceEntered = false
     __setChatGptLoginListenOverride(async () => null)
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
       if (url === TOKEN_URL && new URLSearchParams(String(init?.body)).get("grant_type") === "authorization_code") {
         codeExchanges++
         return new Response(JSON.stringify({ access_token: signedIn, refresh_token: "rt-signed-in", id_token: signedIn, expires_in: 3600 }), { status: 200, headers: { "content-type": "application/json" } })
-      }
-      if (url === "https://auth.openai.com/api/accounts/deviceauth/usercode") {
-        return Promise.resolve(Response.json({ device_auth_id: "dev-9", user_code: "WXYZ-0001", interval: "0" }))
-      }
-      if (url === "https://auth.openai.com/api/accounts/deviceauth/token") {
-        devicePolls++
-        return Promise.resolve(deviceEntered
-          ? Response.json({ authorization_code: "auth-9", code_challenge: "c", code_verifier: "v" })
-          : new Response("", { status: 403 }))
       }
       return mockFetch(input, init)
     }) as typeof fetch
@@ -1023,8 +1113,41 @@ describe("owned mode signs its own seats in", () => {
   })
 
   it("signs a seat in by device code under the name typed for it, keeping the derived id as an alias", async () => {
+    const seatId = "user-9__workspace-9"
+    const firstPoll = Promise.withResolvers<void>()
+    const nextPollReply = Promise.withResolvers<Response>()
+    let devicePolls = 0
+    const serve = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url === "https://auth.openai.com/api/accounts/deviceauth/usercode") {
+        return Response.json({ device_auth_id: "dev-9", user_code: "WXYZ-0001", interval: "0" })
+      }
+      if (url === "https://auth.openai.com/api/accounts/deviceauth/token") {
+        if (++devicePolls === 1) {
+          firstPoll.resolve()
+          return new Response(null, { status: 403 })
+        }
+        return nextPollReply.promise
+      }
+      return serve(input, init)
+    }) as typeof fetch
+
     const proxy = await server("owned")
-    await proxy.chatGpt!.acquire()
+    const { chatGpt } = proxy
+    if (!chatGpt) throw new Error("Expected the owned ChatGPT gateway")
+    await chatGpt.acquire()
+    const signInCompleted = Promise.withResolvers<void>()
+    const reportError = console.error.bind(console)
+    const signInLog = spyOn(console, "error").mockImplementation((...args) => {
+      const [line] = args
+      // This log follows both the store write and the login's state transition.
+      if (typeof line === "string" && line.startsWith(`[chatgpt] account ${seatId} `) && line.endsWith(" (device code)")) {
+        signInCompleted.resolve()
+      }
+      reportError(...args)
+    })
+    let pendingConnectId: string | undefined
     try {
       const refused = await post(proxy.app, "/profiles/chatgpt/connect/device", { name: "Not Valid!" })
       expect(refused.status).toBe(400)
@@ -1033,29 +1156,48 @@ describe("owned mode signs its own seats in", () => {
       const startedRes = await post(proxy.app, "/profiles/chatgpt/connect/device", { name: "work-pro" })
       expect(startedRes.status).toBe(200)
       const started = await startedRes.json() as { connectId: string; userCode: string; verificationUrl: string }
+      pendingConnectId = started.connectId
       expect(started).toMatchObject({ userCode: "WXYZ-0001", verificationUrl: "https://auth.openai.com/codex/device" })
+      const statusUrl = new URL("/profiles/chatgpt/connect/status", "http://localhost")
+      statusUrl.searchParams.set("connectId", started.connectId)
+      const getStatus = () => proxy.app.fetch(new Request(statusUrl.toString()))
 
-      const deadline = Date.now() + 10_000
-      while (devicePolls === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100))
-      expect(devicePolls).toBeGreaterThan(0)
+      await awaitGatewayEvent(firstPoll.promise, "the first device token request")
+      const pending = await getStatus()
+      expect(pending.status).toBe(200)
+      expect(await pending.json()).toMatchObject({ status: "waiting" })
       expect(codeExchanges).toBe(0)
-      deviceEntered = true
-      let status: { status?: string } = {}
-      while (status.status !== "completed" && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 100))
-        status = await (await proxy.app.fetch(new Request(`http://localhost/profiles/chatgpt/connect/status?connectId=${started.connectId}`))).json() as { status?: string }
-      }
-      expect(status).toMatchObject({ status: "completed", accountUserId: "user-9__workspace-9" })
+      expect(existsSync(storePath)).toBe(false)
+
+      nextPollReply.resolve(Response.json({ authorization_code: "auth-9", code_challenge: "c", code_verifier: "v" }))
+      await awaitGatewayEvent(signInCompleted.promise, "device sign-in to settle")
+      pendingConnectId = undefined
+      const status = await getStatus()
+      expect(status.status).toBe(200)
+      expect(await status.json()).toMatchObject({ status: "completed", accountUserId: seatId })
+      expect(devicePolls).toBe(2)
       expect(codeExchanges).toBe(1)
+      const stored = JSON.parse(readFileSync(storePath, "utf8")) as { accounts: Array<Record<string, unknown>> }
+      expect(stored.accounts).toEqual([expect.objectContaining({
+        accountUserId: seatId, accessToken: signedIn, refreshToken: "rt-signed-in", exchangeStartedAt: null,
+      })])
 
       const list = await (await proxy.app.fetch(new Request("http://localhost/profiles/list"))).json() as { profiles: Array<{ id: string; seat?: string; aliases?: string[] }> }
-      const seat = list.profiles.find(p => p.seat === "user-9__workspace-9")!
-      expect(seat.id).toBe("work-pro")
-      expect(seat.aliases).toContain("fresh-pace-9")
+      const seat = list.profiles.find(p => p.seat === seatId)
+      expect(seat?.id).toBe("work-pro")
+      expect(seat?.aliases).toContain("fresh-pace-9")
     } finally {
-      proxy.chatGpt!.release()
+      signInLog.mockRestore()
+      try {
+        if (pendingConnectId) await post(proxy.app, "/profiles/chatgpt/connect/cancel", { connectId: pendingConnectId })
+      } finally {
+        proxy.beginDrain?.()
+        nextPollReply.resolve(new Response(null, { status: 410 }))
+        await chatGpt.settle()
+        chatGpt.release()
+      }
     }
-  })
+  }, 30_000)
 
   it("signs a dead seat in again from its card under the same name, and refuses a sign-in as another seat", async () => {
     const proxy = await server("owned")
@@ -1237,54 +1379,68 @@ describe("owned mode signs its own seats in", () => {
         "https://api.openai.com/auth": { chatgpt_account_id: "workspace-8", chatgpt_account_user_id: seat },
       })}.sig`
       const issuedAt = NOW - 9 * day
+      const initialCredentials = { refreshToken: "rt-busy", accessToken: token(issuedAt) }
       writeFileSync(storePath, JSON.stringify({ version: 1, accounts: [{
         accountUserId: seat, accountId: "workspace-8", email: "busy@example.test",
-        refreshToken: "rt-busy", accessToken: token(issuedAt), expiresAt: issuedAt + 10 * day,
+        ...initialCredentials, expiresAt: issuedAt + 10 * day,
         tokenRotatedAt: issuedAt, exchangeStartedAt: null,
       }] }), { mode: 0o600 })
-      let started = false
-      let answer!: (response: Response) => void
+      const storedSeat = () => (JSON.parse(readFileSync(storePath, "utf8")) as { accounts: Array<Record<string, unknown>> }).accounts[0]
+      const started = Promise.withResolvers<void>()
+      const reply = Promise.withResolvers<Response>()
       const serve = globalThis.fetch
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
         if (url === TOKEN_URL && new URLSearchParams(String(init?.body)).get("grant_type") === "refresh_token") {
-          started = true
-          return new Promise<Response>(resolve => { answer = resolve })
+          started.resolve()
+          return reply.promise
         }
         return serve(input, init)
       }) as typeof fetch
       const proxy = await server("owned")
-      await proxy.chatGpt!.acquire()
+      const { chatGpt } = proxy
+      if (!chatGpt) throw new Error("Expected the owned ChatGPT gateway")
+      await chatGpt.acquire()
+      let pass: Promise<boolean> | undefined
       try {
         const listed = async () => {
           await proxy.app.fetch(new Request("http://localhost/v1/usage/quota/all"))
           const list = await (await proxy.app.fetch(new Request("http://localhost/profiles/list"))).json() as {
             profiles: Array<{ seat?: string; loggedIn: boolean; tokenState?: string; firstUnauthedAt?: number | null; renewals?: unknown[] }>
           }
-          return list.profiles.find(p => p.seat === seat)!
+          return list.profiles.find(p => p.seat === seat)
         }
         expect(await listed()).toMatchObject({ loggedIn: true, tokenState: "ok" })
 
-        const pass = proxy.chatGpt!.renewDue()
-        while (!started) await new Promise(resolve => setTimeout(resolve, 5))
-        expect(JSON.parse(readFileSync(storePath, "utf8")).accounts[0].exchangeStartedAt).not.toBeNull()
-        expect(await listed()).toMatchObject({ loggedIn: true, tokenState: "ok", renewals: [] })
+        pass = chatGpt.renewDue()
+        await awaitGatewayEvent(Promise.race([
+          started.promise,
+          pass.then(() => { throw new Error("Renewal ended without reaching the token endpoint") }),
+        ]), "the renewal token request")
+        const stamped = storedSeat()
+        expect(stamped).toMatchObject({ ...initialCredentials, exchangeStartedAt: expect.any(Number) })
+        expect(await awaitGatewayEvent(listed(), "the profile listing during renewal")).toMatchObject({ loggedIn: true, tokenState: "ok", renewals: [] })
 
         if (ending === "renewed") {
-          answer(Response.json({ access_token: token(Date.now()), refresh_token: "rt-renewed", expires_in: 10 * 86_400 }))
+          const renewedToken = token(Date.now())
+          reply.resolve(Response.json({ access_token: renewedToken, refresh_token: "rt-renewed", expires_in: 10 * 86_400 }))
           expect(await pass).toBe(true)
           expect(await listed()).toMatchObject({ loggedIn: true, tokenState: "ok", renewals: [{ outcome: "rotated" }] })
+          expect(storedSeat()).toMatchObject({ accessToken: renewedToken, refreshToken: "rt-renewed", exchangeStartedAt: null })
         } else {
-          answer(new Response(JSON.stringify({ error: { code: "refresh_token_reused" } }), { status: 401, headers: { "content-type": "application/json" } }))
+          reply.resolve(Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 }))
           expect(await pass).toBe(false)
           const after = await listed()
           expect(after).toMatchObject({ loggedIn: false, tokenState: "requires_reauth" })
-          expect(after.renewals).toEqual([{ at: expect.any(Number), outcome: "refused", cause: "refresh token already used" }])
+          expect(after?.renewals).toEqual([{ at: expect.any(Number), outcome: "refused", cause: "refresh token already used" }])
+          expect(storedSeat()).toMatchObject({ ...initialCredentials, exchangeStartedAt: stamped?.exchangeStartedAt })
         }
       } finally {
-        proxy.chatGpt!.release()
+        reply.resolve(new Response(null, { status: 503 }))
+        await Promise.allSettled([pass])
+        chatGpt.release()
       }
-    })
+    }, 30_000)
   }
 
   // chatgpt.com refused the access token of a seat whose refresh token was

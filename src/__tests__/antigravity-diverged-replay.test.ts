@@ -25,7 +25,9 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       { role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "completed receipt" }] },
     ] }
     const failed = await send({ ...followup, stream: true })
-    expect(await failed.text()).toContain("event: error")
+    expect(failed.status).toBe(502) // failed before any content: exact real status, not a committed stream
+    expect(failed.headers.get("content-type")).not.toContain("text/event-stream")
+    expect(await failed.text()).toContain("error")
     const retry = await send(followup)
     expect(retry.status).toBe(200)
     expect(await retry.text()).toContain("completed receipt")
@@ -81,8 +83,10 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       const response = await send(body)
       const text = await response.text()
       if (stream) {
-        expect(text).toContain('"type":"rate_limit_error"')
-        expect(text).toContain('"retry_after":1')
+        // Refused before any output: a real 429, so gateways can fail over.
+        expect(response.status).toBe(429)
+        expect(response.headers.get("retry-after")).toBe("1")
+        expect(text).toContain("Quota exhausted")
       } else {
         expect(response.status).toBe(429)
         expect(response.headers.get("retry-after")).toBe("1")
@@ -129,6 +133,22 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
     expect(runtime.runs.has(old.id)).toBe(false)
     expect(runtime.requests[0]?.continuation).toBe("history-replay")
     expect(JSON.stringify([...runtime.runs.values()][0]?.history)).toContain("Do not write; explain the receipt instead.")
+  })
+
+  for (const native of [false, true]) it(`continues the pending process when the client trims earlier assistant text${native ? " (native grants on)" : ""}`, async () => {
+    const { send, runtime } = fixture(native)
+    const prior = (text: string) => [{ role: "user", content: "Hello" }, { role: "assistant", content: [{ type: "text", text }] }]
+    const initial = { model: "fixture-model", tools: [tool], messages: [...prior("Earlier answer.\n"), { role: "user", content: "Run lookup" }] }
+    const first = await (await send(initial)).json() as { content: Array<{ id: string }> }
+    const old = [...runtime.runs.values()][0]!
+    const response = await send({ ...initial, messages: [...prior("Earlier answer."), { role: "user", content: "Run lookup" },
+      { role: "assistant", content: first.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "receipt" }] },
+    ] })
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain("receipt")
+    expect(runtime.requests[0]?.continuation).toBe("tool-result")
+    expect(runtime.runs.has(old.id)).toBe(true)
   })
 
   it("waits for join and claims even the removed IDs of the old delivered batch", async () => {

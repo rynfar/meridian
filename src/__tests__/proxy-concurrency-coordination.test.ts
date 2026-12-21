@@ -26,6 +26,7 @@ let activeQueries = 0
 let maxActiveQueries = 0
 let queryCalls = 0
 let controls: AttemptControl[] = []
+let heldAttempts: readonly ReturnType<typeof deferredAttempt>[] | undefined
 let capturedParams: Array<{ prompt?: unknown; options?: { resume?: string; resumeSessionAt?: string; sessionId?: string; env?: Record<string, string> } }> = []
 let rateLimitWorkQueries = false
 let loggedEvents: Array<{ event: string; fields?: Record<string, unknown> }> = []
@@ -42,7 +43,9 @@ installSdkMock(() => ({
   query: (params: { options?: { resume?: string; sessionId?: string; env?: Record<string, string> } }) => {
     capturedParams.push(params)
     queryCalls++
-    const control = deferredAttempt()
+    const held = heldAttempts?.[queryCalls - 1]
+    const control = held ?? deferredAttempt()
+    if (heldAttempts && !held) control.release()
     controls.push(control)
     const sessionId = resolveMockSdkSessionId(params.options, `sdk-concurrency-${queryCalls}`)
     const generator = (async function* () {
@@ -297,6 +300,18 @@ function observeTurnArrival(sessionId: string) {
   return { arrived, restore: () => observer.mockRestore() }
 }
 
+async function within<T>(event: Promise<T>, description: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${description}`)), 5_000)
+  })
+  try {
+    return await Promise.race([event, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function waitForControl(index: number, timeoutMs = 3000): Promise<AttemptControl> {
   const deadline = Date.now() + timeoutMs
   while (!controls[index]) {
@@ -324,6 +339,7 @@ describe("SDK and Session concurrency coordination", () => {
     maxActiveQueries = 0
     queryCalls = 0
     controls = []
+    heldAttempts = undefined
     capturedParams = []
     rateLimitWorkQueries = false
     loggedEvents = []
@@ -1325,31 +1341,46 @@ describe("SDK and Session concurrency coordination", () => {
     // An unrelated earlier mapping on work, visible at arrival, so the
     // conversation is restored there and fails over to hot.
     await storeSharedSession(`work:${sessionId}`, "work-earlier-sdk", 2, "work-lineage", ["old-c", "old-d"])
+    // If the guard regresses, let an unexpected hot SDK attempt complete so
+    // the HTTP assertion fails rather than leaving that attempt blocked.
+    heldAttempts = []
+    const abort = new AbortController()
     const lease = await processSessionTurns.acquire(`session:${sessionId}`)
-    const pending = app.fetch(request([{ role: "user", content: "stale body" }], sessionId))
-
-    // Let handleWithQueue take its coherent arrival snapshot, then make a new
-    // profile and its durable mapping visible before the queued turn is granted.
-    await Bun.sleep(20)
-    profiles.push({ id: "hot", claudeConfigDir: "/tmp/meridian-test-hot-new" })
-    // Older than work's mapping, so the restore still picks work.
-    const clock = spyOn(Date, "now").mockReturnValue(Date.now() - 60 * 60_000)
+    const arrival = observeTurnArrival(sessionId)
+    const pending = Promise.resolve(app.fetch(request(
+      [{ role: "user", content: "stale body" }], sessionId, false, {}, abort.signal,
+    )))
     try {
-      await storeSharedSession(`hot:${sessionId}`, "hot-existing-sdk", 2, "hot-lineage", ["old-a", "old-b"])
-    } finally {
-      clock.mockRestore()
-    }
-    rateLimitWorkQueries = true
-    lease.release()
+      // Registration is synchronous with the arrival snapshot. Install the
+      // newer generation while the request is still queued behind the lease.
+      await within(arrival.arrived, "the stale turn to enter the session queue")
+      expect(queryCalls).toBe(0)
+      profiles.push({ id: "hot", claudeConfigDir: "/tmp/meridian-test-hot-new" })
+      // Older than work's mapping, so the restore still picks work.
+      const clock = spyOn(Date, "now").mockReturnValue(Date.now() - 60 * 60_000)
+      try {
+        await storeSharedSession(`hot:${sessionId}`, "hot-existing-sdk", 2, "hot-lineage", ["old-a", "old-b"])
+      } finally {
+        clock.mockRestore()
+      }
+      rateLimitWorkQueries = true
+      lease.release()
 
-    const response = await pending
-    expect(response.status).toBe(400)
-    expect((await response.json() as { error?: { message?: string } }).error?.message)
-      .toContain("advanced while the request was waiting")
-    expect(capturedParams.length).toBeGreaterThan(0)
-    expect(capturedParams.every((params) =>
-      params.options?.env?.CLAUDE_CONFIG_DIR?.includes("hot-work") === true
-    )).toBe(true)
+      const response = await within(pending, "the stale turn to be rejected")
+      expect(response.status).toBe(400)
+      expect((await response.json() as { error?: { message?: string } }).error?.message)
+        .toContain("advanced while the request was waiting")
+      expect(capturedParams.length).toBeGreaterThan(0)
+      expect(capturedParams.every((params) =>
+        params.options?.env?.CLAUDE_CONFIG_DIR?.includes("hot-work") === true
+      )).toBe(true)
+      expect(readSessionStoreSnapshot()[`hot:${sessionId}`]?.claudeSessionId).toBe("hot-existing-sdk")
+    } finally {
+      arrival.restore()
+      abort.abort()
+      lease.release()
+      await Promise.allSettled([pending])
+    }
   }, 10_000)
 
   it("lets a declared concurrent flow replay instead of refusing it", async () => {
@@ -1358,19 +1389,40 @@ describe("SDK and Session concurrency coordination", () => {
     // flows that worked before turn coordination existed.
     const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
     const messages = [{ role: "user", content: "same request" }]
-    const firstP = app.fetch(request(messages, "declared-flow"))
-    const firstControl = await waitForControl(0)
-    const secondP = app.fetch(
-      request(messages, "declared-flow", false, { "x-meridian-source": "subagent-scout" }),
-    )
+    const sessionId = "declared-flow"
+    const abort = new AbortController()
+    const firstControl = deferredAttempt()
+    heldAttempts = [firstControl]
+    const firstP = Promise.resolve(app.fetch(request(messages, sessionId, false, {}, abort.signal)))
+    let secondP: Promise<Response> | undefined
+    try {
+      await within(firstControl.started, "the winning SDK attempt to start")
+      const arrival = observeTurnArrival(sessionId)
+      try {
+        secondP = Promise.resolve(app.fetch(request(
+          messages, sessionId, false, { "x-meridian-source": "subagent-scout" }, abort.signal,
+        )))
+        await within(arrival.arrived, "the declared flow to enter the session queue")
+        expect(queryCalls).toBe(1)
+      } finally {
+        arrival.restore()
+      }
 
-    firstControl.release()
-    expect((await firstP).status).toBe(200)
-
-    const secondControl = await waitForControl(1)
-    secondControl.release()
-    expect((await secondP).status).toBe(200)
-    expect(queryCalls).toBe(2)
+      firstControl.release()
+      expect((await within(firstP, "the winner to finish")).status).toBe(200)
+      expect((await within(secondP, "the declared flow to finish")).status).toBe(200)
+      expect(queryCalls).toBe(2)
+      expect(capturedParams[1]?.options?.resume).toBeUndefined()
+      expect(capturedParams[1]?.options?.resumeSessionAt).toBeUndefined()
+      const replaySessionId = capturedParams[1]?.options?.sessionId
+      expect(replaySessionId).toBeDefined()
+      expect(replaySessionId).not.toBe(capturedParams[0]?.options?.sessionId)
+      expect(readSessionStoreSnapshot()[sessionId]?.claudeSessionId).toBe(replaySessionId)
+    } finally {
+      abort.abort()
+      firstControl.release()
+      await Promise.allSettled([firstP, secondP])
+    }
   })
 
   it("lets an OpenCode subagent mode replay instead of refusing it", async () => {

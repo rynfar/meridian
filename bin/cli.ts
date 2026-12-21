@@ -63,6 +63,7 @@ Environment variables:
   MERIDIAN_AGY_TURN_MAX_DURATION_MS Absolute turn deadline including tool waits (default: 7200000)
   MERIDIAN_AGY_TURN_TIMEOUT_MS      Per-model-phase deadline, excluding client tool waits (default: 300000)
   MERIDIAN_AGY_TOOL_TIMEOUT_MS      Idle client-tool wait (default: 60000)
+  MERIDIAN_AGY_STREAM_HOLD_MS       Hold SSE 200 commit until validated output (default: 45000; max: 90000; 0 disables)
   MERIDIAN_AGY_MAX_CONCURRENT       Maximum CLI processes (default: 4)
   MERIDIAN_AGY_MAX_TOOL_CALLS       Client calls per live process (default: 256; range: 1–65536)
   MERIDIAN_AGY_PLUGIN_PATHS         JSON array of Antigravity plugin modules

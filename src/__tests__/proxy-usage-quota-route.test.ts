@@ -326,9 +326,9 @@ describe("GET /v1/usage/quota/all — null attribution", () => {
     return await res.json() as { profiles: Array<Omit<UsageEntryFields, "error"> & { id: string; error: string | null }> }
   }
 
-  it("reports no_token when there is no cooldown", async () => {
+  it("does not infer a missing token from an unexplained null snapshot", async () => {
     const body = await fetchAll()
-    expect(body.profiles.map(p => p.error)).toEqual(["no_token"])
+    expect(body.profiles.map(p => p.error)).toEqual(["upstream_error"])
     expect(body.profiles.map(p => p.bankedResets)).toEqual([null])
   })
 
@@ -349,7 +349,7 @@ describe("GET /v1/usage/quota/all — null attribution", () => {
       { id: "personal", claudeConfigDir: "/tmp/meridian-quota-personal" },
     ])
     expect(body.profiles.find(p => p.id === "work")?.error).toBe("rate_limited")
-    expect(body.profiles.find(p => p.id === "personal")?.error).toBe("no_token")
+    expect(body.profiles.find(p => p.id === "personal")?.error).toBe("upstream_error")
   })
 
   it("serves normalized grant metadata on each profile's last good quota snapshot", async () => {

@@ -285,7 +285,7 @@ function profilesPage(answer: { status: number; body: unknown } = { status: 200,
   const asked: string[] = []
   const posted: Array<Record<string, unknown>> = []
   const sandbox: Record<string, unknown> = {
-    freeResetView, freeResetOutcomeText, esc: textEsc, Date, JSON, Number, Math, String, Object,
+    freeResetView, freeResetOutcomeText, esc: textEsc, Date: { now: () => NOW }, JSON, Number, Math, String, Object,
     labelForWindow: (w: string) => (w === "seven_day_fable" ? "7d Fable" : w),
     redeemingReset: null, resetOutcomes: Object.create(null), refreshes: 0, accept: true,
     confirm: (text: string) => { asked.push(text); return sandbox.accept },
@@ -403,7 +403,7 @@ describe("/profiles draws one block per kind", () => {
 
 describe("/ shows one row per kind and never redeems", () => {
   const rows = (raw: unknown, quota: unknown = LIVE): string => {
-    const context = createContext({ freeResetView, Date })
+    const context = createContext({ freeResetView, Date: { now: () => NOW } })
     runInContext(pageFunctions(landingHtml, ["esc", "freeResetRows"]), context)
     return runInContext("freeResetRows(freeResetView(raw, Date.now(), quota))", Object.assign(context, { raw, quota })) as string
   }

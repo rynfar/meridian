@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { createSseTranslator, translateOpenAiToAnthropic, translateAnthropicToOpenAi, type AnthropicResponse, type AnthropicSseEvent } from '../openai'
 import { createResponsesSseTranslator, translateResponsesToAnthropic, translateAnthropicToResponses, buildResponsesToolAliases, responsesToolAlias, resolveCodexThreadIdentity } from '../openaiResponses'
 import type { AgResponseJobs, AgResponseEvent } from './antigravityJobs'
-import { AntigravityError, parseAgRequest } from './antigravityProtocol'
+import { AntigravityError, parseAgRequest, resolveAgRequest } from './antigravityProtocol'
 import { AgResponseStore, agResponseScope } from './antigravityResponses'
 
 const json = z.record(z.string(), z.unknown())
@@ -26,7 +26,7 @@ const chatSchema = z.object({
   tool_choice: choice.optional(), parallel_tool_calls: z.boolean().optional(),
   stream: z.boolean().optional(), stream_options: z.object({ include_usage: z.boolean().optional() }).strict().optional(),
   max_tokens: z.number().int().positive().optional(), max_completion_tokens: z.number().int().positive().optional(),
-  reasoning_effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional(), response_format: format.optional(),
+  reasoning_effort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(), response_format: format.optional(),
   temperature: z.number().optional(), top_p: z.number().optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(), n: z.literal(1).optional(), store: z.literal(false).optional(), user: z.string().optional(),
 }).strict()
@@ -52,7 +52,7 @@ const responsesSchema = z.object({
   tools: z.array(z.union([responseTool, z.object({ type: z.literal('namespace'), name: z.string(), description: z.string().optional(), tools: z.array(responseTool) }).strict()])).optional(),
   tool_choice: z.union([z.enum(['auto', 'none', 'required']), z.object({ type: z.enum(['function', 'custom']), name: z.string(), namespace: z.string().optional() }).strict()]).optional(),
   parallel_tool_calls: z.boolean().optional(), stream: z.boolean().optional(), max_output_tokens: z.number().int().positive().optional(),
-  reasoning: z.object({ effort: z.enum(['low', 'medium', 'high']).optional(), summary: z.literal('auto').optional() }).strict().optional(),
+  reasoning: z.object({ effort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(), summary: z.literal('auto').optional() }).strict().optional(),
   include: z.array(z.literal('reasoning.encrypted_content')).optional(),
   prompt_cache_key: z.string().max(256).optional(), client_metadata: z.record(z.string(), z.string()).optional(),
   text: z.object({ format: z.union([z.object({ type: z.literal('text') }).strict(), z.object({ type: z.literal('json_schema'), name: z.string(), schema: json, strict: z.boolean().optional() }).strict()]) }).strict().optional(),
@@ -131,16 +131,16 @@ export async function agOpenai(request: Request, raw: unknown, responses: boolea
   const normalizePart = (part: z.infer<typeof responsePart>) => part.type === 'input_audio' ? { type: 'input_text' as const, text: media.audio(part.input_audio.data, part.input_audio.format) } : part.type === 'input_file' ? { type: 'input_text' as const, text: media.file(part.file_data, part.filename) } : part
   const chat = 'messages' in data ? { ...data, messages: data.messages.map(message => ({ ...message, content: Array.isArray(message.content) ? message.content.map(part => part.type === 'input_audio' ? { type: 'text' as const, text: media.audio(part.input_audio.data, part.input_audio.format) } : part) : message.content })) } : undefined
   const resp = 'input' in data ? { ...data, input: Array.isArray(data.input) ? data.input.map(item => 'content' in item ? { ...item, content: typeof item.content === 'string' ? item.content : item.content.map(normalizePart) } : item.type === 'function_call_output' ? { ...item, output: typeof item.output === 'string' ? item.output : item.output.map(normalizePart) } : item) : data.input } : undefined
-  const translated = chat ? translateOpenAiToAnthropic({ ...chat, reasoning_effort: undefined, messages: chat.messages.map(message => ({ ...message, content: message.content ?? "" })) }, { preserveConversationHistory: true, preserveThinkingText: true }) : translateResponsesToAnthropic(resp!)
+  const requestedEffort = chat?.reasoning_effort
+  const geminiFamily = chat && requestedEffort && requestedEffort !== 'minimal' && requestedEffort !== 'max'
+    ? /^(gemini-[a-zA-Z0-9._-]+)-(low|medium|high|xhigh)$/.exec(chat.model)?.[1] : undefined
+  const translated = chat ? translateOpenAiToAnthropic({ ...chat, reasoning_effort: geminiFamily ? undefined : requestedEffort, messages: chat.messages.map(message => ({ ...message, content: message.content ?? "" })) }, { preserveConversationHistory: true, preserveThinkingText: true }) : translateResponsesToAnthropic(resp!)
   if (!translated) throw new AntigravityError('OpenAI request has no supported conversation')
   for (const message of translated.messages) if (message.role === 'assistant' && Array.isArray(message.content) && message.content.some(block => block.type === 'tool_use')) message.content = message.content.filter(block => block.type !== 'text' || block.text !== '')
   const selection = data.tool_choice
   const selectedName = typeof selection === 'object' ? 'function' in selection ? selection.function.name : selection.namespace || selection.type === 'custom' ? responsesToolAlias(selection.namespace, selection.name) : selection.name : undefined
   const toolChoice = selection === 'none' ? { type: 'none' } : selection === 'required' ? { type: 'any' } : typeof selection === 'object' ? { type: 'tool', name: selectedName } : { type: 'auto' }
   if (data.parallel_tool_calls === false && toolChoice.type !== 'none') Object.assign(toolChoice, { disable_parallel_tool_use: true })
-  const requestedEffort = chat?.reasoning_effort
-  const geminiFamily = chat && requestedEffort ? /^(gemini-[a-zA-Z0-9._-]+)-(low|medium|high|xhigh)$/.exec(chat.model)?.[1] : undefined
-  if (requestedEffort === 'xhigh' && !geminiFamily) throw new AntigravityError('Extra high reasoning effort requires a Gemini model variant from GET /v1/models')
   const model = geminiFamily ? `${geminiFamily}-${requestedEffort}` : translated.model
   const effort = geminiFamily ? undefined : requestedEffort ?? resp?.reasoning?.effort
   const outputFormat = resp?.text?.format
@@ -159,7 +159,9 @@ export async function agOpenai(request: Request, raw: unknown, responses: boolea
     ...(chat?.stop !== undefined ? { stop_sequences: typeof chat.stop === 'string' ? [chat.stop] : chat.stop } : {}),
     output_config: { ...translated.output_config, ...(effort ? { effort } : {}), ...(outputFormat?.type === 'json_schema' ? { format: { type: 'json_schema', schema: outputFormat.schema } } : {}) },
   }
-  const validatedBody = parseAgRequest(body)
+  const validatedBody = chat && effort && execution?.availableModels
+    ? (await resolveAgRequest(body, false, execution.availableModels)).request
+    : parseAgRequest(body)
   if (execution?.countTokens) return Response.json({ object: 'response.input_tokens', ...estimateAgTokens(validatedBody) }, { headers: { 'x-meridian-token-count': 'estimate' } })
   if (geminiFamily && execution?.availableModels && !(await execution.availableModels()).includes(model)) {
     throw new AntigravityError(`Antigravity model variant ${model} is unavailable; use GET /v1/models for account model slugs`)

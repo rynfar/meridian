@@ -18,11 +18,17 @@ import { expectedDurable, type EffectName, type InjectionSnapshot }
 import { observeLifecycleState } from "./fixtures/bookkeeping-lifecycle-observer"
 import { writeMappingRow } from "../proxy/session/bookkeeping/mappings"
 import { persistedCanonicalLocator } from "../proxy/session/bookkeeping/locator"
+import type { TranscriptResourceState } from "../proxy/session/bookkeeping/types"
 
-/** Write ordinal of the faulted COMMIT, the committed transactions before it inside the same
- * operation, the durable effect of the faulted transaction itself once its COMMIT happened,
- * and what a clean repeat of the whole operation commits after a rolled-back fault. */
-interface Path { ordinal?: number; committedBefore?: EffectName[]; faulted: EffectName; retry?: EffectName[] }
+/** Expected pending resource state at the faulted COMMIT, the committed transactions before it
+ * inside the same operation, the durable effect of the faulted transaction itself once its COMMIT
+ * happened, and what a clean repeat of the whole operation commits after a rolled-back fault. */
+interface Path {
+  targetState?: TranscriptResourceState
+  committedBefore?: EffectName[]
+  faulted: EffectName
+  retry?: EffectName[]
+}
 const paths: Record<string, Path> = {
   acquire: { faulted: "acquire" }, attachExecutor: { faulted: "attachExecutor" }, release: { faulted: "release" },
   releaseJoined: { faulted: "releaseJoined" }, retryDeferred: { faulted: "retryDeferred" },
@@ -30,14 +36,15 @@ const paths: Record<string, Path> = {
   register: { faulted: "register" }, commit: { faulted: "commit" }, abandon: { faulted: "abandon" },
   publish: { faulted: "publish" }, attachPinned: { faulted: "attachPinned" }, claimDeletion: { faulted: "claimDeletion" },
   attachDeletion: { faulted: "attachDeletion" }, finishDeletion: { faulted: "finishDeletion" },
-  reconcileRescue: { faulted: "reconcileRescue" },
-  // Write 1 is the rescue page, which commits no change in this fixture; write 2 is the retirement page.
-  reconcileRetire: { ordinal: 2, faulted: "reconcileRetire" },
-  "runGc: reconcile retire page": { ordinal: 2, faulted: "reconcileRetire",
+  // Match the target resource's uncommitted state rather than commit ordinals so skipped no-op
+  // reconcile transactions cannot shift the faulted write.
+  reconcileRescue: { targetState: "live", faulted: "reconcileRescue" },
+  reconcileRetire: { targetState: "retired", faulted: "reconcileRetire" },
+  "runGc: reconcile retire page": { targetState: "retired", faulted: "reconcileRetire",
     retry: ["reconcileRetire", "claimDeletion", "finishDeletion"] },
-  // Deletion phase of the public runGc: writes 3 and 4 are the claim and the finish of the first candidate.
-  "runGc: deletion claim": { ordinal: 3, committedBefore: ["reconcileRetire"], faulted: "claimDeletion" },
-  "runGc: deletion finish": { ordinal: 4, committedBefore: ["reconcileRetire", "claimDeletion"], faulted: "finishDeletion" },
+  "runGc: deletion claim": { targetState: "deleting", committedBefore: ["reconcileRetire"], faulted: "claimDeletion" },
+  "runGc: deletion finish": { targetState: "deleted", committedBefore: ["reconcileRetire", "claimDeletion"],
+    faulted: "finishDeletion" },
   runDeletionPhase: { faulted: "claimDeletion", retry: ["claimDeletion", "finishDeletion"] },
 }
 const publication = (method: string) => method === "publish" || method === "attachPinned"
@@ -111,7 +118,14 @@ for (const [method, path] of Object.entries(paths)) for (const point of ["busy-b
       }
       clock = context.now
       const before = snapshot()
-      injection.arm(point satisfies LifecycleCommitFault, path.ordinal ?? 1)
+      const match = path.targetState
+        ? (db: Parameters<typeof injection.executeTransaction>[0]) => {
+            const row = db.prepare("SELECT state FROM resources WHERE key=?").get(context.key) as
+              { state: string } | undefined
+            return row?.state === path.targetState
+          }
+        : undefined
+      injection.arm(point satisfies LifecycleCommitFault, 1, match)
       const expected = point === "busy-before" ? BookkeepingBusyError : BookkeepingCommitUncertainError
       // Joined release deliberately absorbs retryable lock errors; it is retried by GC.
       if (method === "releaseJoined" && point === "busy-before") await operation()

@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises"
 import { hostname } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { setTimeout as waitForLockRetry } from "node:timers/promises"
 import {
   SIDECAR_VERSION, allocateLifecycleGeneration, isRecord, parseLegacySidecar, serializeLegacySidecar,
@@ -62,9 +63,16 @@ import {
   getRecoveryClaimPath,
   getRecoveryClaimTombstonePath,
   parseRecoveryClaimOwnerJson,
-  recoveryClaimOwnerIsDead,
+  recoveryClaimIsAbandoned,
   type RecoveryClaimOwner,
 } from "./session/recoveryClaim"
+import {
+  abandonedBySelf,
+  dropLockToken,
+  holdLockToken,
+  lockRegistryId,
+  retryAbandonedLockRelease,
+} from "./session/liveLockTokens"
 import {
   captureProcessIncarnation,
   parseProcessIncarnation,
@@ -134,9 +142,28 @@ export interface SessionLifecycleOptions {
   /** Stops new deletion claims once elapsed; a started claim keeps its own
    * budgets (deletionTimeoutMs plus deletionHandshakeTimeoutMs). */
   runTimeoutMs?: number
+  /** Maximum transcripts sharing one configDir deleted per SDK child process. */
+  deletionBatchSize?: number
   /** Test seam. Overrides the resolved @anthropic-ai/claude-agent-sdk module the
    * deletion child imports, so the fenced-delete path can run against a stub. */
   sdkModuleUrl?: string
+}
+
+export interface BatchDeletionItem {
+  key: string
+  locator: TranscriptLocator
+  deletionToken: string
+}
+
+export interface BatchDeletionVerdict {
+  key: string
+  status: "deleted" | "not_found" | "failed"
+  error?: string
+}
+
+export interface BatchDeletionResult {
+  verdicts: Map<string, BatchDeletionVerdict>
+  failure?: unknown
 }
 
 export interface ActiveTranscriptLease {
@@ -1013,7 +1040,7 @@ class TranscriptAlreadyAbsentError extends Error {}
  * Frozen so that neither a consumer nor a test can swap a member under the JSON path. */
 export const sessionDeletionRuntime = Object.freeze({
   processGroupIsEmpty,
-  deleteWithSdkChild, awaitCustomDeleter, isNotFoundError, DeletionStillRunningError,
+  deleteWithSdkChild, deleteBatchWithSdkChild, awaitCustomDeleter, isNotFoundError, DeletionStillRunningError,
   maxDeletes: DEFAULT_MAX_DELETES, timeoutMs: DEFAULT_DELETE_TIMEOUT_MS,
   retryBaseMs: DEFAULT_RETRY_BASE_MS, retryMaxMs: DEFAULT_RETRY_MAX_MS,
 })
@@ -1338,6 +1365,440 @@ try {
   }
 }
 
+async function deleteBatchWithSdkChild(
+  configDir: string,
+  items: readonly BatchDeletionItem[],
+  timeoutMs: number,
+  attachExecutor: (
+    executor: ProcessIncarnation,
+    processGroupId: number,
+    signal: AbortSignal,
+  ) => Promise<void>,
+  options: SessionLifecycleOptions,
+): Promise<BatchDeletionResult> {
+  if (items.length === 0) return { verdicts: new Map() }
+  const handshakeTimeoutMs = option(
+    options.deletionHandshakeTimeoutMs,
+    DEFAULT_DELETE_TIMEOUT_MS,
+    "deletionHandshakeTimeoutMs",
+  )
+  const sdkUrl = options.sdkModuleUrl ?? import.meta.resolve("@anthropic-ai/claude-agent-sdk")
+  const gateDirectory = join(getStoreDir(options), "deletion-gates")
+  await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
+  const gatePath = join(gateDirectory, `${items[0]!.deletionToken}.go`)
+  await unlink(gatePath).catch((error) => {
+    if (!hasCode(error, "ENOENT")) throw error
+  })
+  const resultPrefix = `__MERIDIAN_GC_BATCH_RESULT_${randomUUID()}__:`
+  const payload = JSON.stringify(items.map((item) => ({
+    key: item.key,
+    sessionId: item.locator.sessionId,
+    projectDir: item.locator.projectDir ?? "",
+    absentPhrase: sessionAbsentPhrase(item.locator.sessionId),
+  })))
+  // Deliver the batch payload over stdin (fd 0) rather than env or a temp file
+  // so long paths across 32 items cannot hit ARG_MAX / env limits and a parent
+  // crash leaves no extra residue inside deletion-gates/.
+  const script = `
+const { existsSync } = await import("node:fs");
+const { setTimeout: wait } = await import("node:timers/promises");
+const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
+while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
+  if (Date.now() >= gateDeadline) process.exit(75);
+  await wait(10);
+}
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const batch = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+const sdk = await import(process.env.MERIDIAN_GC_SDK_URL);
+const emitVerdict = (verdict) => {
+  process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.stringify(verdict) + "\\n");
+};
+for (const item of batch) {
+  const opts = item.projectDir ? { dir: item.projectDir } : undefined;
+  const absent = (message) => message.includes(item.absentPhrase);
+  try {
+    await sdk.deleteSession(item.sessionId, opts);
+    emitVerdict({ key: item.key, status: "deleted" });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("not found") && opts) {
+      try {
+        await sdk.deleteSession(item.sessionId);
+        emitVerdict({ key: item.key, status: "deleted" });
+        continue;
+      } catch (fallbackError) {
+        const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+        if (absent(fallbackMessage)) {
+          emitVerdict({ key: item.key, status: "not_found" });
+        } else {
+          emitVerdict({ key: item.key, status: "failed", error: fallbackMessage.slice(0, 1000) });
+        }
+        continue;
+      }
+    }
+    if (absent(message)) {
+      emitVerdict({ key: item.key, status: "not_found" });
+    } else {
+      emitVerdict({ key: item.key, status: "failed", error: message.slice(0, 1000) });
+    }
+  }
+}
+`
+  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+    env: {
+      ...process.env,
+      CLAUDE_CONFIG_DIR: configDir,
+      MERIDIAN_GC_SDK_URL: sdkUrl,
+      MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
+      MERIDIAN_GC_GATE_PATH: gatePath,
+      MERIDIAN_GC_GATE_TIMEOUT_MS: String(
+        timeoutMs
+        + handshakeTimeoutMs
+        + processIncarnationProbeBudgetMs(),
+      ),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  })
+  const originalClosure = deletionChildClosure(child)
+  trackSessionDeletionCleanup(getStoreDir(options), originalClosure.then(async () => {
+    if (process.platform === "win32" || !child.pid) return
+    while (!processGroupIsEmpty(child.pid)) {
+      await new Promise<void>(resolve => { const timer = setTimeout(resolve, 25); timer.unref?.() })
+    }
+  }))
+  const MAX_BATCH_STDOUT_BYTES = 512 * 1024
+  const MAX_BATCH_STDERR_BYTES = 64 * 1024
+  const MAX_BATCH_VERDICT_CHARS = 512 * 1024
+  const stdoutDecoder = new StringDecoder("utf8")
+  const stderrDecoder = new StringDecoder("utf8")
+  const expectedKeys = new Set(items.map((item) => item.key))
+  const verdicts = new Map<string, BatchDeletionVerdict>()
+  let stdout = ""
+  let stderr = ""
+  // Track random-UUID-tagged per-item verdict lines independently of the
+  // capped diagnostic stdout buffer so noisy SDK logs cannot drop verdicts.
+  let lineTail = ""
+  let discardingLine = false
+  let stdoutFlushed = false
+  let stderrFlushed = false
+  let monitoringTimeout = false
+  let idleDeadline = 0
+  let maxDeadline = 0
+  let hasTerminationReason = false
+  let terminationReason: unknown
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let rejectInterrupted: ((reason: unknown) => void) | undefined
+  const processGroupId = child.pid
+  let deletionTreeKilled = false
+  const killDeletionTree = (): void => {
+    if (!processGroupId || deletionTreeKilled) return
+    if (child.exitCode !== null || child.signalCode !== null) return
+    signalProcessGroup(processGroupId, "SIGKILL")
+    deletionTreeKilled = true
+  }
+  const destroyChildStdin = (): void => {
+    if (child.stdin && !child.stdin.destroyed) {
+      child.stdin.destroy()
+    }
+  }
+  const triggerTermination = (reason: unknown): void => {
+    if (hasTerminationReason) return
+    hasTerminationReason = true
+    terminationReason = reason
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    killDeletionTree()
+    destroyChildStdin()
+    rejectInterrupted?.(reason)
+  }
+  const scheduleTimeout = (): void => {
+    if (!monitoringTimeout || hasTerminationReason) return
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    const now = performance.now()
+    const effectiveDeadline = Math.min(idleDeadline, maxDeadline)
+    const remainingMs = effectiveDeadline - now
+    if (remainingMs <= 0) {
+      const message = now >= maxDeadline
+        ? "session deletion batch process group exceeded overall timeout and was killed"
+        : "session deletion batch process group timed out waiting for next verdict and was killed"
+      triggerTermination(new Error(message))
+      return
+    }
+    const isOverallCap = maxDeadline <= idleDeadline
+    timer = setTimeout(() => {
+      const message = isOverallCap
+        ? "session deletion batch process group exceeded overall timeout and was killed"
+        : "session deletion batch process group timed out waiting for next verdict and was killed"
+      triggerTermination(new Error(message))
+    }, Math.ceil(remainingMs))
+    timer.unref?.()
+  }
+  const processVerdictLine = (rawLine: string): boolean => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    if (!line.startsWith(resultPrefix) || line.length > MAX_BATCH_VERDICT_CHARS) return false
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line.slice(resultPrefix.length))
+    } catch {
+      return false
+    }
+    if (
+      !isRecord(parsed)
+      || typeof parsed.key !== "string"
+      || !expectedKeys.has(parsed.key)
+      || verdicts.has(parsed.key)
+      || (parsed.status !== "deleted" && parsed.status !== "not_found" && parsed.status !== "failed")
+    ) {
+      return false
+    }
+    verdicts.set(parsed.key, {
+      key: parsed.key,
+      status: parsed.status,
+      ...(typeof parsed.error === "string" ? { error: parsed.error.slice(0, 1000) } : {}),
+    })
+    return true
+  }
+  const feedStdoutText = (text: string): void => {
+    if (!text) return
+    if (stdout.length < MAX_BATCH_STDOUT_BYTES) {
+      stdout += text.slice(0, MAX_BATCH_STDOUT_BYTES - stdout.length)
+    }
+    let offset = 0
+    let acceptedVerdict = false
+    while (offset < text.length) {
+      if (discardingLine) {
+        const nl = text.indexOf("\n", offset)
+        if (nl === -1) break
+        discardingLine = false
+        offset = nl + 1
+        continue
+      }
+      const nl = text.indexOf("\n", offset)
+      const sliceEnd = nl === -1 ? text.length : nl
+      const segment = text.slice(offset, sliceEnd)
+      const candidate = lineTail + segment
+      if (nl !== -1) {
+        if (candidate.length <= MAX_BATCH_VERDICT_CHARS && processVerdictLine(candidate)) {
+          acceptedVerdict = true
+        }
+        lineTail = ""
+        offset = nl + 1
+      } else {
+        if (candidate.startsWith(resultPrefix)) {
+          if (candidate.length <= MAX_BATCH_VERDICT_CHARS) lineTail = candidate
+          else { lineTail = ""; discardingLine = true }
+        } else if (resultPrefix.startsWith(candidate)) {
+          lineTail = candidate
+        } else {
+          lineTail = ""
+          discardingLine = true
+        }
+        break
+      }
+    }
+    if (acceptedVerdict && monitoringTimeout && !hasTerminationReason) {
+      idleDeadline = performance.now() + timeoutMs
+      scheduleTimeout()
+    }
+  }
+  const flushStdout = (): void => {
+    if (stdoutFlushed) return
+    stdoutFlushed = true
+    feedStdoutText(stdoutDecoder.end())
+    if (!discardingLine && lineTail.length > 0 && lineTail.length <= MAX_BATCH_VERDICT_CHARS) {
+      processVerdictLine(lineTail)
+    }
+    lineTail = ""
+    discardingLine = false
+  }
+  const feedStderrText = (text: string): void => {
+    if (!text) return
+    if (stderr.length < MAX_BATCH_STDERR_BYTES) {
+      stderr += text.slice(0, MAX_BATCH_STDERR_BYTES - stderr.length)
+    }
+  }
+  const flushStderr = (): void => {
+    if (stderrFlushed) return
+    stderrFlushed = true
+    feedStderrText(stderrDecoder.end())
+  }
+  child.stdin?.on("error", (error) => {
+    if (hasCode(error, "EPIPE") || hasCode(error, "ERR_STREAM_DESTROYED")) return
+    feedStderrText(`[stdin error] ${errorMessage(error)}\n`)
+  })
+  child.stdout?.on("data", (chunk: Buffer | string) => {
+    feedStdoutText(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : chunk)
+  })
+  child.stdout?.once("end", flushStdout)
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    feedStderrText(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : chunk)
+  })
+  child.stderr?.once("end", flushStderr)
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
+    child.once("error", rejectExit)
+    child.once("exit", (code, signal) => resolveExit({ code, signal }))
+  })
+  exited.catch(() => undefined)
+  let joined = false
+  let joinAttempted = false
+  let unjoined = false
+  let onExecutionAbort: (() => void) | undefined
+  const joinTimeoutMs = Math.max(100, Math.min(2_000, timeoutMs))
+  const joinChild = async (): Promise<boolean> => {
+    if (joinAttempted) return joined
+    joinAttempted = true
+    const [handleClosed, groupEmpty] = await Promise.all([
+      waitForDeletionClosure(originalClosure, joinTimeoutMs),
+      process.platform === "win32" || !processGroupId
+        ? Promise.resolve(true)
+        : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
+    ])
+    joined = handleClosed && groupEmpty
+    unjoined = !joined
+    return joined
+  }
+  try {
+    if (!processGroupId) throw new Error("session deletion child has no PID")
+    const executor = captureProcessIncarnation(processGroupId)
+    if (!executor) throw new Error("cannot capture session deletion executor incarnation")
+    const handshakeDeadline = performance.now() + handshakeTimeoutMs
+    const handshake = new AbortController()
+    const handshakeSignal = options.admissionSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([handshake.signal, options.admissionSignal])
+      : handshake.signal
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined
+    let onHandshakeAbort: (() => void) | undefined
+    const handshakeAbort = new Promise<never>((_resolve, reject) => {
+      const settle = (): void => reject(handshakeSignal.reason)
+      if (handshakeSignal.aborted) {
+        settle()
+        return
+      }
+      onHandshakeAbort = settle
+      handshakeSignal.addEventListener("abort", onHandshakeAbort, { once: true })
+    })
+    handshakeTimer = setTimeout(() => {
+      handshake.abort(new Error("session deletion executor handshake timed out"))
+    }, handshakeTimeoutMs)
+    handshakeTimer.unref?.()
+    try {
+      await Promise.race([attachExecutor(executor, processGroupId, handshakeSignal), handshakeAbort])
+    } finally {
+      if (handshakeTimer) clearTimeout(handshakeTimer)
+      if (onHandshakeAbort) handshakeSignal.removeEventListener("abort", onHandshakeAbort)
+    }
+    handshakeSignal.throwIfAborted()
+    if (performance.now() >= handshakeDeadline) {
+      throw new Error("session deletion executor handshake timed out")
+    }
+    const gateHandle = await open(gatePath, "wx", 0o600)
+    try {
+      await gateHandle.writeFile("go\n", "utf8")
+    } finally {
+      await gateHandle.close()
+    }
+    if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.end(payload, "utf8")
+    }
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      rejectInterrupted = reject
+    })
+    interrupted.catch(() => undefined)
+    const startedAt = performance.now()
+    idleDeadline = startedAt + timeoutMs
+    maxDeadline = startedAt + timeoutMs * items.length
+    monitoringTimeout = true
+    if (options.admissionSignal) {
+      const abortSignal = options.admissionSignal
+      const abortReason = (): unknown => abortSignal.reason || new Error("session deletion batch aborted")
+      if (abortSignal.aborted) {
+        triggerTermination(abortReason())
+      } else {
+        onExecutionAbort = () => triggerTermination(abortReason())
+        abortSignal.addEventListener("abort", onExecutionAbort, { once: true })
+      }
+    }
+    scheduleTimeout()
+    let status: { code: number | null; signal: NodeJS.Signals | null } | undefined
+    let hasRaceError = false
+    let raceError: unknown
+    try {
+      status = await Promise.race([exited, interrupted])
+    } catch (error) {
+      hasRaceError = true
+      raceError = error
+    } finally {
+      monitoringTimeout = false
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (onExecutionAbort && options.admissionSignal) {
+        options.admissionSignal.removeEventListener("abort", onExecutionAbort)
+        onExecutionAbort = undefined
+      }
+    }
+    if (hasTerminationReason || hasRaceError) {
+      killDeletionTree()
+      destroyChildStdin()
+    }
+    if (!(await joinChild())) {
+      throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
+    }
+    flushStdout()
+    flushStderr()
+    if (hasTerminationReason) {
+      return { verdicts, failure: terminationReason }
+    }
+    if (hasRaceError) {
+      return { verdicts, failure: raceError }
+    }
+    if (status?.code !== 0) {
+      return {
+        verdicts,
+        failure: new Error(`session deletion batch child exited ${status?.code ?? status?.signal}: ${clipChildOutput(stderr || stdout)}`),
+      }
+    }
+    for (const item of items) {
+      if (!verdicts.has(item.key)) {
+        verdicts.set(item.key, {
+          key: item.key,
+          status: "failed",
+          error: "session deletion batch child omitted item verdict",
+        })
+      }
+    }
+    return { verdicts }
+  } finally {
+    monitoringTimeout = false
+    if (timer) clearTimeout(timer)
+    if (onExecutionAbort && options.admissionSignal) {
+      options.admissionSignal.removeEventListener("abort", onExecutionAbort)
+    }
+    if (!joined) {
+      killDeletionTree()
+      destroyChildStdin()
+      await joinChild()
+    }
+    await unlink(gatePath).catch((error) => {
+      if (!hasCode(error, "ENOENT")) {
+        console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
+      }
+    })
+    if (unjoined) {
+      throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
+    }
+  }
+}
+
 /** Keep both ends of child output within the storage budget: the verdict sits
  *  at the head, while a Node crash report floods the tail with vendor source. */
 export function clipChildOutput(output: string): string {
@@ -1428,7 +1889,8 @@ async function withSidecarLock<T>(
     options.admissionSignal?.throwIfAborted()
     const incarnation = captureProcessIncarnation()
     if (!incarnation) throw new SessionLifecycleLockError("cannot capture lock owner process incarnation")
-    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: randomUUID(), incarnation })
+    const ownerToken = randomUUID()
+    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: ownerToken, lockRegistryId, incarnation })
     const deadline = performance.now() + nonNegativeOption(options.lockWaitMs, DEFAULT_LOCK_WAIT_MS, "lockWaitMs")
     const retryMs = option(options.lockRetryMs, DEFAULT_LOCK_RETRY_MS, "lockRetryMs")
     const staleMs = option(options.lockStaleMs, DEFAULT_LOCK_STALE_MS, "lockStaleMs")
@@ -1439,6 +1901,9 @@ async function withSidecarLock<T>(
       `${token}\n${Date.now()}\n`,
     )
     let acquired = false
+    // Held until the release attempt is over, so a lock file that a failed
+    // release leaves behind reads as abandoned, not live (liveLockTokens).
+    holdLockToken(ownerToken)
     try {
       try {
         while (!acquired) {
@@ -1466,6 +1931,7 @@ async function withSidecarLock<T>(
       return await operation(paths)
     } finally {
       // Only the owner may release. A stale-lock recovery must not unlink a successor.
+      let releaseFailed = false
       try {
         if (acquired) {
           const contents = await readFile(paths.lock, "utf8")
@@ -1473,10 +1939,33 @@ async function withSidecarLock<T>(
         }
       } catch (error) {
         if (!hasCode(error, "ENOENT")) {
+          releaseFailed = true
           console.error("[sessionLifecycle] lock release failed:", errorMessage(error))
         }
       }
+      // The operation is over whether or not the file went away.
+      dropLockToken(ownerToken)
+      if (releaseFailed) retryLifecycleLockRelease(paths.lock, token, staleMs)
     }
+  })
+}
+
+/** Keep clearing a lock this process's failed release left behind, so other
+ *  processes waiting on it are unblocked once the error clears. It goes
+ *  through stale recovery, whose claim and identity recheck guard a successor. */
+function retryLifecycleLockRelease(lockPath: string, token: string, staleMs: number): void {
+  const stillLeaked = async (): Promise<boolean> => {
+    try {
+      return (await readFile(lockPath, "utf8")).startsWith(`${token}\n`)
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) return false
+      throw error
+    }
+  }
+  retryAbandonedLockRelease("sessionLifecycle", async () => {
+    if (!await stillLeaked()) return
+    await recoverStaleLock(lockPath, staleMs)
+    if (await stillLeaked()) throw new Error(`abandoned lock ${lockPath} is still present`)
   })
 }
 
@@ -1484,6 +1973,7 @@ interface CanonicalLifecycleLockOwner {
   pid: number
   hostname: string
   token: string
+  lockRegistryId?: string
   incarnation: ProcessIncarnation
 }
 
@@ -1507,6 +1997,7 @@ function parseCanonicalLifecycleLockOwner(contents: string): CanonicalLifecycleL
       pid: owner.pid,
       hostname: owner.hostname,
       token: owner.token,
+      lockRegistryId: typeof owner.lockRegistryId === "string" ? owner.lockRegistryId : undefined,
       incarnation,
     }
   } catch {
@@ -1514,10 +2005,14 @@ function parseCanonicalLifecycleLockOwner(contents: string): CanonicalLifecycleL
   }
 }
 
-/** Whether no running process can hold this lock: its owner is proven dead,
- *  or, when no owner is readable, the lock was written before this boot. */
-function lifecycleLockIsAbandoned(contents: string, mtimeMs: number): boolean {
+/** Whether no running operation can hold this lock. One this live process
+ *  left behind when its release failed is abandoned at once. Otherwise the
+ *  lock must be stale, and its owner proven dead or, when no owner is
+ *  readable, the lock written before this boot. */
+function lifecycleLockIsAbandoned(contents: string, mtimeMs: number, staleMs: number): boolean {
   const owner = parseCanonicalLifecycleLockOwner(contents)
+  if (owner && abandonedBySelf(owner)) return true
+  if (Date.now() - mtimeMs <= staleMs) return false
   return owner ? processIncarnationIsDead(owner.incarnation) : predatesBoot(mtimeMs)
 }
 
@@ -1553,6 +2048,9 @@ async function publishLifecycleRecoveryClaim(
   claimPath: string,
   owner: RecoveryClaimOwner,
 ): Promise<boolean> {
+  // Held until the recoverer releases the claim (see liveLockTokens).
+  holdLockToken(owner.token)
+  let claimed = false
   const candidate = `${claimPath}.candidate-${process.pid}-${owner.token}`
   let handle: Awaited<ReturnType<typeof open>> | undefined
   let published = false
@@ -1575,18 +2073,21 @@ async function publishLifecycleRecoveryClaim(
       await rename(candidate, claimPath)
       published = true
       await syncDirectoryDurably(dirname(claimPath))
+      claimed = true
       return true
     } catch (error) {
       if (await directoryRenameWasBlocked(error, claimPath)) return false
       throw error
     }
   } finally {
+    // Unless the caller now owns the claim, nothing here holds it.
+    if (!claimed) dropLockToken(owner.token)
     await handle?.close().catch(() => undefined)
     if (!published) await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
-/** Retire only the observed dead claim generation. Its tombstone fences ABA. */
+/** Retire only the observed abandoned claim generation. Its tombstone fences ABA. */
 async function retireDeadLifecycleRecoveryClaim(
   claimPath: string,
   generation: string,
@@ -1596,7 +2097,7 @@ async function retireDeadLifecycleRecoveryClaim(
   if (
     !observed.owner
     || observed.owner.generation !== generation
-    || !recoveryClaimOwnerIsDead(observed.owner)
+    || !recoveryClaimIsAbandoned(observed.owner)
   ) return false
 
   const tombstone = getRecoveryClaimTombstonePath(claimPath, observed.owner.token)
@@ -1616,7 +2117,7 @@ async function retireDeadLifecycleRecoveryClaim(
     || !currentOwner
     || currentOwner.token !== observed.owner.token
     || currentOwner.generation !== generation
-    || !recoveryClaimOwnerIsDead(currentOwner)
+    || !recoveryClaimIsAbandoned(currentOwner)
   ) return false
 
   try {
@@ -1680,10 +2181,7 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
     if (hasCode(error, "ENOENT")) return
     throw error
   }
-  if (
-    Date.now() - info.mtimeMs <= staleMs
-    || !lifecycleLockIsAbandoned(contents, info.mtimeMs)
-  ) return
+  if (!lifecycleLockIsAbandoned(contents, info.mtimeMs, staleMs)) return
 
   const generation = contents
   const claimPath = getRecoveryClaimPath(lockPath, generation)
@@ -1715,10 +2213,7 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
       generationResolved = true
       return
     }
-    if (
-      Date.now() - currentInfo.mtimeMs <= staleMs
-      || !lifecycleLockIsAbandoned(currentContents, currentInfo.mtimeMs)
-    ) return
+    if (!lifecycleLockIsAbandoned(currentContents, currentInfo.mtimeMs, staleMs)) return
 
     const quarantine = `${lockPath}.stale-${process.pid}-${randomUUID()}`
     await rename(lockPath, quarantine)
@@ -1733,6 +2228,8 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
     else throw error
   } finally {
     await releaseLifecycleRecoveryClaim(claimPath, claimOwner)
+    // A claim whose cleanup failed now reads as abandoned, not live.
+    dropLockToken(claimOwner.token)
     if (generationResolved) await cleanupLifecycleRecoveryTombstones(claimPath)
   }
 }
