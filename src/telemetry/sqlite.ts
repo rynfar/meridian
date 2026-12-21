@@ -103,10 +103,13 @@ const CLEANUP_INTERVAL = 1000
  */
 const BUSY_TIMEOUT_MS = 1000
 
-function openDatabase(dbPath: string): Database.Database {
-  const db = new Database(dbPath)
+function initializeDatabase(db: Database.Database): void {
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`)
-  db.pragma("journal_mode = WAL")
+  try {
+    db.pragma("journal_mode = DELETE")
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error
+  }
   db.pragma("synchronous = NORMAL")
   db.exec(METRICS_SCHEMA)
   db.exec(LOGS_SCHEMA)
@@ -115,7 +118,6 @@ function openDatabase(dbPath: string): Database.Database {
   for (const sql of METRICS_MIGRATIONS) {
     try { db.exec(sql) } catch { /* column already exists */ }
   }
-  return db
 }
 
 class SqliteTelemetryStore implements ITelemetryStore {
@@ -457,10 +459,16 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
 }
 
 export function createSqliteStores(dbPath: string, retentionDays: number) {
-  const db = openDatabase(dbPath)
-  return {
-    telemetry: new SqliteTelemetryStore(db, retentionDays, dbPath) as ITelemetryStore,
-    diagnostics: new SqliteDiagnosticLogStore(db) as IDiagnosticLogStore,
-    close: () => { try { db.close() } catch { /* ignore */ } },
+  const db = new Database(dbPath)
+  try {
+    initializeDatabase(db)
+    return {
+      telemetry: new SqliteTelemetryStore(db, retentionDays, dbPath) as ITelemetryStore,
+      diagnostics: new SqliteDiagnosticLogStore(db) as IDiagnosticLogStore,
+      close: () => { try { db.close() } catch { /* ignore */ } },
+    }
+  } catch (error) {
+    db.close()
+    throw error
   }
 }
