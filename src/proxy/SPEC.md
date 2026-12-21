@@ -188,7 +188,11 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     the PreToolUse hook (such as CLI-refused parallel calls), removes any
     dropped IDs from `capturedToolUses`, and marks the turn as a
     forced-single overflow so its diverging SDK transcript is not stored for
-    resume.
+    resume. Omitted captured `tool_use` blocks are inserted at their
+    first-seen causal position (`content_block_start`, `PreToolUse` capture,
+    or assistant fragment arrival) relative to existing `tool_use` blocks
+    rather than appended at the tail, so a later refused call present in
+    `contentBlocks` cannot displace an earlier omitted captured call.
 - **Transcript retention is opt-in and delegated to Claude Code (#1261,
   owner decision 2026-10-27).** Meridian's empty `settingSources` (#490/#634)
   also skips Claude Code's retention cleanup, so transcripts Meridian's own GC

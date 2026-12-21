@@ -4281,6 +4281,162 @@ describe("Integration: passthrough early stop", () => {
     })
   }
 
+  for (const scenario of [
+    {
+      name: "first-captured-omitted-second-refused",
+      hookIndex: 0,
+      omitFragmentIndex: 0,
+      withStreamEvents: true,
+      earlyStopOff: false,
+      toolChoice: { type: "tool", name: "read" },
+      expectNormalizedFirstInput: true,
+    },
+    {
+      name: "first-refused-second-captured-omitted",
+      hookIndex: 1,
+      omitFragmentIndex: 1,
+      withStreamEvents: true,
+      earlyStopOff: false,
+      toolChoice: { type: "auto", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+    {
+      name: "first-captured-omitted-second-refused-no-stream-events",
+      hookIndex: 0,
+      omitFragmentIndex: 0,
+      withStreamEvents: false,
+      earlyStopOff: true,
+      toolChoice: { type: "tool", name: "read" },
+      expectNormalizedFirstInput: true,
+    },
+    {
+      name: "first-refused-second-captured-omitted-no-stream-events",
+      hookIndex: 1,
+      omitFragmentIndex: 1,
+      withStreamEvents: false,
+      earlyStopOff: true,
+      toolChoice: { type: "auto", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+  ] as const) {
+    it(`JSON forceSingleToolUse preserves causal order when a captured call is omitted from assistant content (${scenario.name})`, async () => {
+      if (scenario.earlyStopOff) process.env.MERIDIAN_PASSTHROUGH_EARLY_STOP = "0"
+      const sessionKey = `json-forced-single-omitted-${scenario.name}-${TEST_RUN_ID}`
+      const requestId = `req-${sessionKey}`
+      usedSessionKeys.add(sessionKey)
+      telemetryStore.clear()
+      const dropReasons: Array<Record<string, unknown> | undefined> = []
+      mockLogObserver = (event, fields) => {
+        if (event === "passthrough.extra_tool_use_dropped") dropReasons.push(fields)
+      }
+      const headers = {
+        "x-meridian-agent": "pi",
+        "user-agent": "pi/1.4.0",
+        "x-session-affinity": sessionKey,
+        "x-request-id": requestId,
+      }
+      const calls = [
+        {
+          type: "tool_use",
+          id: `forced-single-omitted-${scenario.name}-0`,
+          name: "read",
+          input: scenario.expectNormalizedFirstInput
+            ? { filePath: "/file-0" }
+            : { file_path: "/file-0" },
+        },
+        {
+          type: "tool_use",
+          id: `forced-single-omitted-${scenario.name}-1`,
+          name: "read",
+          input: { file_path: "/file-1" },
+        },
+      ]
+      const expectedFirstCall = {
+        type: "tool_use",
+        id: calls[0]!.id,
+        name: "read",
+        input: { file_path: "/file-0" },
+      }
+      const fragments = calls.map(call => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_forced_single_omitted"
+        return { ...fragment, test_skip_pre_tool_hook: true }
+      })
+      const digest = assistantMessage([{ type: "text", text: "HIDDEN_OMITTED_ORDER_DIGEST" }])
+      digest.message.id = "msg_hidden_omitted_order_digest"
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+      const hookedCall = calls[scenario.hookIndex]!
+      const hookEvent = {
+        type: "test_pre_tool_hook",
+        tool_name: hookedCall.name,
+        tool_use_id: hookedCall.id,
+        tool_input: hookedCall.input,
+      }
+      const nonOmittedIndex = scenario.omitFragmentIndex === 0 ? 1 : 0
+      mockMessages = scenario.withStreamEvents
+        ? [
+            messageStart("msg_forced_single_omitted"),
+            ...calls.flatMap((call, index) => [
+              toolUseBlockStart(index, call.name, call.id),
+              inputJsonDelta(index, JSON.stringify(call.input)),
+              ...(index === scenario.omitFragmentIndex ? [] : [fragments[index]!]),
+              blockStop(index),
+            ]),
+            messageDelta("tool_use"),
+            messageStop(),
+            hookEvent,
+            userDenyMessage(hookedCall.id),
+            ...calls
+              .filter((_, index) => index !== scenario.hookIndex)
+              .map(call => unavailableToolMessage(call.id, call.name)),
+            messageStart("msg_hidden_omitted_order_digest"),
+            textBlockStart(0),
+            textDelta(0, "HIDDEN_OMITTED_ORDER_DIGEST"),
+            blockStop(0),
+            messageDelta("end_turn"),
+            messageStop(),
+            digest,
+            { type: "result", subtype: "success", is_error: false },
+          ]
+        : [
+            ...(scenario.hookIndex === 0
+              ? [hookEvent, fragments[nonOmittedIndex]!]
+              : [fragments[nonOmittedIndex]!, hookEvent]),
+            userDenyMessage(hookedCall.id),
+            ...calls
+              .filter((_, index) => index !== scenario.hookIndex)
+              .map(call => unavailableToolMessage(call.id, call.name)),
+            digest,
+            { type: "result", subtype: "success", is_error: false },
+          ]
+
+      const firstMessages = [{ role: "user", content: "read only the first file" }]
+      const firstResponse = await post(app, {
+        model: "opus[1m]",
+        max_tokens: 400,
+        stream: false,
+        tools,
+        tool_choice: scenario.toolChoice,
+        messages: firstMessages,
+      }, "unused", headers)
+      const firstBody = await firstResponse.json() as {
+        content: unknown[]
+        stop_reason: string
+      }
+      expect(firstResponse.status).toBe(200)
+      expect(firstBody.stop_reason).toBe("tool_use")
+      expect(firstBody.content).toEqual([expectedFirstCall])
+      expect(JSON.stringify(firstBody)).not.toContain(calls[1]!.id)
+      expect(JSON.stringify(firstBody)).not.toContain("HIDDEN_OMITTED_ORDER_DIGEST")
+      expect(dropReasons).toEqual([{ name: "read", reason: "forced_single" }])
+      // Diverging SDK transcript must not be stored for resume.
+      expect(lookupSharedSession(sessionKey)).toBeUndefined()
+      const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+      expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+    })
+  }
+
   it("JSON forceSingleToolUse deduplicates repeated identical IDs across refused fragments", async () => {
     const sessionKey = `json-forced-single-dup-id-${TEST_RUN_ID}`
     const requestId = `req-${sessionKey}`

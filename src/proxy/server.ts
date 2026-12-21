@@ -5127,6 +5127,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // and started repeating, which the non-streaming loop uses to return the
       // distinct set immediately rather than burning the whole turn budget.
       const capturedToolUses: Array<{ id: string; name: string; input: any }> = []
+      // First-seen causal sequence for non-stream passthrough tool_use IDs
+      // (content_block_start, PreToolUse capture, or assistant block arrival).
+      let nonStreamToolOrderSeq = 0
+      const toolUseCausalOrder = new Map<string, number>()
+      const noteToolUseOrder = (id: unknown): void => {
+        if (typeof id === "string" && id.length > 0 && !toolUseCausalOrder.has(id)) {
+          toolUseCausalOrder.set(id, nonStreamToolOrderSeq++)
+        }
+      }
       const capturedSignatures = new Set<string>()
       const capturedToolNames = new Set<string>()
       // Calls the hook DROPPED (exact duplicate / forced-single overflow /
@@ -5483,6 +5492,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 } else {
                   capturedSignatures.add(signature)
                   capturedToolNames.add(toolName)
+                  if (!stream) noteToolUseOrder(input.tool_use_id)
                   capturedToolUses.push({
                     id: input.tool_use_id,
                     name: toolName,
@@ -6077,7 +6087,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // The predicate the tracker arms `expected` with, so the two
                   // sets are comparable by construction.
                   const block = event.content_block
-                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) streamedToolUseIds.add(block.id)
+                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) {
+                    streamedToolUseIds.add(block.id)
+                    noteToolUseOrder(block.id)
+                  }
                 }
               }
               if (message.type === "assistant") {
@@ -6161,6 +6174,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (passthrough && b.type === "tool_use" && typeof b.name === "string") {
                       b.name = resolveClientToolName(b.name as string, passthroughMcp?.clientNameByAlias, passthroughMcpName)
                     }
+                    if (passthrough && b.type === "tool_use") noteToolUseOrder(b.id)
                     contentBlocks.push(b)
                   }
                 }
@@ -6365,7 +6379,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // The PreToolUse hook normalizes tool input (e.g., subagent_type casing,
           // parameter name mapping). If the SDK already included the tool_use in
           // its content blocks, replace the input with the normalized version.
-          // If the SDK omitted it (blocked tools may not appear), add it.
+          // If the SDK omitted it (blocked tools may not appear), insert it at
+          // its first-seen causal position relative to existing tool_use blocks.
           // Also strip calls the hook dropped and enforce forceSingleToolUse
           // even when overflow calls skipped PreToolUse (e.g. CLI-refused
           // parallel calls accepted from the same response).
@@ -6392,14 +6407,40 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 capturedById.delete(block.id)
               }
             }
-            // Add any remaining captured tool_use blocks not in content
-            for (const tu of capturedById.values()) {
-              contentBlocks.push({
+            // Insert any remaining captured tool_use blocks not in content at
+            // their first-seen causal position relative to existing tool_use
+            // blocks rather than blindly appending at the tail.
+            const orderOf = (id: string): number => toolUseCausalOrder.get(id) ?? Number.POSITIVE_INFINITY
+            const remainingCaptured = [...capturedById.values()].sort((a, b) => {
+              const orderA = orderOf(a.id)
+              const orderB = orderOf(b.id)
+              if (orderA === orderB) return 0
+              return orderA < orderB ? -1 : 1
+            })
+            for (const tu of remainingCaptured) {
+              const block: Record<string, unknown> = {
                 type: "tool_use",
                 id: tu.id,
                 name: tu.name,
                 input: tu.input,
+              }
+              const tuOrder = toolUseCausalOrder.get(tu.id)
+              if (tuOrder === undefined) {
+                contentBlocks.push(block)
+                continue
+              }
+              const insertIndex = contentBlocks.findIndex((existing) => {
+                if (existing.type !== "tool_use") return false
+                const existingOrder = typeof existing.id === "string"
+                  ? toolUseCausalOrder.get(existing.id)
+                  : undefined
+                return existingOrder !== undefined && existingOrder > tuOrder
               })
+              if (insertIndex === -1) {
+                contentBlocks.push(block)
+              } else {
+                contentBlocks.splice(insertIndex, 0, block)
+              }
             }
             if (forceSingleToolUse) {
               let keptToolUse = false
