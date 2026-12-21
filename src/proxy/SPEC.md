@@ -122,6 +122,12 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     `[Image attached]` / `[Document attached]`, so unkeyed, only the latest
     turn's media reaches the model (media nested in a packed tool result is
     still dropped).
+  - `tool_choice` maps to Anthropic's shape only when translated `tools` is
+    non-empty (#1666): `"auto"` → `{ type: "auto" }`, `"required"` →
+    `{ type: "any" }`, and `{ type: "function", function: { name } }`
+    (non-empty string name) → `{ type: "tool", name }` (enabling
+    forced-single-tool capture on `/v1/messages`). `"none"`, unknown or
+    malformed values, and requests without tools leave `tool_choice` unset.
   - Packed requests neither look up nor publish a fingerprint mapping. Their
     translated first user message can be the latest turn shared by otherwise
     unrelated conversations. An echoed tool-call ID still derives a key for
