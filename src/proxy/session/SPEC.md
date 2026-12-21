@@ -391,6 +391,59 @@ Pi side call can lack a reminder-only block the conversation's turns carry
 writes nothing back and is never marked interrupted (`interruptCandidateOf`
 skips side requests), so the positions it resumed in never reach the mapping.
 
+## SQLite reconcile and batched deletion
+
+- **Clean pinned-page skipping** (`bookkeeping/lifecycleReconcileSql.ts`). Both
+  `rescue` and `retire` passes query SQLite for candidate keys only (`PAGE_SIZE`
+  128, bounded by the initial `upper` key) and merge in ephemeral pins from
+  `options.pinProvider` / `pins` in JS (never as variable-length SQL bind lists):
+  - `rescue` selects keys with any `resource_leases` row, `state = 'deleting'`,
+    or `state IN ('prepared', 'retired', 'deleted')` with a matching
+    `mapping_pins` row (`generation IS NULL OR generation = r.generation`).
+  - `retire` selects `prepared` rows with `updated_at <= cutoff` and no leases,
+    non-live rows with a matching `mapping_pins` row, and — only when
+    `pendingCount < limit` — unpinned lease-free `live` rows.
+  - Because cleanliness is computed directly from the committed SQLite snapshot
+    (never cached in memory), crashes, restarts and generation changes cannot
+    cause a dirty, leased, or un-retired row to be skipped.
+  - After refreshing ephemeral pins outside the transaction, a page opens a
+    write transaction only when at least one row needs mutation (dead lease,
+    recoverable `deleting` row, pinned non-live row, due `prepared` row, or
+    unpinned `live` row during `retire`). Inside the write transaction every
+    mutation still checks `generation` and `row_version` CAS, durable pins and
+    leases.
+  - `resourcesPinned` is counted at the end from a read snapshot over
+    `r.key <= upper` (durable matching pins plus distinct ephemeral matches,
+    throwing if an ephemerally pinned row is `deleted`).
+
+- **Batched SDK child deletion** (`bookkeeping/lifecycleDeletionSql.ts`,
+  `sessionLifecycle.ts`). SQLite `runDeletionPhase` defaults to
+  `deletionBatchSize = 32` (`positiveOption`, clamped to `[1, 32]` in
+  `claimDeletionBatch`). It uses the single-item path when a custom `deleter` is
+  supplied, when `batchSize === 1` or `remaining === 1`, or when a batch claims
+  only one row. JSON `runGc` stays single-item.
+  - `claimDeletionBatch` claims eligible `retired` rows (due `next_attempt_at`,
+    no durable or ephemeral pin, no lease) sharing one `configDir` in oldest
+    `(updated_at, key)` order inside one write transaction, scanning at most
+    `MAX_BATCH_SCAN_PAGES = 4` pages once `targetConfigDir` is chosen. Every SQL
+    statement uses fixed arity (at most 10 bind parameters, well below SQLite's
+    variable limit).
+  - `attachDeletionExecutorBatch` and `finishDeletionBatch` each update every
+    item inside a single atomic write transaction under full
+    `state='deleting'`, `deletion_token`, `deletion_owner_json`, `generation`
+    and `row_version` CAS; any mismatch rolls back the entire batch.
+    `finishDeletionBatch` calls `pruneTombstones` once after applying all
+    settlements.
+  - `deleteBatchWithSdkChild` passes the batch payload via a private `0o600`
+    file in `deletion-gates/` (unlinked in `finally` and on synchronous spawn
+    error) to avoid OS `ARG_MAX` / environment-block limits across 32 items.
+    Diagnostic stdout/stderr are decoded as UTF-8 and strictly capped; the
+    random-UUID-prefixed verdict line is parsed stream-wise independently of the
+    capped stdout buffer so noisy SDK logs cannot turn deleted items into
+    failures. An unjoined batch child throws `DeletionStillRunningError` and
+    leaves the whole batch fenced in `deleting` until recovery; a joined failure
+    returns every item in the batch to `retired` with exponential backoff.
+
 ## Known limitations
 
 - **Container host identity.** Inside containers the derived `hostId` changes on

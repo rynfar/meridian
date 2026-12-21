@@ -1380,7 +1380,11 @@ async function deleteBatchWithSdkChild(
   const gateDirectory = join(getStoreDir(options), "deletion-gates")
   await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
   const gatePath = join(gateDirectory, `${items[0]!.deletionToken}.go`)
+  const batchPath = join(gateDirectory, `${items[0]!.deletionToken}.batch.json`)
   await unlink(gatePath).catch((error) => {
+    if (!hasCode(error, "ENOENT")) throw error
+  })
+  await unlink(batchPath).catch((error) => {
     if (!hasCode(error, "ENOENT")) throw error
   })
   const resultPrefix = `__MERIDIAN_GC_BATCH_RESULT_${randomUUID()}__:`
@@ -1390,8 +1394,29 @@ async function deleteBatchWithSdkChild(
     projectDir: item.locator.projectDir ?? "",
     absentPhrase: sessionAbsentPhrase(item.locator.sessionId),
   })))
+  const removeBatchFile = () => unlink(batchPath).catch((error) => {
+    if (!hasCode(error, "ENOENT")) {
+      console.error("[sessionLifecycle] deletion batch payload cleanup failed:", errorMessage(error))
+    }
+  })
+  // Write the payload to a private 0o600 file rather than env so long paths
+  // across 32 items cannot hit OS ARG_MAX / environment block limits.
+  const batchHandle = await open(batchPath, "wx", 0o600)
+  try {
+    await batchHandle.writeFile(payload, "utf8")
+  } catch (error) {
+    await batchHandle.close().catch(() => undefined)
+    await removeBatchFile()
+    throw error
+  }
+  try {
+    await batchHandle.close()
+  } catch (error) {
+    await removeBatchFile()
+    throw error
+  }
   const script = `
-const { existsSync } = await import("node:fs");
+const { existsSync, readFileSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
 while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
@@ -1399,7 +1424,7 @@ while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
   await wait(10);
 }
 const sdk = await import(process.env.MERIDIAN_GC_SDK_URL);
-const batch = JSON.parse(process.env.MERIDIAN_GC_BATCH_JSON);
+const batch = JSON.parse(readFileSync(process.env.MERIDIAN_GC_BATCH_PATH, "utf8"));
 const results = [];
 for (const item of batch) {
   const opts = item.projectDir ? { dir: item.projectDir } : undefined;
@@ -1433,24 +1458,30 @@ for (const item of batch) {
 }
 process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.stringify(results) + "\\n");
 `
-  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
-    env: {
-      ...process.env,
-      CLAUDE_CONFIG_DIR: configDir,
-      MERIDIAN_GC_SDK_URL: sdkUrl,
-      MERIDIAN_GC_BATCH_JSON: payload,
-      MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
-      MERIDIAN_GC_GATE_PATH: gatePath,
-      MERIDIAN_GC_GATE_TIMEOUT_MS: String(
-        timeoutMs
-        + handshakeTimeoutMs
-        + processIncarnationProbeBudgetMs(),
-      ),
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    detached: process.platform !== "win32",
-  })
+  let child: ReturnType<typeof spawn>
+  try {
+    child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+      env: {
+        ...process.env,
+        CLAUDE_CONFIG_DIR: configDir,
+        MERIDIAN_GC_SDK_URL: sdkUrl,
+        MERIDIAN_GC_BATCH_PATH: batchPath,
+        MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
+        MERIDIAN_GC_GATE_PATH: gatePath,
+        MERIDIAN_GC_GATE_TIMEOUT_MS: String(
+          timeoutMs
+          + handshakeTimeoutMs
+          + processIncarnationProbeBudgetMs(),
+        ),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    })
+  } catch (error) {
+    await removeBatchFile()
+    throw error
+  }
   const originalClosure = deletionChildClosure(child)
   trackSessionDeletionCleanup(getStoreDir(options), originalClosure.then(async () => {
     if (process.platform === "win32" || !child.pid) return
@@ -1458,13 +1489,59 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
       await new Promise<void>(resolve => { const timer = setTimeout(resolve, 25); timer.unref?.() })
     }
   }))
+  const MAX_BATCH_STDOUT_BYTES = 512 * 1024
+  const MAX_BATCH_STDERR_BYTES = 64 * 1024
+  const MAX_BATCH_VERDICT_CHARS = 512 * 1024
   let stdout = ""
   let stderr = ""
-  child.stdout?.on("data", (chunk: Buffer | string) => {
-    if (stdout.length < 512 * 1024) stdout += chunk.toString()
+  // Track the random-UUID verdict line independently of the capped diagnostic
+  // stdout buffer so noisy SDK logs cannot drop verdicts for deleted items.
+  let resultLine: string | undefined
+  let lineTail = ""
+  let discardingLine = false
+  child.stdout?.setEncoding("utf8")
+  child.stderr?.setEncoding("utf8")
+  child.stdout?.on("data", (chunk: string) => {
+    if (stdout.length < MAX_BATCH_STDOUT_BYTES) {
+      stdout += chunk.slice(0, MAX_BATCH_STDOUT_BYTES - stdout.length)
+    }
+    let offset = 0
+    while (offset < chunk.length) {
+      if (discardingLine) {
+        const nl = chunk.indexOf("\n", offset)
+        if (nl === -1) break
+        discardingLine = false
+        offset = nl + 1
+        continue
+      }
+      const nl = chunk.indexOf("\n", offset)
+      const sliceEnd = nl === -1 ? chunk.length : nl
+      const segment = chunk.slice(offset, sliceEnd)
+      const candidate = lineTail + (nl !== -1 && segment.endsWith("\r") ? segment.slice(0, -1) : segment)
+      if (nl !== -1) {
+        if (candidate.startsWith(resultPrefix) && candidate.length <= MAX_BATCH_VERDICT_CHARS) {
+          resultLine = candidate
+        }
+        lineTail = ""
+        offset = nl + 1
+      } else {
+        if (candidate.startsWith(resultPrefix)) {
+          if (candidate.length <= MAX_BATCH_VERDICT_CHARS) lineTail = candidate
+          else { lineTail = ""; discardingLine = true }
+        } else if (resultPrefix.startsWith(candidate)) {
+          lineTail = candidate
+        } else {
+          lineTail = ""
+          discardingLine = true
+        }
+        break
+      }
+    }
   })
-  child.stderr?.on("data", (chunk: Buffer | string) => {
-    if (stderr.length < 64 * 1024) stderr += chunk.toString()
+  child.stderr?.on("data", (chunk: string) => {
+    if (stderr.length < MAX_BATCH_STDERR_BYTES) {
+      stderr += chunk.slice(0, MAX_BATCH_STDERR_BYTES - stderr.length)
+    }
   })
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
     child.once("error", rejectExit)
@@ -1543,11 +1620,11 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
     if (status.code !== 0) {
       throw new Error(`session deletion batch child exited ${status.code ?? status.signal}: ${clipChildOutput(stderr || stdout)}`)
     }
-    const line = stdout.split(/\r?\n/).findLast((entry) => entry.startsWith(resultPrefix))
-    if (!line) {
+    const finalLine = lineTail.startsWith(resultPrefix) ? lineTail : resultLine
+    if (!finalLine) {
       throw new Error(`session deletion batch child produced no verdict: ${clipChildOutput(stderr || stdout)}`)
     }
-    const parsed: unknown = JSON.parse(line.slice(resultPrefix.length))
+    const parsed: unknown = JSON.parse(finalLine.slice(resultPrefix.length))
     if (!Array.isArray(parsed)) {
       throw new Error("session deletion batch child produced invalid verdict array")
     }
@@ -1593,6 +1670,7 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
+    await removeBatchFile()
     if (unjoined) {
       throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
     }

@@ -1,6 +1,6 @@
 import { bookkeepingBunPreloadArgs } from "./fixtures/bookkeeping-support"
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -15,7 +15,7 @@ import { BookkeepingTextParameterError, connectionFor } from "../proxy/session/b
 import { allocateResource, insertResourceLease, readResource } from "../proxy/session/bookkeeping/resources"
 import { canonicalizeLocator, resourceKey } from "../proxy/session/bookkeeping/locator"
 import { writeMappingRow } from "../proxy/session/bookkeeping/mappings"
-import { claimDeletion, attachDeletionExecutor, finishDeletion, runDeletionPhase }
+import { claimDeletion, attachDeletionExecutor, finishDeletion, claimDeletionBatch, finishDeletionBatch, runDeletionPhase }
   from "../proxy/session/bookkeeping/lifecycleDeletionSql"
 import { sqliteLifecycleLeases, releaseJoinedTranscriptLease } from "../proxy/session/bookkeeping/lifecycleLeasesSql"
 import { lifecycleBackendMethods, SessionLifecycleOperationUnavailableError }
@@ -525,4 +525,84 @@ it("batched real child counts a joined batch against a mid-run maxRemainingDelet
     },
   })
   expect(res).toEqual({ deleted: 4, notFound: 0, failed: 0, deferred: 6 })
+})
+
+it("batched real child preserves verdicts after noisy stdout exceeding the diagnostic buffer cap", async () => {
+  seed("noisy-a", "retired", 1)
+  seed("noisy-b", "retired", 2)
+  const sdk = join(directory, "noisy-sdk.mjs")
+  writeFileSync(sdk, `export async function deleteSession(id) {
+    process.stdout.write("x".repeat(600 * 1024) + "\\n");
+    if (id === "noisy-b") throw new Error("Session noisy-b not found");
+  }`)
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 5000,
+    deletionBatchSize: 8,
+  })
+  expect(res).toEqual({ deleted: 1, notFound: 1, failed: 0, deferred: 0 })
+  expect(existsSync(join(directory, "deletion-gates"))).toBe(true)
+  expect(readdirSync(join(directory, "deletion-gates"))).toEqual([])
+})
+
+it("claimDeletionBatch skips pinned, leased, and backed-off rows and clamps maxBatch to 32", async () => {
+  const leased = seed("leased", "retired", 0)
+  lease(leased)
+  const future = seed("future", "retired", 0)
+  withBookkeepingWrite(directory, {}, (tx) => tx.run("UPDATE resources SET next_attempt_at=1001 WHERE key=?", resourceKey(future)))
+  const durablePinned = seed("durable-pin", "retired", 0)
+  pin(durablePinned, undefined)
+  const ephemeralPinned = seed("ephemeral-pin", "retired", 0)
+  for (let i = 0; i < 35; i++) seed(`ok-${i}`, "retired", 1)
+
+  await expect(claimDeletionBatch([], 0, options)).rejects.toThrow("deletionBatchSize")
+  const batch = await claimDeletionBatch([ephemeralPinned], 100, options)
+  expect(batch).toHaveLength(32)
+  expect(batch.every((r) => r.locator.sessionId.startsWith("ok-"))).toBe(true)
+  expect(row(leased).state).toBe("retired")
+  expect(row(future).state).toBe("retired")
+  expect(row(durablePinned).state).toBe("retired")
+  expect(row(ephemeralPinned).state).toBe("retired")
+})
+
+it("finishDeletionBatch rolls back all settlements atomically if any token is stale", async () => {
+  const a = seed("atomic-a", "retired", 1)
+  const b = seed("atomic-b", "retired", 2)
+  const batch = await claimDeletionBatch([], 8, options)
+  expect(batch).toHaveLength(2)
+  await expect(finishDeletionBatch([
+    { key: batch[0]!.key, token: batch[0]!.deletionToken!, failure: undefined },
+    { key: batch[1]!.key, token: "stale-token", failure: undefined },
+  ], options)).rejects.toThrow("was lost")
+  expect(row(a).state).toBe("deleting")
+  expect(row(a).deletionToken).toBe(batch.find((r) => r.key === resourceKey(a))!.deletionToken)
+  expect(row(b).state).toBe("deleting")
+  expect(row(b).deletionToken).toBe(batch.find((r) => r.key === resourceKey(b))!.deletionToken)
+})
+
+it("batched real child passes large projectDir payloads without hitting env size limits", async () => {
+  const longBase = join(directory, "p".repeat(120), "q".repeat(120), "r".repeat(120))
+  const sdk = join(directory, "long-path-sdk.mjs")
+  const logFile = join(directory, "long-path-log.ndjson")
+  writeFileSync(sdk, `import { appendFileSync } from 'node:fs';
+    export async function deleteSession(id, opts) {
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ id, dirLen: opts?.dir?.length ?? 0 }) + '\\n');
+    }`)
+  withBookkeepingWrite(directory, {}, (tx) => {
+    for (let i = 0; i < 32; i++) {
+      allocateResource(tx, canonicalizeLocator({ configDir: directory, projectDir: `${longBase}-${i}`, sessionId: `lp-${i}` }),
+        { state: "retired", createdAt: 1, updatedAt: i + 1, attempts: 0 })
+    }
+  })
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 5000,
+    maxDeletesPerRun: 32,
+    deletionBatchSize: 32,
+  })
+  expect(res).toEqual({ deleted: 32, notFound: 0, failed: 0, deferred: 0 })
+  const entries = readFileSync(logFile, "utf8").trim().split("\n")
+  expect(entries).toHaveLength(32)
 })
