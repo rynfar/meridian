@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
-import { contractKey, parseAgRequest, parseAgRequestWithMeta, parallelAgTool, renderAgPrompt, renderAgPromptWithinLimit } from "../proxy/backends/antigravityProtocol"
+import { AntigravityError, contractKey, parseAgRequest, parseAgRequestWithMeta, parallelAgTool, renderAgPrompt, renderAgPromptWithinLimit } from "../proxy/backends/antigravityProtocol"
+import { AgSchemaCompiler, agSchemaError } from "../proxy/backends/antigravitySchema"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
@@ -219,30 +220,90 @@ describe("Antigravity Anthropic request normalization", () => {
     expect(request.tools.map(t => t.name)).toEqual(["lookup"])
     expect(request.tool_choice).toEqual({ type: "auto" })
   })
-  it("defaults schema-less MCP tools to an empty object schema and keeps them advertised", () => {
+  it("defaults schema-less MCP tools to a closed no-argument object schema and keeps them advertised", () => {
     const parsed = parseAgRequest({
       ...base(),
       tools: [{ name: "mcp__searxng__ping", description: "no-argument MCP tool" }, { name: "lookup", input_schema: {} }],
     })
     expect(parsed.tools.map(t => t.name)).toEqual(["mcp__searxng__ping", "lookup"])
-    expect(parsed.tools[0]!.input_schema).toEqual({})
+    expect(parsed.tools[0]!.input_schema).toEqual({ type: "object", properties: {}, additionalProperties: false })
+    const validate = new AgSchemaCompiler().compile(parsed.tools[0]!.input_schema, "mcp__searxng__ping")
+    expect(agSchemaError(validate, {})).toBeUndefined()
+    expect(agSchemaError(validate, { invented: true })).toContain("additionalProperties")
     expect(renderAgPrompt(parsed)).toContain("mcp__searxng__ping")
   })
 
-  it("backfills items on bare array-typed tool schema properties", () => {
-    const parsed = parseAgRequest({
-      ...base(),
-      tools: [{ name: "workflow", description: "run a batch", input_schema: { type: "object", properties: {
+  it("backfills items across schema-valued keywords without mutating literal data keywords", () => {
+    const inputSchema = {
+      type: "object",
+      properties: {
         batch: { type: "array" },
         items: { type: "array", items: { type: "string" } },
         nested: { type: "object", properties: { deep: { type: "array" } }, required: [] },
-      }, required: [] } }],
+        literal: {
+          const: { type: "array" },
+          enum: [{ type: "array" }, { type: "string" }],
+          default: { type: "array" },
+          examples: [{ type: "array" }],
+        },
+        const: { type: "array" },
+        any: { anyOf: [{ type: "array" }, { type: "string" }] },
+        one: { oneOf: [{ type: "array" }] },
+        all: { allOf: [{ type: "array" }] },
+        prefix: { type: "array", prefixItems: [{ type: "array" }] },
+        tuple: { type: "array", items: [{ type: "array" }] },
+        nestedArray: { type: "array", items: { type: "array" } },
+        additionalClosed: { type: "object", additionalProperties: false },
+        additionalOpen: { type: "object", additionalProperties: { type: "array" } },
+        additionalItemsOpen: { type: "array", additionalItems: { type: "array" } },
+        containsArr: { type: "array", items: { type: "object" }, contains: { type: "array" } },
+        notArr: { not: { type: "array" } },
+        cond: { if: { type: "array" }, then: { type: "array" }, else: { type: "array" } },
+        propNames: { propertyNames: { type: "array" } },
+      },
+      patternProperties: { "^arr_": { type: "array" } },
+      $defs: { d: { type: "array" } },
+      definitions: { old: { type: "array" } },
+      required: [],
+    }
+    const snapshot = structuredClone(inputSchema)
+    const parsed = parseAgRequest({
+      ...base(),
+      tools: [{ name: "workflow", description: "run a batch", input_schema: inputSchema }],
     })
-    const schema = parsed.tools[0]!.input_schema as Record<string, Record<string, Record<string, unknown>>>
-    expect(schema.properties!.batch!.items).toEqual({})
-    expect(schema.properties!.items!.items).toEqual({ type: "string" })
-    expect((schema.properties!.nested!.properties as Record<string, Record<string, unknown>>).deep!.items).toEqual({})
-    expect(schema.properties!.items!.items).not.toEqual({})
+    expect(inputSchema).toEqual(snapshot)
+    const schema = parsed.tools[0]!.input_schema as Record<string, unknown>
+    const props = schema.properties as Record<string, Record<string, unknown>>
+    expect(props.batch!.items).toEqual({})
+    expect(props.items!.items).toEqual({ type: "string" })
+    expect((props.nested!.properties as Record<string, Record<string, unknown>>).deep!.items).toEqual({})
+    expect(props.literal).toEqual({
+      const: { type: "array" },
+      enum: [{ type: "array" }, { type: "string" }],
+      default: { type: "array" },
+      examples: [{ type: "array" }],
+    })
+    expect(props.const).toEqual({ type: "array", items: {} })
+    expect(props.any!.anyOf).toEqual([{ type: "array", items: {} }, { type: "string" }])
+    expect(props.one!.oneOf).toEqual([{ type: "array", items: {} }])
+    expect(props.all!.allOf).toEqual([{ type: "array", items: {} }])
+    expect(props.prefix).toEqual({ type: "array", items: {}, prefixItems: [{ type: "array", items: {} }] })
+    expect(props.tuple!.items).toEqual([{ type: "array", items: {} }])
+    expect(props.nestedArray!.items).toEqual({ type: "array", items: {} })
+    expect(props.additionalClosed!.additionalProperties).toBe(false)
+    expect(props.additionalOpen!.additionalProperties).toEqual({ type: "array", items: {} })
+    expect(props.additionalItemsOpen!.additionalItems).toEqual({ type: "array", items: {} })
+    expect(props.containsArr!.contains).toEqual({ type: "array", items: {} })
+    expect(props.notArr!.not).toEqual({ type: "array", items: {} })
+    expect(props.cond).toEqual({
+      if: { type: "array", items: {} },
+      then: { type: "array", items: {} },
+      else: { type: "array", items: {} },
+    })
+    expect(props.propNames!.propertyNames).toEqual({ type: "array", items: {} })
+    expect((schema.patternProperties as Record<string, unknown>)["^arr_"]).toEqual({ type: "array", items: {} })
+    expect((schema.$defs as Record<string, unknown>).d).toEqual({ type: "array", items: {} })
+    expect((schema.definitions as Record<string, unknown>).old).toEqual({ type: "array", items: {} })
   })
 
   it("drops historical thinking and redacted_thinking blocks", () => {
@@ -414,9 +475,33 @@ describe("Antigravity Anthropic request normalization", () => {
     expect(() => parseAgRequest({ ...base(), tools: [{ type: "web_search_20250305", name: 123 }] })).toThrow("tools")
     expect(() => parseAgRequest({ ...base(), tools: [{ type: "web_search_20250305", name: "ws", input_schema: [] }] })).toThrow("tools")
     expect(() => parseAgRequest({ ...base(), system: [{ type: "image", source: {} }] })).toThrow()
-    // A replayed system entry with a non-text block folds into steering text instead of failing the request
-    const foldedSystem = parseAgRequest({ ...base(), messages: [{ role: "system", content: [{ type: "image", source: {} }] }, { role: "user", content: "hi" }] })
-    expect(JSON.stringify(foldedSystem.messages[0]!.content)).toContain("[system]\\n[image]")
+    // Replayed role: "system" messages reject known non-text, thinking, and malformed blocks
+    // with 400 rather than narrating, base64-stringifying, truncating, or dropping them.
+    const validPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    for (const block of [
+      { type: "image", source: {} },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: validPng } },
+      { type: "document", source: { type: "text", media_type: "text/plain", data: "x".repeat(30_000) } },
+      { type: "audio", source: { type: "base64", media_type: "audio/wav", data: validPng } },
+      { type: "video", source: { type: "base64", media_type: "video/mp4", data: validPng } },
+      { type: "tool_use", id: "tu_1", name: "lookup", input: {} },
+      { type: "tool_result", tool_use_id: "tu_1", content: "ok" },
+      { type: "thinking", thinking: "secret" },
+      { type: "redacted_thinking", data: "opaque" },
+      { type: "text" },
+      { type: "text", text: 123 },
+      "raw string",
+      { missingType: true },
+    ]) {
+      let caught: unknown
+      try {
+        parseAgRequest({ ...base(), messages: [{ role: "system", content: [block] }, { role: "user", content: "hi" }] })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(AntigravityError)
+      expect((caught as AntigravityError).status).toBe(400)
+    }
     expect(() => parseAgRequest({ ...base(), messages: [{ role: "assistant", content: "only assistant" }] })).toThrow("last message")
   })
 
@@ -544,6 +629,12 @@ describe("Antigravity Anthropic request normalization", () => {
           messages: [{ role: "user", content: "hi" }],
         })
         expect(countBad.status).toBe(400)
+
+        const badSystemImage = await send("/v1/messages/count_tokens", {
+          model: "fixture-model",
+          messages: [{ role: "system", content: [{ type: "image", source: {} }] }, { role: "user", content: "hi" }],
+        })
+        expect(badSystemImage.status).toBe(400)
       } finally {
         console.warn = origWarn
       }

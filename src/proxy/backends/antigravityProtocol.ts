@@ -153,14 +153,26 @@ function normalizeBlockList(blocksInput: unknown[], insideResult: boolean): unkn
 }
 function systemMessageText(content: unknown): string | undefined {
   if (typeof content === "string") return content
-  // A replayed system entry may carry mid-conversation tool_addition/tool_removal or
-  // media blocks; narrate everything into steering text instead of failing the request.
   if (!Array.isArray(content)) return undefined
+  // A replayed system entry may carry unknown non-media announcements (such as Claude Code's
+  // tool_addition/tool_removal). Known non-text blocks, thinking blocks, and malformed entries
+  // are never narrated, truncated, or silently dropped.
   const parts: string[] = []
-  for (const item of normalizeBlockList(content, false)) {
-    if (isRecord(item) && item.type === "text" && typeof item.text === "string") parts.push(item.text)
-    else if (isRecord(item)) parts.push(describeUnknownBlock(item))
-    else if (typeof item === "string") parts.push(item)
+  for (const item of content) {
+    if (!isRecord(item) || typeof item.type !== "string") {
+      throw new AntigravityError("Invalid content block in system message; expected a block object with a string type")
+    }
+    if (KNOWN_MESSAGE_BLOCKS.has(item.type)) {
+      if (item.type !== "text" || typeof item.text !== "string") {
+        throw new AntigravityError(`Unsupported or malformed "${item.type}" block in system message; system messages support text and unknown non-media announcements only`)
+      }
+      parts.push(item.text)
+      continue
+    }
+    if (DROPPED_THINKING_BLOCKS.has(item.type)) {
+      throw new AntigravityError(`Unsupported "${item.type}" block in system message`)
+    }
+    parts.push(describeUnknownBlock(item))
   }
   return parts.join("\n")
 }
@@ -175,18 +187,62 @@ function isEmptyMessageContent(content: AgMessage["content"]): boolean {
   return content.every(block => block.type === "text" && block.text.trim().length === 0)
 }
 
+const SCHEMA_MAP_KEYWORDS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"])
+const SCHEMA_CHILD_KEYWORDS = new Set(["additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems", "contains", "propertyNames", "not", "if", "then", "else"])
+const SCHEMA_ARRAY_KEYWORDS = new Set(["anyOf", "oneOf", "allOf", "prefixItems"])
+
+function backfillArraySchemaList(list: unknown[], depth: number): { value: unknown[]; changed: boolean } {
+  let changed = false
+  const out = list.map(entry => {
+    const rep = backfillArrayItems(entry, depth)
+    if (rep.changed) changed = true
+    return rep.value
+  })
+  return { value: changed ? out : list, changed }
+}
+
+function backfillArrayMap(map: Record<string, unknown>, depth: number): { value: Record<string, unknown>; changed: boolean } {
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [name, nested] of Object.entries(map)) {
+    const rep = backfillArrayItems(nested, depth)
+    out[name] = rep.value
+    if (rep.changed) changed = true
+  }
+  return { value: changed ? out : map, changed }
+}
+
 // Gemini requires `items` on every array-typed schema property. Claude Code workflow tools
-// declare bare `{ type: "array" }`; backfill an unconstrained item schema recursively.
+// declare bare `{ type: "array" }`; walk only schema-valued JSON Schema keywords so literal
+// data keywords (`const`, `enum`, `default`, `examples`) are never mutated.
 function backfillArrayItems(node: unknown, depth: number): { value: unknown; changed: boolean } {
   if (depth > 32 || !isRecord(node)) return { value: node, changed: false }
-  const out: Record<string, unknown> = {}
+  const out: Record<string, unknown> = { ...node }
   let changed = false
   for (const [key, child] of Object.entries(node)) {
-    const rep = backfillArrayItems(child, depth + 1)
-    out[key] = rep.value
-    changed = changed || rep.changed
+    if (SCHEMA_MAP_KEYWORDS.has(key) && isRecord(child)) {
+      const rep = backfillArrayMap(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    } else if (SCHEMA_CHILD_KEYWORDS.has(key) && isRecord(child)) {
+      const rep = backfillArrayItems(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    } else if (key === "items") {
+      if (Array.isArray(child)) {
+        const rep = backfillArraySchemaList(child, depth + 1)
+        if (rep.changed) { out[key] = rep.value; changed = true }
+      } else if (isRecord(child)) {
+        const rep = backfillArrayItems(child, depth + 1)
+        if (rep.changed) { out[key] = rep.value; changed = true }
+      }
+    } else if (SCHEMA_ARRAY_KEYWORDS.has(key) && Array.isArray(child)) {
+      const rep = backfillArraySchemaList(child, depth + 1)
+      if (rep.changed) { out[key] = rep.value; changed = true }
+    }
   }
-  if (node.type === "array" && node.items === undefined) { out.items = {}; changed = true }
+  if (node.type === "array" && node.items === undefined) {
+    out.items = {}
+    changed = true
+  }
   return { value: changed ? out : node, changed }
 }
 
@@ -245,7 +301,7 @@ function normalizeAgRequestInput(value: unknown): { value: unknown; droppedTools
     for (const tool of value.tools) {
       // MCP tool definitions may legitimately omit inputSchema (MCP spec: no arguments).
       if (isRecord(tool) && tool.input_schema === undefined && typeof tool.name === "string" && tool.name.startsWith("mcp__")) {
-        kept.push({ ...tool, input_schema: {} })
+        kept.push({ ...tool, input_schema: { type: "object", properties: {}, additionalProperties: false } })
         schemaDefaults = true
         continue
       }
@@ -365,7 +421,7 @@ function applyAgEffortAndBudget(request: AgRequest, availableModels?: readonly s
       }
     }
     // A bare family slug (claude-opus-5-5) plus effort selects the account's matching
-    // variant when it exists; a suffixed slug stays authoritative (mismatch still throws).
+    // variant when it exists; a suffixed slug is not rewritten (mismatch still throws).
     if (!gemini && availableModels?.includes(`${request.model}-${effort}`)) {
       request.model = `${request.model}-${effort}`
       request.output_config = { ...request.output_config, effort }
