@@ -224,7 +224,21 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 - **Per-request cache lifetime** (`cacheTtl.ts`, #1618).
   On the three Claude generation routes, `x-meridian-cache-ttl: 5m` sets
   `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess.
-  Auxiliary requests retain their existing pin.
+  Auxiliary requests retain their existing pin, except a side-call fork over
+  a conversation whose durable mapping was last used more than an hour ago
+  (`PROMPT_CACHE_TTL_MS`, logged `auxiliary=fork:cold`).
+  - *Cold fork.* Such a fork finds the conversation's one-hour cache expired
+    and writes the whole history. Written at five minutes, that entry did not
+    serve the conversation's next turn, which looks it up at the one-hour
+    tier and wrote the history again (2026-12-02, `opus[1m]` on Max: 33k
+    rewritten; evidence `omp-cold-fork-cache-tier-20261202`). At the CLI's
+    default tier the next turn reads it. A warm fork writes only its own
+    tail, which no later turn reads, so it keeps the cheaper pin. The age is
+    the durable mapping's `lastUsedAt`, which only a published turn moves:
+    further side calls before the next turn, or a conversation a keepalive
+    kept warm, also count as cold and write their small tail at the default
+    tier. The pin is dropped only once the fork is certain to resume; a fork
+    turned into a fresh replay, before or after the SDK starts, keeps it.
   - Interactive and short-lived batch callers can share a Claude profile
     while choosing the cache write tier that fits each workload. The
     override follows the request through translation and profile failover.
