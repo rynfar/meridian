@@ -684,6 +684,112 @@ describe("SDK and Session concurrency coordination", () => {
     expect(telemetryStore.getRecent().filter(m => m.error === "session_turn_conflict")).toHaveLength(0)
   })
 
+  it("never queues a Claude Desktop tool-less unstreamed side call behind the active turn, while serializing Desktop turns", async () => {
+    process.env.MERIDIAN_MAX_CONCURRENT = "2"
+    resetProcessSdkSemaphoreForTests()
+    const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
+    const sessionId = `claude-desktop-aux-lease-${crypto.randomUUID()}`
+    const desktopBilling = [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.198.542; cc_entrypoint=claude-desktop;" },
+      { type: "text", text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+    ]
+    const desktopHeaders = {
+      "Content-Type": "application/json",
+      "user-agent": "claude-cli/2.1.198",
+      "x-meridian-source": "fork-desktop-laptop",
+    }
+    const desktopTool = [{ name: "Read", description: "Read a file", input_schema: { type: "object", properties: {} } }]
+    const desktopTurn = (messages: Array<{ role: string; content: unknown }>, stream = true) =>
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 128,
+          stream,
+          tools: desktopTool,
+          system: desktopBilling,
+          messages,
+          metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+        }),
+      })
+    const desktopSideCall = () =>
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          model: "claude-opus-4-8",
+          max_tokens: 64,
+          stream: false,
+          system: desktopBilling,
+          messages: [{ role: "user", content: "Generate a short conversation title." }],
+          metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+        }),
+      })
+
+    const opening = [{ role: "user", content: "Check the logs" }]
+    const turn1P = app.fetch(desktopTurn(opening, true))
+    const turn1Control = await waitForControl(0)
+
+    // Without x-claude-code-session-id or stop_sequences, the Desktop side call
+    // bypasses the active session turn lease and leaves the mapping untouched.
+    const sideP = app.fetch(desktopSideCall())
+    const sideControl = await waitForControl(1)
+    expect(maxActiveQueries).toBe(2)
+    sideControl.release()
+    expect((await sideP).status).toBe(200)
+    expect(capturedParams[1]?.options?.resume).toBeUndefined()
+    expect(readSessionStoreSnapshot()[sessionId]).toBeUndefined()
+    expect(telemetryStore.getRecent().find(m => m.sessionQueueWaitMs !== undefined && m.sessionQueueWaitMs > 50))
+      .toBeUndefined()
+
+    turn1Control.release()
+    const turn1Res = await turn1P
+    expect(turn1Res.status).toBe(200)
+    expect(await turn1Res.text()).toContain("message_stop")
+    expect(readSessionStoreSnapshot()[sessionId]?.messageCount).toBe(1)
+
+    // Two real Desktop session-mutating turns (carrying tools) remain serialized
+    // on the turn lease even with a spare SDK permit and fork-desktop-* header.
+    const continued = [...opening, { role: "assistant", content: "ok" }, { role: "user", content: "follow up" }]
+    const turn2P = app.fetch(desktopTurn(continued, false))
+    const turn2Control = await waitForControl(2)
+    const turn3P = app.fetch(desktopTurn(continued, false))
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(queryCalls).toBe(3)
+    expect(activeQueries).toBe(1)
+
+    turn2Control.release()
+    expect((await turn2P).status).toBe(200)
+    expect(capturedParams[2]?.options?.resume).toBe(capturedParams[0]?.options?.sessionId)
+
+    const turn3Control = await waitForControl(3)
+    turn3Control.release()
+    expect((await turn3P).status).toBe(200)
+    expect(telemetryStore.getRecent().filter(m => m.error === "session_turn_conflict")).toHaveLength(0)
+  })
+
+  it("still serializes tool-less unstreamed requests carrying only x-meridian-source: fork-desktop-*", async () => {
+    process.env.MERIDIAN_MAX_CONCURRENT = "2"
+    resetProcessSdkSemaphoreForTests()
+    const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
+    const sessionId = `claude-desktop-fork-only-${crypto.randomUUID()}`
+    const headers = { "x-meridian-source": "fork-desktop-laptop" }
+
+    const firstP = app.fetch(claudeCodeRequest([{ role: "user", content: "Turn one" }], sessionId, headers))
+    const firstControl = await waitForControl(0)
+    const secondP = app.fetch(claudeCodeRequest([{ role: "user", content: "Turn two" }], sessionId, headers))
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(queryCalls).toBe(1)
+    expect(activeQueries).toBe(1)
+
+    firstControl.release()
+    expect((await firstP).status).toBe(200)
+    const secondControl = await waitForControl(1)
+    secondControl.release()
+    expect((await secondP).status).toBe(200)
+  })
+
   it("preserves a subagent's working mapping across a streaming progress summary", async () => {
     const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
     const sessionId = `claude-code-progress-${crypto.randomUUID()}`

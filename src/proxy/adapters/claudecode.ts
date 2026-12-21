@@ -228,6 +228,29 @@ export const CLAUDE_CODE_REQUEST_CLASS_HEADER = "x-claude-code-request-class"
 /** The auto-mode classifier's XML verdicts end at these tags. */
 const CLASSIFIER_STOP_SEQUENCES = new Set(["</block>", "</severity>"])
 
+const BILLING_HEADER_PREFIX = /^\s*x-anthropic-billing-header\s*:/i
+const CLAUDE_DESKTOP_ENTRYPOINT = "cc_entrypoint=claude-desktop"
+
+/**
+ * True when `system[0]` is a single-line Anthropic billing header identifying
+ * Claude Desktop (`cc_entrypoint=claude-desktop`), matching the captured wire
+ * format in `src/__tests__/fixtures/claude-code-request.json`.
+ */
+function isClaudeDesktopBillingHeader(system: unknown): boolean {
+  if (!Array.isArray(system) || system.length === 0) return false
+  const first = system[0]
+  if (!first || typeof first !== "object" || Array.isArray(first)) return false
+  const block = first as { type?: unknown; text?: unknown }
+  if (block.type !== "text" || typeof block.text !== "string") return false
+  if (block.text.includes("\n") || block.text.includes("\r")) return false
+  const match = BILLING_HEADER_PREFIX.exec(block.text)
+  if (!match) return false
+  return block.text
+    .slice(match[0].length)
+    .split(";")
+    .some(part => part.trim().toLowerCase() === CLAUDE_DESKTOP_ENTRYPOINT)
+}
+
 /**
  * Interactive Claude Code generates a session title on the first user turn via
  * its streamed `toolFreeHelper` side-query path (`querySource:
@@ -320,7 +343,10 @@ function isClaudeCodeSessionTitleRequest(body: unknown): boolean {
  *
  * Other clients can reach this adapter with the same tool-less unstreamed
  * shape for real turns, so the shape alone counts only for a request from the
- * CLI itself (`fromCli`, see isClaudeCodeClient). Otherwise it also needs a
+ * CLI itself (`fromCli`, see isClaudeCodeClient) or from Claude Desktop via
+ * its `cc_entrypoint=claude-desktop` billing header in `system[0]`.
+ * `x-meridian-source: fork-*` is deliberately excluded because managed Desktop
+ * policies may stamp it on every request. Otherwise it also needs a
  * stop sequence closing the auto-mode classifier's verdict tag; if a future CLI
  * changes those, detection falls back to treating the request as a turn rather
  * than isolating a real one. An identified
@@ -338,10 +364,10 @@ export function isClaudeCodeAuxiliaryRequest(
   if (extractClaudeCodeSessionId(body) === undefined) return false
   if (agentId !== undefined && CLAUDE_CODE_AGENT_ID.test(agentId) && isClaudeCodeProgressSummary(body)) return true
   if (agentId === undefined && isClaudeCodeSessionTitleRequest(body)) return true
-  const request = body as { tools?: unknown; stream?: unknown; stop_sequences?: unknown }
+  const request = body as { tools?: unknown; stream?: unknown; stop_sequences?: unknown; system?: unknown }
   if (Array.isArray(request.tools) && request.tools.length > 0) return false
   if (request.stream === true) return false
-  if (fromCli) return true
+  if (fromCli || isClaudeDesktopBillingHeader(request.system)) return true
   return Array.isArray(request.stop_sequences)
     && request.stop_sequences.some(stop => typeof stop === "string" && CLASSIFIER_STOP_SEQUENCES.has(stop))
 }

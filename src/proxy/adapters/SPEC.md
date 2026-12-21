@@ -70,6 +70,18 @@ Management*; per-client setup is in `docs/agents.md`.
   echoing a stray tag. `thinking` is no longer an orchestration tag; scoping
   the stripper to assistant content was rejected because it would undo #167.
   (Implemented in the core's `sanitize.ts`.)
+- **Claude Desktop tool-less unstreamed side calls match via
+  `cc_entrypoint=claude-desktop`.** Without `x-claude-code-session-id`,
+  `isClaudeCodeAuxiliaryRequest` accepts a keyed, tool-less, unstreamed request
+  when `system[0]` is a single-line `x-anthropic-billing-header:` block
+  carrying `cc_entrypoint=claude-desktop` (as captured in
+  `src/__tests__/fixtures/claude-code-request.json`). `isClaudeCodeClient`
+  stays strictly header-based, and `x-meridian-source: fork-*` is never treated
+  as auxiliary because managed Desktop policies may set it on every request. An
+  explicit `x-claude-code-request-class` header still wins, and streaming turns
+  or tool-carrying requests stay serialized. Same low-severity trade-off as the
+  CLI rule: a real non-streaming, tool-less Desktop turn with a session ID is
+  treated as auxiliary.
 
 ## Known limitations
 

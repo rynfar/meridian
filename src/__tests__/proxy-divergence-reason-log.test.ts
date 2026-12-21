@@ -126,6 +126,19 @@ describe("divergence reason on the request line", () => {
     expect(lastRequestLine()).toContain("diverged=independent-request:auxiliary-request")
   })
 
+  it("names a Claude Desktop tool-less unstreamed side call as auxiliary", async () => {
+    const app = createTestApp()
+    const { stop_sequences: _omitted, ...withoutStops } = CLASSIFIER
+    await (await post(app, {
+      ...withoutStops,
+      system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.198.542; cc_entrypoint=claude-desktop;" }],
+    }, {
+      "user-agent": "claude-cli/2.1.198",
+      "x-meridian-source": "fork-desktop-laptop",
+    })).json()
+    expect(lastRequestLine()).toContain("diverged=independent-request:auxiliary-request")
+  })
+
   it("names an interactive session-title request and a first-turn subagent progress caption with trailing system context as auxiliary", async () => {
     const app = createTestApp()
     const titleRes = await post(app, {
