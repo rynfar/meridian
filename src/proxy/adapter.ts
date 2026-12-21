@@ -64,6 +64,21 @@ export interface AgentIdentity {
   getRootSessionId?(c: Context, body?: unknown): string | undefined
 
   /**
+   * Optional session key whose active `[1m]` rate-limit bench this request
+   * should also check (read-only) in addition to `getSessionId`.
+   *
+   * Separate from `getParentSessionId` (parent→child cancellation in
+   * `sessionTree.ts`) and `getRootSessionId` (shared account routing). A side
+   * call that carries a fresh session key yet keeps its parent conversation's
+   * model tier (such as Pi's `fork-side-call`, #1450) honors the parent's
+   * active bench instead of wasting one refused `[1m]` attempt.
+   *
+   * Never used when recording a bench: a rate limit on this request records
+   * against `getSessionId` only, so it cannot downgrade the parent.
+   */
+  getExtendedContextBenchParentSessionId?(c: Context, body?: unknown): string | undefined
+
+  /**
    * Optional client-declared agent mode. Adapters own their header/protocol
    * details; the proxy uses the normalized value for model-tier selection.
    */
