@@ -220,6 +220,36 @@ describe("Antigravity Anthropic request normalization", () => {
     expect(request.tools.map(t => t.name)).toEqual(["lookup"])
     expect(request.tool_choice).toEqual({ type: "auto" })
   })
+  it("matches droppable server tool types on underscore or end boundary only", () => {
+    const dropped = parseAgRequestWithMeta({
+      ...base(),
+      tools: [
+        { type: "web_search_20250305", name: "ws_dated" },
+        { type: "web_search", name: "ws_bare" },
+        { type: "advisor_20260301", name: "adv_dated" },
+        { type: "tool_search_tool_bm25_20251119", name: "tst_bm25" },
+        { name: "lookup", input_schema: {} },
+      ],
+    })
+    expect(dropped.droppedTools).toEqual(["ws_dated", "ws_bare", "adv_dated", "tst_bm25"])
+    expect(dropped.request.tools.map(t => t.name)).toEqual(["lookup"])
+
+    for (const tool of [
+      { type: "web_searcher", name: "custom" },
+      { type: "advisory", name: "custom" },
+    ]) {
+      let caught: unknown
+      try {
+        parseAgRequestWithMeta({ ...base(), tools: [tool] })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(AntigravityError)
+      const err = caught as AntigravityError
+      expect(err.status).toBe(400)
+      expect(err.message).toContain("input_schema")
+    }
+  })
   it("defaults schema-less MCP tools to a closed no-argument object schema and keeps them advertised", () => {
     const parsed = parseAgRequest({
       ...base(),
@@ -606,6 +636,21 @@ describe("Antigravity Anthropic request normalization", () => {
           messages: [{ role: "user", content: "hi" }],
         })
         expect(badBash.status).toBe(400)
+
+        for (const tool of [
+          { type: "web_searcher", name: "custom" },
+          { type: "advisory", name: "custom" },
+        ]) {
+          const res = await send("/v1/messages/count_tokens", {
+            model: "fixture-model",
+            tools: [tool],
+            messages: [{ role: "user", content: "hi" }],
+          })
+          expect(res.status).toBe(400)
+          const body = await res.json() as { error: { type: string; message: string } }
+          expect(body.error.type).toBe("invalid_request_error")
+          expect(body.error.message).toContain("input_schema")
+        }
 
         const badEmptyUser = await send("/v1/messages", {
           model: "fixture-model",

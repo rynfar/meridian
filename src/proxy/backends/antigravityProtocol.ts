@@ -180,7 +180,7 @@ const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
 // Schema-less typed entries the CLI cannot advertise: hosted Anthropic server tools
 // (search, fetch, code execution, advisor) and Claude Code tool-search stubs.
 // Client-executed and name-only custom tools stay rejected.
-const DROPPABLE_SERVER_TOOL_TYPE = /^(web_search|web_fetch|code_execution|advisor|tool_search_tool)/
+const DROPPABLE_SERVER_TOOL_TYPE = /^(?:web_search|web_fetch|code_execution|advisor|tool_search_tool)(?:_|$)/
 function isEmptyMessageContent(content: AgMessage["content"]): boolean {
   if (typeof content === "string") return content.trim().length === 0
   if (content.length === 0) return true
