@@ -2,7 +2,14 @@
 
 Claude is the default backend. Set `MERIDIAN_BACKEND=antigravity` to select the
 official agy CLI backend; its permissions, models and environment variables are
-documented in the [Antigravity guide](antigravity.md). Claude SDK settings below
+documented in the [Antigravity guide](antigravity.md). In particular,
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly disables both opt-in chunked history
+and multi-step request splitting (leaving it unset keeps single-input cold trim
+with lossless splitting only when a newest turn, contract, or delta cannot fit
+one input), and Antigravity's token estimator charges ASCII at `bytes / 4`,
+2-byte UTF-8 code points (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic,
+Hebrew, Latin Extended) at `0.75` tokens/char, and 3+/4-byte UTF-8 bytes at
+`1` token/byte. Claude SDK settings below
 do not automatically apply to Antigravity.
 
 [← Back to README](../README.md)

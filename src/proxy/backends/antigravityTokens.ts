@@ -1,10 +1,21 @@
 import { blocks, renderAgPrompt, type AgBlock, type AgMessage, type AgRequest } from './antigravityProtocol'
 
-/** Non-ASCII uses a UTF-8 byte-fallback upper bound; ASCII retains the existing byte/4 estimate. */
+/**
+ * ASCII retains byte/4, 2-byte UTF-8 code points (U+0080-U+07FF: Latin Extended,
+ * Greek, Cyrillic, Armenian, Hebrew, Arabic, etc.) use 0.75 tokens/char (3/8 per byte),
+ * and 3+/4-byte UTF-8 code points (CJK, emoji, etc.) retain 1 token per UTF-8 byte.
+ */
 export function agTextTokenWeight(text: string): number {
+  const bytes = Buffer.byteLength(text)
   let ascii = 0
-  for (let at = 0; at < text.length; at++) if (text.charCodeAt(at) <= 0x7f) ascii++
-  return Math.max(Buffer.byteLength(text) / 4, Buffer.byteLength(text) - ascii * 0.75)
+  let twoByte = 0
+  for (let at = 0; at < text.length; at++) {
+    const code = text.charCodeAt(at)
+    if (code <= 0x7f) ascii++
+    else if (code <= 0x7ff) twoByte++
+  }
+  const restBytes = bytes - ascii - twoByte * 2
+  return Math.max(bytes / 4, ascii * 0.25 + twoByte * 0.75 + restBytes)
 }
 export function estimateAgTextTokens(text: string): number { return Math.ceil(agTextTokenWeight(text)) }
 
@@ -39,6 +50,6 @@ export function estimateAgTokens(request: AgRequest, continuation = false, nativ
   return {
     input_tokens: estimateAgTextTokens(renderAgPrompt({ ...request, messages }, nativeTools, { continuation }) + suffix) + countAgImages(request.messages) * AG_IMAGE_TOKENS,
     estimated: true,
-    estimation: { method: 'max-utf8-bytes/4-ascii/4-plus-non-ascii-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
+    estimation: { method: 'ascii/4-plus-2byte*0.75-plus-3plus-utf8-bytes', image_tokens_per_attachment: AG_IMAGE_TOKENS, includes_cli_context: false, exact_tokenizer_available: false, excluded_unprocessed_media: unprocessedMedia },
   }
 }

@@ -128,9 +128,10 @@ numeric budget adaptation occurred, and `x-meridian-effective-model` /
 health exposes `thinkingBudgets`, and effective model IDs appear in responses
 and telemetry. This does not provide native token limits.
 
-Antigravity token counts are planning estimates. `estimation.method` now
-identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
-allowance. Dense Unicode input can return a higher estimate and hit the per-step
+Antigravity token counts are planning estimates. `estimation.method`
+identifies the ASCII byte/4 estimate, `0.75` tokens per 2-byte UTF-8 code point
+(`U+0080`–`U+07FF`), and a 1-token-per-byte allowance for 3+/4-byte UTF-8 text.
+Dense 3+/4-byte Unicode input can return a higher estimate and hit the per-step
 guard at a lower byte count than under the previous byte-only policy. The
 estimate does not include hidden CLI context or establish an exact tokenizer.
 Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older

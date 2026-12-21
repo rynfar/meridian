@@ -216,9 +216,9 @@ export class AntigravityRun {
     if (!this.contextFits(stepsTokens(steps) + images * AG_IMAGE_TOKENS, request.max_tokens)) throw new AntigravityError("prompt is too long: split input exceeds the estimated Antigravity context budget")
     return steps
   }
-  /** Structured output and native grants keep the single-input policy. */
+  /** Structured output, native grants, and explicit MERIDIAN_AGY_CHUNKED_HISTORY=0 keep the single-input policy. */
   private splitEligible(request: AgRequest): boolean {
-    return !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
+    return this.runtime.historyLimits.allowSplit && !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens

@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { blocks, parseAgRequest, type AgMessage } from "../proxy/backends/antigravityProtocol"
-import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
-import { AG_PART_END, AG_REQUEST_PREFIX } from "../proxy/backends/antigravityHistory"
+import { agTextTokenWeight, estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
+import { AG_PART_END, AG_REQUEST_PREFIX, planAgSplit } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { agNativeTools } from "../proxy/backends/antigravityNative"
 
@@ -698,6 +698,140 @@ describe("Antigravity context budgeting", () => {
     expect(runtime.reused).toBe(0)
     expect(frames).toHaveLength(2)
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
+
+  it("weights 2-byte UTF-8 scripts at 0.75 tokens/char while preserving ASCII and 3+/4-byte bounds", () => {
+    // Boundary code points: U+007F (1B -> 0.25), U+0080/U+07FF (2B -> 0.75), U+0800 (3B -> 3.0).
+    expect(agTextTokenWeight("\u007f")).toBe(0.25)
+    expect(agTextTokenWeight("\u0080")).toBe(0.75)
+    expect(agTextTokenWeight("\u07ff")).toBe(0.75)
+    expect(agTextTokenWeight("\u0800")).toBe(3)
+    expect(agTextTokenWeight("abcd")).toBe(1)
+
+    // 2-byte alphabetic scripts drop from 2.0 tokens/char to 0.75 tokens/char.
+    for (const sample of ["Кириллица", "Ελληνικά", "العربية", "עברית", "éŁßğ"]) {
+      expect(agTextTokenWeight(sample)).toBe(sample.length * 0.75)
+    }
+
+    // 3-byte (CJK, Vietnamese Latin Extended Additional) and 4-byte (emoji) keep 1 token per UTF-8 byte.
+    expect(agTextTokenWeight("\u6f22\u4e2d")).toBe(6)
+    expect(agTextTokenWeight("\u1ec7")).toBe(3)
+    expect(agTextTokenWeight("\u{1F600}")).toBe(4)
+
+    // Mixed ASCII + Cyrillic + CJK + emoji sums each class accurately.
+    expect(agTextTokenWeight("abЯ\u6f22\u{1F600}")).toBe(0.5 + 0.75 + 3 + 4)
+
+    const count = estimateAgTokens(parseAgRequest({ model: "fixture-model", messages: [{ role: "user", content: "Привет мир" }] }))
+    expect(count.estimation.method).toBe("ascii/4-plus-2byte*0.75-plus-3plus-utf8-bytes")
+  })
+
+  it("plans long Russian chats within the default step cap and model context budget", () => {
+    const ruSentence = "Разработка распределённых систем требует внимательного отношения к согласованности данных, обработке сетевых задержек и отказоустойчивости сервисов. "
+    const ru15k = ruSentence.repeat(Math.ceil(15_000 / ruSentence.length))
+    const ru30k = ruSentence.repeat(Math.ceil(30_000 / ruSentence.length))
+
+    // ~510k chars / ~960 KB UTF-8 (~200k real Claude tokens): previously ~19 steps and ~922k estimated tokens.
+    const claude200k = parseAgRequest({
+      model: "claude-sonnet-5-5-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 16 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    const claudeSteps = planAgSplit(claude200k, [], "", 180_000, 12, 52_000)
+    expect(claudeSteps.length).toBeLessThanOrEqual(12)
+    const claudeEst = claudeSteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
+    expect(claudeEst).toBeLessThan(480_000)
+
+    // ~750k chars / ~1.42 MB UTF-8 (previously 51 steps and 1,366,265 estimated tokens on origin/main).
+    const geminiLong = parseAgRequest({
+      model: "gemini-4-neon-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 24 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    const geminiSteps = planAgSplit(geminiLong, [], "", 180_000, 64, 52_000)
+    expect(geminiSteps.length).toBeLessThanOrEqual(16)
+    const geminiEst = geminiSteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
+    expect(geminiEst).toBeLessThan(1_000_000)
+
+    // ~690k chars / ~1.31 MB UTF-8 fits within the default 12-step limit.
+    const fitsDefaultCap = parseAgRequest({
+      model: "gemini-4-neon-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 22 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    expect(planAgSplit(fitsDefaultCap, [], "", 180_000, 12, 52_000).length).toBeLessThanOrEqual(12)
+  })
+
+  it("disables multi-step splitting when MERIDIAN_AGY_CHUNKED_HISTORY=0 across fresh, warm-overflow, and restored paths", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
+
+    // 1. Fresh oversized newest message returns 400 without spawning agy.
+    const fresh = await fixture()
+    const oversized = await fresh.send([text("SKIP_TOOLS FRESH_HEAD\n" + "x".repeat(400_000) + "\nFRESH_TAIL")])
+    expect(oversized.status).toBe(400)
+    expect(await oversized.text()).toContain("prompt is too long:")
+    await expect(fresh.steps()).rejects.toThrow("ENOENT")
+
+    // 2. Oversized Russian newest message with trailing steering returns 400 instead of splitting.
+    const steering = await fixture()
+    const ruLong = "Разработка распределённых систем требует внимательного отношения к согласованности данных. ".repeat(1_000)
+    const steered = await steering.send([text(ruLong), { role: "system", content: "Отвечай кратко" }])
+    expect(steered.status).toBe(400)
+    expect(await steered.text()).toContain("prompt is too long:")
+    await expect(steering.steps()).rejects.toThrow("ENOENT")
+
+    // 3. Long Russian history with a short newest turn uses one trimmed cold step (no History loading steps).
+    const ruSentence = "Разработка распределённых систем требует внимательного отношения к согласованности данных. "
+    const ruTurn = ruSentence.repeat(300)
+    const cold = await fixture()
+    const trimmed = await cold.send([
+      ...Array.from({ length: 12 }, (_, i): AgMessage[] => [text(`Вопрос ${i}: ${ruTurn}`), assistant(`Ответ ${i}: ${ruTurn}`)]).flat(),
+      text("SKIP_TOOLS КОРОТКИЙ_ВОПРОС"),
+    ])
+    expect(trimmed.status).toBe(200)
+    const coldFrames = await cold.steps()
+    expect(coldFrames).toHaveLength(1)
+    expect(coldFrames[0]!.prompt).not.toStartWith("History loading step.")
+    expect(coldFrames[0]!.prompt).toContain("КОРОТКИЙ_ВОПРОС")
+
+    // 4. Warm continuation overflow retires the warm process and returns 400 instead of splitting.
+    const warm = await fixture()
+    expect((await warm.send([text("SKIP_TOOLS first")])).status).toBe(200)
+    const warmOverflow = await warm.send([text("SKIP_TOOLS first"), assistant("READY"), text("SKIP_TOOLS " + "x".repeat(220_000))])
+    expect(warmOverflow.status).toBe(400)
+    expect(await warmOverflow.text()).toContain("prompt is too long:")
+    expect(warm.runtime.reclaimed).toBe(1)
+    expect(await warm.steps()).toHaveLength(1)
+
+    // 5. Restored CLI delta overflow returns 400 instead of splitting.
+    const restored = await fixture(undefined, true)
+    const history = [text("SKIP_TOOLS completed"), assistant("READY")]
+    const native = restored.runtime.nativeSessions!
+    const workspace = await mkdtemp(join(native.directory, "conversation-"))
+    native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
+      conversationId: "22222222-2222-4222-8222-222222222222", workspace, count: history.length,
+    })
+    const restoredOverflow = await restored.send([...history, text("SKIP_TOOLS RESTORED_HEAD " + "\u6f22".repeat(20_000))])
+    expect(restoredOverflow.status).toBe(400)
+    expect(await restoredOverflow.text()).toContain("prompt is too long:")
+    await expect(restored.steps()).rejects.toThrow("ENOENT")
   })
 })
 
