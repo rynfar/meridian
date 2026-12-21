@@ -1,4 +1,5 @@
 import { mapStoreMutation } from "./session/storeMutationResult"
+import { effectiveClientTools } from "./toolChanges"
 import { providerPageHtml } from '../telemetry/providerPage'
 import { providerOverview, isProviderFilter } from '../telemetry/providerView'
 import { PAGE_LAYOUTS, isPageLayout, resolvePageLayout, withSavedLayout } from '../telemetry/pageLayout'
@@ -4880,10 +4881,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // client tool call must name the MCP tool the SDK actually registered;
       // otherwise the model may copy a bare client name and call a tool the
       // CLI cannot dispatch (#1107). Keep the same set for MCP registration.
-      let requestTools = Array.isArray(body.tools) ? body.tools : []
       const clientOmittedTools = !Object.hasOwn(body, "tools")
-      const advisorModel = extractAdvisorModel(requestTools)
-      if (advisorModel) requestTools = stripAdvisorTools(requestTools)
+      let requestTools = Array.isArray(body.tools) ? body.tools : []
+      const initialAdvisorModel = extractAdvisorModel(requestTools)
+      if (initialAdvisorModel) requestTools = stripAdvisorTools(requestTools)
       let firstResultId: string | undefined
       // NOTE: Pi's headerless result needs the refused tool ID to find its one-shot grant.
       if (!profileSessionId && adapterBase === "pi" && Array.isArray(toolResultContent)) {
@@ -4928,6 +4929,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           plog(`[PROXY] ${requestMeta.requestId} tools_restored: client sent 0 tools but continued branch had ${cached.tools.length} — reusing cached tools to preserve prompt cache`)
         }
       }
+      // Fold mid-conversation tool_addition/tool_removal blocks after cache
+      // restoration so removals can clear the entire set without resurrecting
+      // cached tools and additions on omitted-tools turns keep cached tools.
+      requestTools = effectiveClientTools(requestTools, body.messages)
+      const foldedAdvisorModel = extractAdvisorModel(requestTools)
+      const advisorModel = initialAdvisorModel ?? foldedAdvisorModel
+      if (foldedAdvisorModel) requestTools = stripAdvisorTools(requestTools)
       // NOTE: agent-specific MCP namespace comes from the selected adapter.
       const passthroughMcpName = adapter.getPassthroughMcpName?.() ?? PASSTHROUGH_MCP_NAME
       const clientToolPrefix = passthroughMcpPrefix(passthroughMcpName)

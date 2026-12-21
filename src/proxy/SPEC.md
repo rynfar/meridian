@@ -38,10 +38,10 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
-- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
+- Leaf modules (`errors`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
+  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - No `as any`, `@ts-ignore`, `@ts-expect-error` or empty catch blocks.
@@ -137,6 +137,20 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   (Mythos follows Fable). Values are normalized; an unrecognized value warns
   once and keeps the default, because with Extra Usage enabled a silent 1M
   choice is silently billed. A generic multi-tier switch was rejected.
+- **Mid-conversation tool changes (`toolChanges.ts`, beta
+  `inline-tools-2026-09-15`).** Only `role: "system"` array entries are
+  inspected, without mutating `body.tools` or `body.messages` (so lineage and
+  SDK UUID mappings stay intact). Valid `tool_addition` blocks require
+  `tool: { type: "tool_definition", definition }` with a trimmed non-empty
+  `name`, optional string `description`, and `input_schema` object with
+  `type: "object"` (optional record `properties` and string-array `required`).
+  Valid `tool_removal` blocks require `tool: { type: "tool_reference", name }`
+  with a trimmed non-empty `name`; malformed wrappers and blocks in
+  `user`/`assistant` messages are ignored without changing the tool list.
+  `server.ts` folds changes **after** `sessionToolCache` recovery/inheritance
+  restoration so removing every tool on a continued session clears the set
+  without resurrecting cached tools, and omitting `tools` with a
+  `tool_addition` preserves cached tools and folds the addition on top.
 - **Passthrough tool sets are shared by content, never by lifetime.** Sessions
   sending identical tools share one built definition set (#1410) and one raw
   tool list (#1444), found through process-wide indexes keyed by a digest of
