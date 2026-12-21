@@ -243,13 +243,13 @@ export function planInstanceImport(input: {
     const into = objectValue(destination.settings[key])
     const merged: Record<string, unknown> = { ...into }
     for (const [name, value] of Object.entries(from)) {
-      if (key === "chatgpt" && name === "seatCreditsPolicy") {
+      if (key === "chatgpt" && (name === "seatCreditsPolicy" || name === "seatRenewalHours")) {
         const intoSeats = objectValue(into[name])
         const mergedSeats: Record<string, unknown> = { ...intoSeats }
-        for (const [seat, policy] of Object.entries(objectValue(value))) {
-          if (!(seat in intoSeats)) mergedSeats[seat] = policy
-          else if (!isDeepStrictEqual(intoSeats[seat], policy)) {
-            conflicts.push(`chatgpt.seatCreditsPolicy for ${labelOf(seat)} is ${JSON.stringify(intoSeats[seat])} on the destination and ${JSON.stringify(policy)} on the source`)
+        for (const [seat, seatValue] of Object.entries(objectValue(value))) {
+          if (!(seat in intoSeats)) mergedSeats[seat] = seatValue
+          else if (!isDeepStrictEqual(intoSeats[seat], seatValue)) {
+            conflicts.push(`chatgpt.${name} for ${labelOf(seat)} is ${JSON.stringify(intoSeats[seat])} on the destination and ${JSON.stringify(seatValue)} on the source`)
           }
         }
         merged[name] = mergedSeats
