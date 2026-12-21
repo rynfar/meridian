@@ -1,0 +1,17 @@
+Build: running a local build, 4c345af6 — reported version 1.96.0 is the tree's last release, not proof of what is running
+[PROXY] 96a6f4cf-f5b6-4c90-a121-32337478edde adapter=pi profile=mobiwia model=opus[1m] stream=true tools=13 lineage=new session=new diverged=not-found sessionWait=0ms msgCount=1 msgs=user[text,text]
+[PROXY] 96a6f4cf-f5b6-4c90-a121-32337478edde deferred=1/13 tools (core: none)
+[PROXY] 96a6f4cf-f5b6-4c90-a121-32337478edde usage: input=2 output=6 cache_read=10k cache_write=32k cache=24%
+[PROXY] 8c56631b-df87-475f-a66b-3280791fc75c adapter=pi profile=mobiwia model=opus[1m] stream=true tools=13 lineage=continuation session=29b503c4 auxiliary=fork sessionWait=0ms msgCount=4 msgs=user[text,text] → assistant[text] → user[text] → user[text]
+[PROXY] 8c56631b-df87-475f-a66b-3280791fc75c deferred=1/13 tools (core: none)
+[PROXY] 8c56631b-df87-475f-a66b-3280791fc75c usage: input=4 output=82 cache_write=43k cache=0%
+[PROXY] 8c56631b-df87-475f-a66b-3280791fc75c TOKEN WARN: Cache hit rate 0% on resume — normal after proxy restart, cache will re-prime on next turn.
+[PROXY] 3b0b109b-781e-499f-ba9f-1709c4abe06d adapter=pi profile=mobiwia model=opus[1m] stream=true tools=13 lineage=continuation session=29b503c4 sessionWait=0ms msgCount=3 msgs=user[text,text] → assistant[text] → user[text]
+[PROXY] 3b0b109b-781e-499f-ba9f-1709c4abe06d deferred=1/13 tools (core: none)
+[PROXY] 3b0b109b-781e-499f-ba9f-1709c4abe06d usage: input=4 output=14 cache_read=10k cache_write=33k cache=24%
+[PROXY] 2065ace2-f9dd-44a2-9bf4-8b6d9c93f03e adapter=pi profile=mobiwia model=opus[1m] stream=true tools=13 lineage=continuation session=aabe2df1 auxiliary=fork sessionWait=0ms msgCount=6 msgs=user[text,text] → assistant[text] → user[text] → assistant[text] → user[text] → user[text]
+[PROXY] 2065ace2-f9dd-44a2-9bf4-8b6d9c93f03e deferred=1/13 tools (core: none)
+[PROXY] 2065ace2-f9dd-44a2-9bf4-8b6d9c93f03e usage: input=4 output=81 cache_read=43k cache_write=128 cache=100%
+[PROXY] c56ffed0-b9e3-4ea1-9fff-3ee94393343d adapter=pi profile=mobiwia model=opus[1m] stream=true tools=13 lineage=continuation session=aabe2df1 sessionWait=0ms msgCount=5 msgs=user[text,text] → assistant[text] → user[text] → assistant[text] → user[text]
+[PROXY] c56ffed0-b9e3-4ea1-9fff-3ee94393343d deferred=1/13 tools (core: none)
+[PROXY] c56ffed0-b9e3-4ea1-9fff-3ee94393343d usage: input=4 output=6 cache_read=43k cache_write=25 cache=100%
