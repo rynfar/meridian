@@ -3,10 +3,18 @@
 const { spawnSync } = require('node:child_process')
 const { readFileSync, appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
+// Like agy, one step_index counter spans every step of the conversation; frames without
+// an explicit index share the input's first step. NO_STEP_INDEX drops every index; an explicit
+// `step_index: undefined` drops one frame's.
 let contextFrameIndex
+let lastStepIndex = -1
+let stripStepIndex = false
 const emit = value => {
   if (contextFrameIndex !== undefined && value.step_update) {
-    value = { ...value, step_update: { step_index: contextFrameIndex + 1, ...value.step_update } }
+    const { step_index, ...rest } = { step_index: contextFrameIndex + 1, ...value.step_update }
+    const unindexed = stripStepIndex || step_index === undefined
+    if (!unindexed) lastStepIndex = Math.max(lastStepIndex, step_index)
+    value = { ...value, step_update: unindexed ? rest : { step_index, ...rest } }
   }
   process.stdout.write(JSON.stringify(value) + '\n')
 }
@@ -18,7 +26,8 @@ async function main(inputPrompt) {
   if (inputPrompt !== undefined) prompt = inputPrompt
   nativePrompts.push(prompt)
   if (inputPrompt !== undefined && process.env.AGY_FIXTURE_CONTEXT_LOG) {
-    contextFrameIndex = (nativePrompts.length - 1) * 2
+    contextFrameIndex = lastStepIndex + 1
+    stripStepIndex = prompt.includes('NO_STEP_INDEX')
     const primingMode = process.env.AGY_FIXTURE_CONTEXT_PRIMING
     const skipMarker = primingMode === 'no-marker' ||
       (primingMode === 'live-input-tool-no-marker' && prompt.startsWith('Request loading step.'))
@@ -222,36 +231,165 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: mcpValue(result) } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
+  // Indexed steps: a model call (agent_response) or tool step, with an optional usage report.
+  let stepAt = contextFrameIndex ?? 0
+  const active = (index, extra = {}) => emit({ event: 'step_update', step_update: { step_index: index, state: 'ACTIVE', step_type: 'agent_response', ...extra } })
+  const reportAt = (index, cache, output = 5) => emit({ event: 'step_update', step_update: { step_index: index, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: output, cache_read_tokens: cache } } })
+  const toolDone = (index, toolName = 'call_mcp_tool') => emit({ event: 'step_update', step_update: { step_index: index, state: 'DONE', step_type: 'tool', tool_name: toolName } })
+  const lookup = async key => rpc('tools/call', { name: tools[0].name, arguments: { key } })
+  const inturnLoop = prompt.match(/INTURN_LOOP_(\d+)/)
+  if (inturnLoop) {
+    // Each call requests one client tool whose result spills, so cache reads grow per round.
+    // LATE_REPORTS delivers each requesting call's usage after its tool step reaches DONE. NATIVE_READS adds a
+    // reader call that reports before its read_file DONE, as live agy does.
+    const late = prompt.includes('LATE_REPORTS'), nativeReads = prompt.includes('NATIVE_READS')
+    for (let round = 0; ; round++) {
+      const requester = ++stepAt
+      active(requester)
+      const cache = 20000 + round * 10000
+      if (round === Number(inturnLoop[1])) {
+        active(requester, { text_delta: 'INTURN_LOOP_COMPLETE' })
+        reportAt(requester, cache, 50)
+        break
+      }
+      if (!late) reportAt(requester, cache, 50)
+      await lookup(`round${round}`)
+      toolDone(++stepAt)
+      if (late) reportAt(requester, cache, 50)
+      if (nativeReads) {
+        const reader = ++stepAt
+        active(reader)
+        reportAt(reader, cache + 200, 50)
+        toolDone(++stepAt, 'read_file')
+      }
+    }
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('LATE_SPILL')) {
+    // The call after the MCP step reads only the spill pointer, reads the file, and reports after that read.
+    const requester = ++stepAt
+    active(requester)
+    reportAt(requester, 20000)
+    await lookup('first')
+    toolDone(++stepAt)
+    const reader = ++stepAt
+    active(reader)
+    toolDone(++stepAt, 'read_file')
+    const next = ++stepAt
+    active(next)
+    reportAt(reader, 30000)
+    await lookup('next')
+    toolDone(++stepAt)
+    const final = ++stepAt
+    active(final, { text_delta: 'LATE_SPILL_COMPLETE' })
+    reportAt(final, 45000)
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('CHUNKED_SPILL')) {
+    // A spilled result read over two calls: the pointer call reads chunk 1, the next call reads chunk 2,
+    // and the call after that requests the next client tool and reports only after its result is accepted.
+    const requester = ++stepAt
+    active(requester)
+    reportAt(requester, 20000)
+    await lookup('first')
+    toolDone(++stepAt)
+    const pointerReader = ++stepAt
+    active(pointerReader)
+    reportAt(pointerReader, 20000)
+    toolDone(++stepAt, 'read_file')
+    const chunk1Reader = ++stepAt
+    active(chunk1Reader)
+    reportAt(chunk1Reader, 30000)
+    toolDone(++stepAt, 'read_file')
+    const chunk2Reader = ++stepAt
+    active(chunk2Reader)
+    await lookup('next')
+    toolDone(++stepAt)
+    reportAt(chunk2Reader, 40000)
+    const final = ++stepAt
+    active(final, { text_delta: 'CHUNKED_SPILL_COMPLETE' })
+    reportAt(final, 45000)
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('MIXED_UNINDEXED')) {
+    // After an indexed report, a smaller report without step_index arrives before the next client tool.
+    const requester = ++stepAt
+    active(requester)
+    reportAt(requester, 30000)
+    await lookup('first')
+    toolDone(++stepAt)
+    const next = ++stepAt
+    active(next)
+    reportAt(undefined, 1000)
+    await lookup('next')
+    toolDone(++stepAt)
+    const final = ++stepAt
+    active(final, { text_delta: 'MIXED_UNINDEXED_COMPLETE' })
+    reportAt(final, 45000)
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('SPLIT_ROUND')) {
+    // One call's two tool calls reach the client in separate round trips; the next call reports after both.
+    const requester = ++stepAt
+    active(requester)
+    reportAt(requester, 30000)
+    await lookup('large')
+    toolDone(++stepAt)
+    await lookup('small')
+    toolDone(++stepAt)
+    const next = ++stepAt
+    active(next)
+    reportAt(next, 30000)
+    await lookup('next')
+    toolDone(++stepAt)
+    const final = ++stepAt
+    active(final, { text_delta: 'SPLIT_ROUND_COMPLETE' })
+    reportAt(final, 45000)
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
   if (prompt.includes('DELAYED_DONE')) {
-    // The DONE frame of the call that requested a tool arrives only after Meridian accepted its result.
+    // The tool step reaches DONE first; the requesting call's usage arrives only after Meridian accepted its result.
     const logResult = result => appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, result: mcpValue(result).slice(0, 20) }) + '\n')
-    logResult(await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } }))
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5, cache_read_tokens: 30000 } } })
-    await Promise.all(['b1', 'b2'].map(async key => logResult(await rpc('tools/call', { name: tools[0].name, arguments: { key } }))))
-    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'DELAYED_DONE_COMPLETE' } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5, cache_read_tokens: 30000 } } })
+    const requester = ++stepAt
+    active(requester)
+    logResult(await lookup('first'))
+    toolDone(++stepAt)
+    reportAt(requester, 30000)
+    const next = ++stepAt
+    active(next)
+    await Promise.all(['b1', 'b2'].map(async key => logResult(await lookup(key))))
+    toolDone(++stepAt)
+    const final = ++stepAt
+    active(final, { text_delta: 'DELAYED_DONE_COMPLETE' })
+    reportAt(next, 30000)
+    reportAt(final, 30000)
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
-  if (prompt.includes('LATE_DONE_THINKING')) {
-    // As LATE_DONE_NO_FINAL, but the final call streams only thinking (stripped by Meridian) and reports no usage.
-    await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 500, cache_read_tokens: 40000 } } })
-    emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 2, state: 'ACTIVE', step_type: 'agent_response', thinking_delta: 'checking' } })
-    emit({ event: 'step_update', step_update: { step_index: contextFrameIndex + 2, state: 'DONE', step_type: 'agent_response' } })
-    return emit({ event: 'result', result: { status: 'SUCCESS' } })
-  }
-  if (prompt.includes('LATE_DONE_NO_FINAL')) {
+  if (prompt.includes('LATE_DONE_THINKING') || prompt.includes('LATE_DONE_AFTER_FINAL')) {
     // The requesting call reports after its result was accepted; the final call reports nothing.
-    await rpc('tools/call', { name: tools[0].name, arguments: { key: 'first' } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 500, cache_read_tokens: 40000 } } })
-    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'LATE_DONE_COMPLETE' } })
+    // With LATE_DONE_THINKING the final call streams only thinking, which Meridian strips.
+    // With LATE_DONE_AFTER_FINAL the requesting call's report arrives after the final call's text.
+    const requester = ++stepAt
+    active(requester)
+    await lookup('first')
+    toolDone(++stepAt)
+    const afterFinal = prompt.includes('LATE_DONE_AFTER_FINAL')
+    if (!afterFinal) reportAt(requester, 40000, 500)
+    const final = ++stepAt
+    if (prompt.includes('LATE_DONE_THINKING')) {
+      active(final, { thinking_delta: 'checking' })
+      emit({ event: 'step_update', step_update: { step_index: final, state: 'DONE', step_type: 'agent_response' } })
+    } else active(final, { text_delta: 'LATE_DONE_COMPLETE' })
+    if (afterFinal) reportAt(requester, 40000, 500)
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
   // USAGE_<input>_<cache>_<output> sets the usage each call reports; NO_FINAL_USAGE drops the final call's.
   const marked = prompt.match(/USAGE_(\d+)_(\d+)_(\d+)/)?.slice(1).map(Number)
   const convIdx = args.indexOf('--conversation')
   const reportCid = prompt.includes('MATCH_ARG_CID') && convIdx >= 0 ? { conversation_id: args[convIdx + 1] } : {}
-  const report = ([input, cache, output]) => emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', ...reportCid, usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
+  // The requesting call, an optional earlier call and the final call take successive step indexes.
+  const callIndex = offset => contextFrameIndex === undefined ? {} : { step_index: contextFrameIndex + offset }
+  const report = ([input, cache, output], call = callIndex(1)) => emit({ event: 'step_update', step_update: { ...call, state: 'DONE', step_type: 'agent_response', ...reportCid, usage: { input_tokens: input, output_tokens: output, cache_read_tokens: cache } } })
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
   const lastContent = history.at(-1).content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
@@ -282,18 +420,21 @@ async function main(inputPrompt) {
     answer = 'NATIVE_REUSED'
   }
   // An earlier model call in the same response with a larger prompt, like agy's extra read_file call.
-  if (prompt.includes('TWO_MODEL_CALLS')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 4000, output_tokens: 7, cache_read_tokens: 500 } } })
-  emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: answer } })
-  if (!prompt.includes('NO_FINAL_USAGE')) report(marked ?? [120, 20, 10])
+  if (prompt.includes('TWO_MODEL_CALLS')) emit({ event: 'step_update', step_update: { ...callIndex(2), state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 4000, output_tokens: 7, cache_read_tokens: 500 } } })
+  emit({ event: 'step_update', step_update: { ...callIndex(3), step_type: 'agent_response', text_delta: answer } })
+  if (!prompt.includes('NO_FINAL_USAGE')) report(marked ?? [120, 20, 10], callIndex(3))
+  // An older call's report arrives after the final call's.
+  if (prompt.includes('STALE_AFTER_FINAL')) report([100, 1000, 5], callIndex(1))
+  // Foreign reports carry an index above the final parent report, so only the conversation check sets them apart.
   if (prompt.includes('SUBAGENT_SMALL_USAGE')) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'subagent', usage: { input_tokens: 15, output_tokens: 3, cache_read_tokens: 5 } } })
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'tool', usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 5 } } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 5, output_tokens: 1, cache_read_tokens: 2 } } })
+    emit({ event: 'step_update', step_update: { ...callIndex(4), state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 4, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { ...callIndex(4), state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 5, output_tokens: 1, cache_read_tokens: 2 } } })
   }
   if (prompt.includes('FOREIGN_CHILD_AFTER_PARENT') || answer.includes('FOREIGN_CHILD_AFTER_PARENT')) {
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
-    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { ...callIndex(4), state: 'DONE', step_type: 'agent_response', conversation_id: 'child-conv', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
+    emit({ event: 'step_update', step_update: { ...callIndex(4), state: 'DONE', step_type: 'agent_response', conversation_id: '', usage: { input_tokens: 25, output_tokens: 50000, cache_read_tokens: 10 } } })
   }
   const schemaPath = args.includes('--json-schema') && args[args.indexOf('--json-schema') + 1]
   if (schemaPath) JSON.parse(readFileSync(schemaPath, 'utf8'))

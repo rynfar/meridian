@@ -432,11 +432,16 @@ describe("Antigravity context budgeting", () => {
     expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
   })
 
-  for (const extraCache of [0, 1]) it(`bases warm admission on the latest reported call (${extraCache ? "one token over" : "exact fit"})`, async () => {
+  for (const [name, usages, extraCache] of [
+    ["exact fit", ["USAGE_100_30000_500", "USAGE_100_40000_500"], 0],
+    ["one token over", ["USAGE_100_30000_500", "USAGE_100_40001_500"], 1],
+    // An indexed report from the previous turn does not keep this turn's unindexed report from applying.
+    ["unindexed after an indexed turn", ["USAGE_100_1000_500", "NO_STEP_INDEX USAGE_100_40001_500"], 1],
+  ] as const) it(`bases warm admission on the latest reported call (${name})`, async () => {
     const { send, steps, runtime } = await fixture()
     const messages: AgMessage[] = []
     // Noncumulative, cache-heavy calls: the latest call already contains every earlier output.
-    for (const usage of ["USAGE_100_30000_500", `USAGE_100_${40000 + extraCache}_500`]) {
+    for (const usage of usages) {
       messages.push(text(`SKIP_TOOLS ${usage}`))
       const response = await send(messages)
       expect(response.status).toBe(200)
@@ -482,6 +487,86 @@ describe("Antigravity context budgeting", () => {
     expect(delivered).toHaveLength(1) // Only the first result; neither member of the refused batch.
   })
 
+  /** Answers each client tool call of a fixture tool loop with a ~10,000-token result; returns every status. */
+  async function toolLoop(send: (messages: unknown[]) => Response | Promise<Response>, prompt: string, rounds: number) {
+    const messages: unknown[] = [text(prompt)]
+    const statuses: number[] = []
+    for (let round = 0; round <= rounds; round++) {
+      const response = await send(messages)
+      statuses.push(response.status)
+      if (response.status !== 200) return { statuses, error: await response.text() }
+      const reply = await response.json() as { content: { type: string; id: string }[] }
+      const call = reply.content.find(block => block.type === "tool_use")
+      if (!call) break
+      messages.push({ role: "assistant", content: reply.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) }] })
+    }
+    return { statuses, error: "" }
+  }
+
+  for (const [name, prompt] of [
+    ["timely reports", "INTURN_LOOP_6"],
+    ["late reports", "INTURN_LOOP_6 LATE_REPORTS"],
+    ["no step indexes", "INTURN_LOOP_6 NO_STEP_INDEX"],
+    // Each result is also read natively by the next call.
+    ["native reads, timely reports", "INTURN_LOOP_6 NATIVE_READS"],
+    ["native reads, late requester reports", "INTURN_LOOP_6 NATIVE_READS LATE_REPORTS"],
+  ] as const) it(`admits a long spilled tool loop whose reported context plus the next batch fits (${name})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    // Calls report 20,150 tokens plus 10,000 per round. Charging every batch on top of those reports
+    // refuses by the fifth result; holding only the newest round leaves room for all six.
+    runtime.historyLimits.contextBudget = () => 100_000
+    const { statuses, error } = await toolLoop(send, prompt, 6)
+    expect(error).toBe("")
+    expect(statuses).toEqual(Array(7).fill(200))
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(1)
+  })
+
+  // In each fixture mode the latest applied parent report before the next batch is 30,105 tokens. Crediting the
+  // first ~10,000-token result to it would fit the budget; keeping that result charged does not.
+  for (const [name, prompt, splitRounds] of [
+    // The call after the MCP step reads only the spill pointer, reads the file, and reports after that read.
+    ["only the call that read its pointer has reported", "LATE_SPILL", 0],
+    // agy reads the spilled file over two calls; the second reports no new writes.
+    ["the spill is read over two calls", "CHUNKED_SPILL", 0],
+    // A smaller report without step_index follows the applied indexed report.
+    ["an unindexed report follows an indexed one", "MIXED_UNINDEXED", 0],
+    // One call's two tool calls reach the client in separate round trips, the large result first.
+    ["a later batch of the same round follows it", "SPLIT_ROUND", 1],
+  ] as const) it(`keeps an in-turn result charged when ${name}`, async () => {
+    const { send, runtime } = await fixture()
+    const messages: unknown[] = [text(prompt)]
+    let response = await send(messages)
+    for (const content of ["x".repeat(40000), ...Array<string>(splitRounds).fill("small")]) {
+      expect(response.status).toBe(200)
+      const reply = await response.json() as { content: { type: string; id: string }[] }
+      const call = reply.content.find(block => block.type === "tool_use")!
+      messages.push({ role: "assistant", content: reply.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] })
+      response = await send(messages)
+    }
+    expect(response.status).toBe(200)
+    const next = (await response.json() as { content: { type: string; id: string }[] }).content
+    runtime.historyLimits.contextBudget = () => 30105 + 5000
+    messages.push({ role: "assistant", content: next }, { role: "user", content: [{ type: "tool_result", tool_use_id: next.find(block => block.type === "tool_use")!.id, content: "small" }] })
+    const refused = await send(messages)
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+  })
+
+  for (const extraTokens of [0, 1]) it(`ignores a late usage report from an older call (${extraTokens ? "one token over" : "exact fit"})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: AgMessage[] = [text("SKIP_TOOLS USAGE_100_40000_500 STALE_AFTER_FINAL")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // The newest call reported 40,600 tokens; the older call's 1,105-token report arrives after it.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - extraTokens
+    expect((await send([...messages, next])).status).toBe(200)
+    expect(runtime.reused).toBe(extraTokens ? 0 : 1)
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(extraTokens ? 2 : 1)
+  })
+
   it("refuses the next history part when a priming call reports a full context", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps, runtime } = await fixture()
@@ -492,11 +577,16 @@ describe("Antigravity context budgeting", () => {
     expect(await steps()).toHaveLength(1)
   })
 
-  for (const [name, prompt, credited] of [
+  for (const [name, prompt, credited, emptyTurn] of [
     ["reported", "Call lookup USAGE_100_40000_500", true],
     ["unreported", "Call lookup USAGE_100_40000_500 NO_FINAL_USAGE", false],
-    ["only the requesting call reports, late", "LATE_DONE_NO_FINAL", false],
-    ["only the requesting call reports, late; the final call streams no text", "LATE_DONE_THINKING", false],
+    // Without step indexes only the arrival order of the final call's activity keeps the result charged.
+    ["only the requesting call reports, late; the final call streams no text", "LATE_DONE_THINKING NO_STEP_INDEX", false],
+    // The late report arrives last, so only the step indexes keep the result charged.
+    ["only the requesting call reports, after the final call's text", "LATE_DONE_AFTER_FINAL", false],
+    ["reported, then an older call reports late", "Call lookup USAGE_100_40000_500 STALE_AFTER_FINAL", true],
+    // A warm input that reports nothing must not release the round the previous input left held.
+    ["only the requesting call reports, after the final call's text; an unreported empty turn follows", "LATE_DONE_AFTER_FINAL", false, "EMPTY_SUCCESS"],
   ] as const) it(`keeps tool results charged by a finished turn until a later call reports them (${name})`, async () => {
     const { send, steps, runtime } = await fixture()
     const messages: unknown[] = [text(prompt)]
@@ -508,12 +598,21 @@ describe("Antigravity context budgeting", () => {
     const second = await send(messages)
     expect(second.status).toBe(200)
     messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
+    let slack = 0
+    if (emptyTurn) {
+      const empty = text(emptyTurn)
+      const response = await send([...messages, empty])
+      expect(response.status).toBe(200)
+      messages.push(empty, { role: "assistant", content: (await response.json() as { content: unknown }).content })
+      // Room for the empty turn's own input, far below the ~10,000-token result.
+      slack = 2000
+    }
     const next = text("SKIP_TOOLS NEXT")
     const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
     // Calls report 40,600 tokens. Only a call after the ~10,000-token result has read it; otherwise it stays charged.
-    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 + slack
     expect((await send([...messages, next])).status).toBe(200)
-    expect(runtime.reused).toBe(credited ? 1 : 0)
+    expect(runtime.reused).toBe(credited ? 1 : emptyTurn ? 1 : 0)
     expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(credited ? 1 : 2)
   })
 
