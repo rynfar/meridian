@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises"
 import { hostname } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { setTimeout as waitForLockRetry } from "node:timers/promises"
 import {
   SIDECAR_VERSION, allocateLifecycleGeneration, isRecord, parseLegacySidecar, serializeLegacySidecar,
@@ -158,6 +159,11 @@ export interface BatchDeletionVerdict {
   key: string
   status: "deleted" | "not_found" | "failed"
   error?: string
+}
+
+export interface BatchDeletionResult {
+  verdicts: Map<string, BatchDeletionVerdict>
+  failure?: unknown
 }
 
 export interface ActiveTranscriptLease {
@@ -1369,8 +1375,8 @@ async function deleteBatchWithSdkChild(
     signal: AbortSignal,
   ) => Promise<void>,
   options: SessionLifecycleOptions,
-): Promise<Map<string, BatchDeletionVerdict>> {
-  if (items.length === 0) return new Map()
+): Promise<BatchDeletionResult> {
+  if (items.length === 0) return { verdicts: new Map() }
   const handshakeTimeoutMs = option(
     options.deletionHandshakeTimeoutMs,
     DEFAULT_DELETE_TIMEOUT_MS,
@@ -1380,11 +1386,7 @@ async function deleteBatchWithSdkChild(
   const gateDirectory = join(getStoreDir(options), "deletion-gates")
   await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
   const gatePath = join(gateDirectory, `${items[0]!.deletionToken}.go`)
-  const batchPath = join(gateDirectory, `${items[0]!.deletionToken}.batch.json`)
   await unlink(gatePath).catch((error) => {
-    if (!hasCode(error, "ENOENT")) throw error
-  })
-  await unlink(batchPath).catch((error) => {
     if (!hasCode(error, "ENOENT")) throw error
   })
   const resultPrefix = `__MERIDIAN_GC_BATCH_RESULT_${randomUUID()}__:`
@@ -1394,94 +1396,72 @@ async function deleteBatchWithSdkChild(
     projectDir: item.locator.projectDir ?? "",
     absentPhrase: sessionAbsentPhrase(item.locator.sessionId),
   })))
-  const removeBatchFile = () => unlink(batchPath).catch((error) => {
-    if (!hasCode(error, "ENOENT")) {
-      console.error("[sessionLifecycle] deletion batch payload cleanup failed:", errorMessage(error))
-    }
-  })
-  // Write the payload to a private 0o600 file rather than env so long paths
-  // across 32 items cannot hit OS ARG_MAX / environment block limits.
-  const batchHandle = await open(batchPath, "wx", 0o600)
-  try {
-    await batchHandle.writeFile(payload, "utf8")
-  } catch (error) {
-    await batchHandle.close().catch(() => undefined)
-    await removeBatchFile()
-    throw error
-  }
-  try {
-    await batchHandle.close()
-  } catch (error) {
-    await removeBatchFile()
-    throw error
-  }
+  // Deliver the batch payload over stdin (fd 0) rather than env or a temp file
+  // so long paths across 32 items cannot hit ARG_MAX / env limits and a parent
+  // crash leaves no extra residue inside deletion-gates/.
   const script = `
-const { existsSync, readFileSync } = await import("node:fs");
+const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
 while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
   if (Date.now() >= gateDeadline) process.exit(75);
   await wait(10);
 }
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const batch = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 const sdk = await import(process.env.MERIDIAN_GC_SDK_URL);
-const batch = JSON.parse(readFileSync(process.env.MERIDIAN_GC_BATCH_PATH, "utf8"));
-const results = [];
+const emitVerdict = (verdict) => {
+  process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.stringify(verdict) + "\\n");
+};
 for (const item of batch) {
   const opts = item.projectDir ? { dir: item.projectDir } : undefined;
   const absent = (message) => message.includes(item.absentPhrase);
   try {
     await sdk.deleteSession(item.sessionId, opts);
-    results.push({ key: item.key, status: "deleted" });
+    emitVerdict({ key: item.key, status: "deleted" });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes("not found") && opts) {
       try {
         await sdk.deleteSession(item.sessionId);
-        results.push({ key: item.key, status: "deleted" });
+        emitVerdict({ key: item.key, status: "deleted" });
         continue;
       } catch (fallbackError) {
         const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
         if (absent(fallbackMessage)) {
-          results.push({ key: item.key, status: "not_found" });
+          emitVerdict({ key: item.key, status: "not_found" });
         } else {
-          results.push({ key: item.key, status: "failed", error: fallbackMessage.slice(0, 1000) });
+          emitVerdict({ key: item.key, status: "failed", error: fallbackMessage.slice(0, 1000) });
         }
         continue;
       }
     }
     if (absent(message)) {
-      results.push({ key: item.key, status: "not_found" });
+      emitVerdict({ key: item.key, status: "not_found" });
     } else {
-      results.push({ key: item.key, status: "failed", error: message.slice(0, 1000) });
+      emitVerdict({ key: item.key, status: "failed", error: message.slice(0, 1000) });
     }
   }
 }
-process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.stringify(results) + "\\n");
 `
-  let child: ReturnType<typeof spawn>
-  try {
-    child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
-      env: {
-        ...process.env,
-        CLAUDE_CONFIG_DIR: configDir,
-        MERIDIAN_GC_SDK_URL: sdkUrl,
-        MERIDIAN_GC_BATCH_PATH: batchPath,
-        MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
-        MERIDIAN_GC_GATE_PATH: gatePath,
-        MERIDIAN_GC_GATE_TIMEOUT_MS: String(
-          timeoutMs
-          + handshakeTimeoutMs
-          + processIncarnationProbeBudgetMs(),
-        ),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      detached: process.platform !== "win32",
-    })
-  } catch (error) {
-    await removeBatchFile()
-    throw error
-  }
+  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+    env: {
+      ...process.env,
+      CLAUDE_CONFIG_DIR: configDir,
+      MERIDIAN_GC_SDK_URL: sdkUrl,
+      MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
+      MERIDIAN_GC_GATE_PATH: gatePath,
+      MERIDIAN_GC_GATE_TIMEOUT_MS: String(
+        timeoutMs
+        + handshakeTimeoutMs
+        + processIncarnationProbeBudgetMs(),
+      ),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  })
   const originalClosure = deletionChildClosure(child)
   trackSessionDeletionCleanup(getStoreDir(options), originalClosure.then(async () => {
     if (process.platform === "win32" || !child.pid) return
@@ -1492,35 +1472,122 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
   const MAX_BATCH_STDOUT_BYTES = 512 * 1024
   const MAX_BATCH_STDERR_BYTES = 64 * 1024
   const MAX_BATCH_VERDICT_CHARS = 512 * 1024
+  const stdoutDecoder = new StringDecoder("utf8")
+  const stderrDecoder = new StringDecoder("utf8")
+  const expectedKeys = new Set(items.map((item) => item.key))
+  const verdicts = new Map<string, BatchDeletionVerdict>()
   let stdout = ""
   let stderr = ""
-  // Track the random-UUID verdict line independently of the capped diagnostic
-  // stdout buffer so noisy SDK logs cannot drop verdicts for deleted items.
-  let resultLine: string | undefined
+  // Track random-UUID-tagged per-item verdict lines independently of the
+  // capped diagnostic stdout buffer so noisy SDK logs cannot drop verdicts.
   let lineTail = ""
   let discardingLine = false
-  child.stdout?.setEncoding("utf8")
-  child.stderr?.setEncoding("utf8")
-  child.stdout?.on("data", (chunk: string) => {
+  let stdoutFlushed = false
+  let stderrFlushed = false
+  let monitoringTimeout = false
+  let idleDeadline = 0
+  let maxDeadline = 0
+  let hasTerminationReason = false
+  let terminationReason: unknown
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let rejectInterrupted: ((reason: unknown) => void) | undefined
+  const processGroupId = child.pid
+  let deletionTreeKilled = false
+  const killDeletionTree = (): void => {
+    if (!processGroupId || deletionTreeKilled) return
+    if (child.exitCode !== null || child.signalCode !== null) return
+    signalProcessGroup(processGroupId, "SIGKILL")
+    deletionTreeKilled = true
+  }
+  const destroyChildStdin = (): void => {
+    if (child.stdin && !child.stdin.destroyed) {
+      child.stdin.destroy()
+    }
+  }
+  const triggerTermination = (reason: unknown): void => {
+    if (hasTerminationReason) return
+    hasTerminationReason = true
+    terminationReason = reason
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    killDeletionTree()
+    destroyChildStdin()
+    rejectInterrupted?.(reason)
+  }
+  const scheduleTimeout = (): void => {
+    if (!monitoringTimeout || hasTerminationReason) return
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    const now = performance.now()
+    const effectiveDeadline = Math.min(idleDeadline, maxDeadline)
+    const remainingMs = effectiveDeadline - now
+    if (remainingMs <= 0) {
+      const message = now >= maxDeadline
+        ? "session deletion batch process group exceeded overall timeout and was killed"
+        : "session deletion batch process group timed out waiting for next verdict and was killed"
+      triggerTermination(new Error(message))
+      return
+    }
+    const isOverallCap = maxDeadline <= idleDeadline
+    timer = setTimeout(() => {
+      const message = isOverallCap
+        ? "session deletion batch process group exceeded overall timeout and was killed"
+        : "session deletion batch process group timed out waiting for next verdict and was killed"
+      triggerTermination(new Error(message))
+    }, Math.ceil(remainingMs))
+    timer.unref?.()
+  }
+  const processVerdictLine = (rawLine: string): boolean => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    if (!line.startsWith(resultPrefix) || line.length > MAX_BATCH_VERDICT_CHARS) return false
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line.slice(resultPrefix.length))
+    } catch {
+      return false
+    }
+    if (
+      !isRecord(parsed)
+      || typeof parsed.key !== "string"
+      || !expectedKeys.has(parsed.key)
+      || verdicts.has(parsed.key)
+      || (parsed.status !== "deleted" && parsed.status !== "not_found" && parsed.status !== "failed")
+    ) {
+      return false
+    }
+    verdicts.set(parsed.key, {
+      key: parsed.key,
+      status: parsed.status,
+      ...(typeof parsed.error === "string" ? { error: parsed.error.slice(0, 1000) } : {}),
+    })
+    return true
+  }
+  const feedStdoutText = (text: string): void => {
+    if (!text) return
     if (stdout.length < MAX_BATCH_STDOUT_BYTES) {
-      stdout += chunk.slice(0, MAX_BATCH_STDOUT_BYTES - stdout.length)
+      stdout += text.slice(0, MAX_BATCH_STDOUT_BYTES - stdout.length)
     }
     let offset = 0
-    while (offset < chunk.length) {
+    let acceptedVerdict = false
+    while (offset < text.length) {
       if (discardingLine) {
-        const nl = chunk.indexOf("\n", offset)
+        const nl = text.indexOf("\n", offset)
         if (nl === -1) break
         discardingLine = false
         offset = nl + 1
         continue
       }
-      const nl = chunk.indexOf("\n", offset)
-      const sliceEnd = nl === -1 ? chunk.length : nl
-      const segment = chunk.slice(offset, sliceEnd)
-      const candidate = lineTail + (nl !== -1 && segment.endsWith("\r") ? segment.slice(0, -1) : segment)
+      const nl = text.indexOf("\n", offset)
+      const sliceEnd = nl === -1 ? text.length : nl
+      const segment = text.slice(offset, sliceEnd)
+      const candidate = lineTail + segment
       if (nl !== -1) {
-        if (candidate.startsWith(resultPrefix) && candidate.length <= MAX_BATCH_VERDICT_CHARS) {
-          resultLine = candidate
+        if (candidate.length <= MAX_BATCH_VERDICT_CHARS && processVerdictLine(candidate)) {
+          acceptedVerdict = true
         }
         lineTail = ""
         offset = nl + 1
@@ -1537,27 +1604,66 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
         break
       }
     }
-  })
-  child.stderr?.on("data", (chunk: string) => {
-    if (stderr.length < MAX_BATCH_STDERR_BYTES) {
-      stderr += chunk.slice(0, MAX_BATCH_STDERR_BYTES - stderr.length)
+    if (acceptedVerdict && monitoringTimeout && !hasTerminationReason) {
+      idleDeadline = performance.now() + timeoutMs
+      scheduleTimeout()
     }
+  }
+  const flushStdout = (): void => {
+    if (stdoutFlushed) return
+    stdoutFlushed = true
+    feedStdoutText(stdoutDecoder.end())
+    if (!discardingLine && lineTail.length > 0 && lineTail.length <= MAX_BATCH_VERDICT_CHARS) {
+      processVerdictLine(lineTail)
+    }
+    lineTail = ""
+    discardingLine = false
+  }
+  const feedStderrText = (text: string): void => {
+    if (!text) return
+    if (stderr.length < MAX_BATCH_STDERR_BYTES) {
+      stderr += text.slice(0, MAX_BATCH_STDERR_BYTES - stderr.length)
+    }
+  }
+  const flushStderr = (): void => {
+    if (stderrFlushed) return
+    stderrFlushed = true
+    feedStderrText(stderrDecoder.end())
+  }
+  child.stdin?.on("error", (error) => {
+    if (hasCode(error, "EPIPE") || hasCode(error, "ERR_STREAM_DESTROYED")) return
+    feedStderrText(`[stdin error] ${errorMessage(error)}\n`)
   })
+  child.stdout?.on("data", (chunk: Buffer | string) => {
+    feedStdoutText(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : chunk)
+  })
+  child.stdout?.once("end", flushStdout)
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    feedStderrText(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : chunk)
+  })
+  child.stderr?.once("end", flushStderr)
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
     child.once("error", rejectExit)
     child.once("exit", (code, signal) => resolveExit({ code, signal }))
   })
+  exited.catch(() => undefined)
   let joined = false
+  let joinAttempted = false
   let unjoined = false
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let onExecutionAbort: (() => void) | undefined
   const joinTimeoutMs = Math.max(100, Math.min(2_000, timeoutMs))
-  const processGroupId = child.pid
-  let deletionTreeKilled = false
-  const killDeletionTree = (): void => {
-    if (!processGroupId || deletionTreeKilled) return
-    if (child.exitCode !== null || child.signalCode !== null) return
-    signalProcessGroup(processGroupId, "SIGKILL")
-    deletionTreeKilled = true
+  const joinChild = async (): Promise<boolean> => {
+    if (joinAttempted) return joined
+    joinAttempted = true
+    const [handleClosed, groupEmpty] = await Promise.all([
+      waitForDeletionClosure(originalClosure, joinTimeoutMs),
+      process.platform === "win32" || !processGroupId
+        ? Promise.resolve(true)
+        : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
+    ])
+    joined = handleClosed && groupEmpty
+    unjoined = !joined
+    return joined
   }
   try {
     if (!processGroupId) throw new Error("session deletion child has no PID")
@@ -1599,47 +1705,66 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
     } finally {
       await gateHandle.close()
     }
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        killDeletionTree()
-        reject(new Error("session deletion process group timed out and was killed"))
-      }, timeoutMs)
-      timer.unref?.()
+    if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.end(payload, "utf8")
+    }
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      rejectInterrupted = reject
     })
-    const status = await Promise.race([exited, timeout])
-    const [handleClosed, groupEmpty] = await Promise.all([
-      waitForDeletionClosure(originalClosure, joinTimeoutMs),
-      process.platform === "win32"
-        ? Promise.resolve(true)
-        : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
-    ])
-    joined = handleClosed && groupEmpty
-    if (!joined) {
+    interrupted.catch(() => undefined)
+    const startedAt = performance.now()
+    idleDeadline = startedAt + timeoutMs
+    maxDeadline = startedAt + timeoutMs * items.length
+    monitoringTimeout = true
+    if (options.admissionSignal) {
+      const abortSignal = options.admissionSignal
+      const abortReason = (): unknown => abortSignal.reason || new Error("session deletion batch aborted")
+      if (abortSignal.aborted) {
+        triggerTermination(abortReason())
+      } else {
+        onExecutionAbort = () => triggerTermination(abortReason())
+        abortSignal.addEventListener("abort", onExecutionAbort, { once: true })
+      }
+    }
+    scheduleTimeout()
+    let status: { code: number | null; signal: NodeJS.Signals | null } | undefined
+    let hasRaceError = false
+    let raceError: unknown
+    try {
+      status = await Promise.race([exited, interrupted])
+    } catch (error) {
+      hasRaceError = true
+      raceError = error
+    } finally {
+      monitoringTimeout = false
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (onExecutionAbort && options.admissionSignal) {
+        options.admissionSignal.removeEventListener("abort", onExecutionAbort)
+        onExecutionAbort = undefined
+      }
+    }
+    if (hasTerminationReason || hasRaceError) {
+      killDeletionTree()
+      destroyChildStdin()
+    }
+    if (!(await joinChild())) {
       throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
     }
-    if (status.code !== 0) {
-      throw new Error(`session deletion batch child exited ${status.code ?? status.signal}: ${clipChildOutput(stderr || stdout)}`)
+    flushStdout()
+    flushStderr()
+    if (hasTerminationReason) {
+      return { verdicts, failure: terminationReason }
     }
-    const finalLine = lineTail.startsWith(resultPrefix) ? lineTail : resultLine
-    if (!finalLine) {
-      throw new Error(`session deletion batch child produced no verdict: ${clipChildOutput(stderr || stdout)}`)
+    if (hasRaceError) {
+      return { verdicts, failure: raceError }
     }
-    const parsed: unknown = JSON.parse(finalLine.slice(resultPrefix.length))
-    if (!Array.isArray(parsed)) {
-      throw new Error("session deletion batch child produced invalid verdict array")
-    }
-    const verdicts = new Map<string, BatchDeletionVerdict>()
-    for (const entry of parsed) {
-      if (
-        isRecord(entry)
-        && typeof entry.key === "string"
-        && (entry.status === "deleted" || entry.status === "not_found" || entry.status === "failed")
-      ) {
-        verdicts.set(entry.key, {
-          key: entry.key,
-          status: entry.status,
-          ...(typeof entry.error === "string" ? { error: entry.error } : {}),
-        })
+    if (status?.code !== 0) {
+      return {
+        verdicts,
+        failure: new Error(`session deletion batch child exited ${status?.code ?? status?.signal}: ${clipChildOutput(stderr || stdout)}`),
       }
     }
     for (const item of items) {
@@ -1651,26 +1776,23 @@ process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.string
         })
       }
     }
-    return verdicts
+    return { verdicts }
   } finally {
+    monitoringTimeout = false
     if (timer) clearTimeout(timer)
+    if (onExecutionAbort && options.admissionSignal) {
+      options.admissionSignal.removeEventListener("abort", onExecutionAbort)
+    }
     if (!joined) {
       killDeletionTree()
-      const [handleClosed, groupEmpty] = await Promise.all([
-        waitForDeletionClosure(originalClosure, joinTimeoutMs),
-        process.platform === "win32" || !processGroupId
-          ? Promise.resolve(true)
-          : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
-      ])
-      joined = handleClosed && groupEmpty
-      unjoined = !joined
+      destroyChildStdin()
+      await joinChild()
     }
     await unlink(gatePath).catch((error) => {
       if (!hasCode(error, "ENOENT")) {
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
-    await removeBatchFile()
     if (unjoined) {
       throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
     }

@@ -434,15 +434,27 @@ skips side requests), so the positions it resumed in never reach the mapping.
     and `row_version` CAS; any mismatch rolls back the entire batch.
     `finishDeletionBatch` calls `pruneTombstones` once after applying all
     settlements.
-  - `deleteBatchWithSdkChild` passes the batch payload via a private `0o600`
-    file in `deletion-gates/` (unlinked in `finally` and on synchronous spawn
-    error) to avoid OS `ARG_MAX` / environment-block limits across 32 items.
-    Diagnostic stdout/stderr are decoded as UTF-8 and strictly capped; the
-    random-UUID-prefixed verdict line is parsed stream-wise independently of the
-    capped stdout buffer so noisy SDK logs cannot turn deleted items into
-    failures. An unjoined batch child throws `DeletionStillRunningError` and
-    leaves the whole batch fenced in `deleting` until recovery; a joined failure
-    returns every item in the batch to `retired` with exponential backoff.
+  - `deleteBatchWithSdkChild` passes the JSON batch payload over the child
+    process's `stdin` pipe (`stdio: ["pipe", "pipe", "pipe"]`, reading from fd
+    `0`, handling `EPIPE`/`ERR_STREAM_DESTROYED` safely, closing `stdin` after
+    opening the gate, and destroying it on aborted or unopened teardown) so long
+    paths across 32 items cannot hit OS `ARG_MAX` / environment-block limits and
+    a parent crash leaves no extra temp file residue inside `deletion-gates/`.
+    The child emits one random-UUID-prefixed verdict line to stdout immediately
+    as each item finishes; diagnostic stdout/stderr are decoded via
+    `StringDecoder("utf8")` and strictly capped, while verdict lines are parsed
+    stream-wise independently of the capped stdout buffer (preserving split
+    multi-byte UTF-8 chunks and flushing any partial final line without a
+    trailing `\n` once the child closes). Execution uses a per-item inactivity
+    timeout (`deletionTimeoutMs`, reset only when a new valid verdict arrives
+    for an expected unsettled item), capped at `deletionTimeoutMs * batch.length`,
+    and aborts immediately on `options.admissionSignal`. An unjoined batch child
+    throws `DeletionStillRunningError` and leaves the whole batch fenced in
+    `deleting` until recovery; once a child is reaped/joined (including after
+    timeout, abort, or mid-batch crash), `runDeletionPhase` settles each item
+    with its recorded verdict (clearing `admissionSignal` for the post-join
+    durable settlement commit) and returns only un-verdicted items to `retired`
+    with exponential backoff.
 
 ## Known limitations
 

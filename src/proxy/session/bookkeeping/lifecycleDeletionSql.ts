@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { sessionDeletionRuntime as runtime, type GcResult, type SessionLifecycleOptions } from "../../sessionLifecycle"
+import { sessionDeletionRuntime as runtime, type BatchDeletionVerdict, type GcResult, type SessionLifecycleOptions } from "../../sessionLifecycle"
 import { captureProcessIncarnation, parseProcessIncarnation, type ProcessIncarnation } from "../processIncarnation"
 import { SessionLifecycleError, SessionLifecycleReentrancyError } from "../lifecycleErrors"
 import { checkParameters, connectionFor } from "./connection"
@@ -297,10 +297,10 @@ export async function runDeletionPhase(pins: readonly TranscriptLocator[],
       locator: item.locator,
       deletionToken: item.deletionToken!,
     }))
-    let verdicts: Map<string, { status: "deleted" | "not_found" | "failed"; error?: string }> | undefined
+    let verdicts: Map<string, BatchDeletionVerdict> | undefined
     let batchFailure: unknown
     try {
-      verdicts = await runtime.deleteBatchWithSdkChild(
+      const outcome = await runtime.deleteBatchWithSdkChild(
         batch[0]!.locator.configDir,
         batchItems,
         timeout,
@@ -310,6 +310,8 @@ export async function runDeletionPhase(pins: readonly TranscriptLocator[],
         }),
         options,
       )
+      verdicts = outcome.verdicts
+      batchFailure = outcome.failure
     } catch (error) {
       if (error instanceof runtime.DeletionStillRunningError) {
         break
@@ -317,29 +319,34 @@ export async function runDeletionPhase(pins: readonly TranscriptLocator[],
       batchFailure = error
     }
     const settlements = batch.map((item) => {
-      if (batchFailure) return { key: item.key, token: item.deletionToken!, failure: batchFailure }
       const verdict = verdicts?.get(item.key)
-      if (!verdict) return { key: item.key, token: item.deletionToken!, failure: new Error("missing batch deletion verdict") }
-      if (verdict.status === "failed") {
-        return { key: item.key, token: item.deletionToken!, failure: new Error(verdict.error ?? "session deletion failed") }
+      if (verdict) {
+        if (verdict.status === "failed") {
+          return { key: item.key, token: item.deletionToken!, failure: new Error(verdict.error ?? "session deletion failed") }
+        }
+        return { key: item.key, token: item.deletionToken!, failure: undefined }
       }
-      return { key: item.key, token: item.deletionToken!, failure: undefined }
+      if (batchFailure) return { key: item.key, token: item.deletionToken!, failure: batchFailure }
+      return { key: item.key, token: item.deletionToken!, failure: new Error("missing batch deletion verdict") }
     })
-    await finishDeletionBatch(settlements, options)
+    // Once the child is joined, durable settlement must commit even if the caller's
+    // admissionSignal aborted mid-batch so recorded verdicts are not left fenced.
+    await finishDeletionBatch(settlements, { ...options, admissionSignal: undefined })
     for (const item of batch) {
-      if (batchFailure) {
-        result.failed++
-      } else {
-        const verdict = verdicts?.get(item.key)
-        if (!verdict || verdict.status === "failed") result.failed++
+      const verdict = verdicts?.get(item.key)
+      if (verdict) {
+        if (verdict.status === "failed") result.failed++
         else if (verdict.status === "not_found") result.notFound++
         else result.deleted++
+      } else {
+        result.failed++
       }
     }
     // Include this joined batch if shutdown lowered the allowance while
     // deletion or settlement was in progress. An increase never replenishes it.
     lowerRemaining()
     remaining = Math.max(0, remaining - batch.length)
+    if (options.admissionSignal?.aborted) break
   }
   const finalPins = indexPins(currentPins, options)
   result.deferred += withBookkeepingRead(directoryFor(options), (reader) =>

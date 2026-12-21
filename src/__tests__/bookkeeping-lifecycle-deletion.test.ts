@@ -606,3 +606,172 @@ it("batched real child passes large projectDir payloads without hitting env size
   const entries = readFileSync(logFile, "utf8").trim().split("\n")
   expect(entries).toHaveLength(32)
 })
+
+it("batched real child progressively settles emitted verdicts when a later item times out", async () => {
+  const first = seed("prog-1", "retired", 1)
+  const second = seed("prog-2", "retired", 2)
+  const marker = join(directory, "prog-2-started.flag")
+  const sdk = join(directory, "progressive-timeout-sdk.mjs")
+  writeFileSync(sdk, `import { writeFileSync } from 'node:fs';
+    export async function deleteSession(id) {
+      if (id === 'prog-2') {
+        writeFileSync(${JSON.stringify(marker)}, 'started');
+        setInterval(() => {}, 1000);
+        await new Promise(() => {});
+      }
+    }`)
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 400,
+    deletionBatchSize: 8,
+  })
+  expect(existsSync(marker)).toBe(true)
+  expect(res).toEqual({ deleted: 1, notFound: 0, failed: 1, deferred: 1 })
+  expect(row(first).state).toBe("deleted")
+  const retried = row(second)
+  expect(retried.state).toBe("retired")
+  expect(retried.attempts).toBe(1)
+  expect(retried.lastError).toMatch(/timed out/)
+  expect(retried.deletionToken).toBeUndefined()
+  expect(retried.deletionExecutor).toBeUndefined()
+  expect(readdirSync(join(directory, "deletion-gates"))).toEqual([])
+}, 15_000)
+
+it("batched real child succeeds when total batch time exceeds 1x per-item timeout", async () => {
+  const locators = [1, 2, 3, 4].map((i) => seed(`paced-${i}`, "retired", i))
+  const sdk = join(directory, "paced-sdk.mjs")
+  writeFileSync(sdk, `import { setTimeout as wait } from 'node:timers/promises';
+    export async function deleteSession() {
+      await wait(220);
+    }`)
+  const started = performance.now()
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 500,
+    deletionBatchSize: 8,
+  })
+  const elapsedMs = performance.now() - started
+  expect(elapsedMs).toBeGreaterThan(500)
+  expect(res).toEqual({ deleted: 4, notFound: 0, failed: 0, deferred: 0 })
+  for (const locator of locators) expect(row(locator).state).toBe("deleted")
+  expect(readdirSync(join(directory, "deletion-gates"))).toEqual([])
+}, 15_000)
+
+it("batched real child uses stdin transport with no extra files in deletion-gates/", async () => {
+  seed("stdin-1", "retired", 1)
+  seed("stdin-2", "retired", 2)
+  const snapshotFile = join(directory, "gate-dir-snapshot.json")
+  const gateDir = join(directory, "deletion-gates")
+  const sdk = join(directory, "stdin-check-sdk.mjs")
+  writeFileSync(sdk, `import { readdirSync, writeFileSync } from 'node:fs';
+    export async function deleteSession(id) {
+      if (id === 'stdin-1') {
+        writeFileSync(${JSON.stringify(snapshotFile)}, JSON.stringify(readdirSync(${JSON.stringify(gateDir)})));
+      }
+    }`)
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 5000,
+    deletionBatchSize: 8,
+  })
+  expect(res).toEqual({ deleted: 2, notFound: 0, failed: 0, deferred: 0 })
+  const duringRun = JSON.parse(readFileSync(snapshotFile, "utf8")) as string[]
+  expect(duringRun).toHaveLength(1)
+  expect(duringRun[0]).toMatch(/\.go$/)
+  expect(readdirSync(gateDir)).toEqual([])
+})
+
+it("batched real child decodes split multi-byte UTF-8 verdicts and partial final lines without trailing newline", async () => {
+  const utf8Item = seed("utf8-fail", "retired", 1)
+  const partialItem = seed("partial-last", "retired", 2)
+  const sdk = join(directory, "utf8-partial-sdk.mjs")
+  const expectedError = "disk full 🔥 日本語"
+  writeFileSync(sdk, `import { setTimeout as wait } from 'node:timers/promises';
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk, encoding, cb) => {
+      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      if (text.includes('__MERIDIAN_GC_BATCH_RESULT_')) {
+        if (text.includes('utf8-fail')) {
+          const buf = Buffer.from(text, 'utf8');
+          const prefixSplit = 12;
+          const emoji = Buffer.from('🔥', 'utf8');
+          const emojiIdx = buf.indexOf(emoji);
+          const midEmoji = emojiIdx + 2;
+          origWrite(buf.subarray(0, prefixSplit));
+          setTimeout(() => {
+            origWrite(buf.subarray(prefixSplit, midEmoji));
+            setTimeout(() => {
+              origWrite(buf.subarray(midEmoji));
+            }, 25);
+          }, 25);
+          if (typeof encoding === 'function') encoding();
+          else if (typeof cb === 'function') cb();
+          return true;
+        }
+        if (text.includes('partial-last')) {
+          return origWrite(text.replace(/\\n$/, ''), encoding, cb);
+        }
+      }
+      return origWrite(chunk, encoding, cb);
+    };
+    export async function deleteSession(id) {
+      if (id === 'utf8-fail') throw new Error(${JSON.stringify(expectedError)});
+      await wait(120);
+    }`)
+  const res = await runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 5000,
+    deletionBatchSize: 8,
+  })
+  expect(res).toEqual({ deleted: 1, notFound: 0, failed: 1, deferred: 1 })
+  expect(row(utf8Item).state).toBe("retired")
+  expect(row(utf8Item).lastError).toBe(expectedError)
+  expect(row(partialItem).state).toBe("deleted")
+  expect(readdirSync(join(directory, "deletion-gates"))).toEqual([])
+}, 15_000)
+
+it("batched real child settles completed items and cancels un-verdicted items on admissionSignal abort", async () => {
+  const first = seed("abort-1", "retired", 1)
+  const second = seed("abort-2", "retired", 2)
+  const marker = join(directory, "abort-2-started.flag")
+  const sdk = join(directory, "abort-sdk.mjs")
+  writeFileSync(sdk, `import { writeFileSync } from 'node:fs';
+    export async function deleteSession(id) {
+      if (id === 'abort-2') {
+        writeFileSync(${JSON.stringify(marker)}, 'started');
+        setInterval(() => {}, 1000);
+        await new Promise(() => {});
+      }
+    }`)
+  const controller = new AbortController()
+  const runPromise = runDeletionPhase([], {
+    ...options,
+    sdkModuleUrl: pathToFileURL(sdk).href,
+    deletionTimeoutMs: 10_000,
+    deletionBatchSize: 8,
+    admissionSignal: controller.signal,
+  })
+  try {
+    for (let attempt = 0; attempt < 500 && !existsSync(marker); attempt++) await Bun.sleep(10)
+    expect(existsSync(marker)).toBe(true)
+    // Allow the preceding stdout verdict line for abort-1 to reach the parent pipe before aborting.
+    await Bun.sleep(50)
+    controller.abort(new Error("caller cancelled batch"))
+    const res = await runPromise
+    expect(res).toEqual({ deleted: 1, notFound: 0, failed: 1, deferred: 1 })
+    expect(row(first).state).toBe("deleted")
+    const retried = row(second)
+    expect(retried.state).toBe("retired")
+    expect(retried.attempts).toBe(1)
+    expect(retried.lastError).toContain("caller cancelled batch")
+    expect(retried.deletionToken).toBeUndefined()
+    expect(retried.deletionExecutor).toBeUndefined()
+    expect(readdirSync(join(directory, "deletion-gates"))).toEqual([])
+  } finally {
+    if (!controller.signal.aborted) controller.abort()
+  }
+}, 15_000)
