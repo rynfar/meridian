@@ -84,6 +84,8 @@ export interface ChatGptSeatRefusal {
   until: number
   /** The limit state the refusing response stated, when it stated one. */
   rateLimit: ChatGptRateLimit | null
+  /** When the refused attempt started, so a refusal of a token since renewed can be told apart. */
+  startedAt: number
 }
 
 export interface ChatGptHooks {
@@ -221,6 +223,14 @@ function forwardHeaders(upstream: Response): Headers {
     if (value !== null) headers.set(name, value)
   }
   return headers
+}
+
+function asEventStream(upstream: Response): Response {
+  const mediaType = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+  if (!upstream.ok || !upstream.body || (mediaType && mediaType !== "text/plain")) return upstream
+  const headers = new Headers(upstream.headers)
+  headers.set("content-type", "text/event-stream")
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers })
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -502,6 +512,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         // read: look once more before giving up on the seat.
         if (!credential.ok && credential.reason === "expired") credential = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })
         if (!credential.ok) { reasons.add(credential.reason); continue }
+        let authAttemptStartedAt = now()
         dispatched.add(seat)
 
         let retriedAuth = false
@@ -512,6 +523,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           try {
             upstream = await dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal })
+            if (!imageOperation) upstream = asEventStream(upstream)
           } catch {
             // Unreachable for one seat is unreachable for all; report the shape only.
             settle(null)
@@ -589,6 +601,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             if (fresh.ok && fresh.account.accessToken !== credential.account.accessToken) {
               void sniffed.body.cancel().catch(() => {})
               credential = fresh
+              authAttemptStartedAt = now()
               retriedAuth = true
               continue
             }
@@ -596,7 +609,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
           const refusal: ChatGptSeatRefusal = {
             requestId, seat, kind: failureKind, status: upstream.status,
-            until: bench(seat, failureKind, rateLimit), rateLimit,
+            until: bench(seat, failureKind, rateLimit), rateLimit, startedAt: authAttemptStartedAt,
           }
           refusals.push(refusal)
           if (onCredits) reserveRefusedUntil.set(reserveKey(seat, model), refusal.until)

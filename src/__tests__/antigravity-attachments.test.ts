@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { AgAttachments } from "../proxy/backends/antigravityAttachments"
-import { parseAgRequest } from "../proxy/backends/antigravityProtocol"
+import { blocks, isAgAttachmentText, parseAgRequest } from "../proxy/backends/antigravityProtocol"
 
 const roots: string[] = []
 const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII="
@@ -16,7 +16,7 @@ describe("Antigravity image attachments", () => {
     const script = `import {parseAgRequest} from ${JSON.stringify(moduleUrl)};
       const data=Buffer.alloc(4*1024*1024).toString('base64');
       parseAgRequest({model:'fixture',messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/png',data}}]}]});`
-    const result = spawnSync("node", ["--experimental-transform-types", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 10000 })
+    const result = spawnSync("node", ["--experimental-strip-types", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 10000 })
     expect(result.status, result.stderr).toBe(0)
   })
   it("deduplicates exact bytes, restricts permissions and strips bytes from prompts/results", async () => {
@@ -32,6 +32,16 @@ describe("Antigravity image attachments", () => {
     expect(JSON.stringify(result)).toContain(paths[0]!)
     expect(JSON.stringify([messages, result])).not.toContain(data)
     expect(JSON.stringify(result)).toContain("caption")
+    const rendered = blocks(messages[0]!)
+    expect(rendered.filter(block => block.type === "text" && block.text.includes(paths[0]!)).map(isAgAttachmentText)).toEqual([true])
+    expect(rendered.filter(block => block.type === "text" && block.text === "context").map(isAgAttachmentText)).toEqual([false])
+  })
+  it("marks rendered text documents as attachment text", async () => {
+    const root = await mkdtemp(join(tmpdir(), "meridian-attachments-test-")); roots.push(root)
+    const rendered = await new AgAttachments(root).content([{ type: "document", title: "notes.txt", source: { type: "text", media_type: "text/plain", data: "DOC_BODY" } }])
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0]).toMatchObject({ type: "text", text: "Document notes.txt:\nDOC_BODY" })
+    expect(isAgAttachmentText(rendered[0]!)).toBe(true)
   })
   it("rejects remote sources, malformed base64 and wrong media signatures", async () => {
     const request = (source: unknown) => ({ model: "fixture", messages: [{ role: "user", content: [{ type: "image", source }] }] })

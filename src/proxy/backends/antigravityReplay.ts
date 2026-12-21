@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { AgResponseStore } from './antigravityResponses'
-import { AntigravityError, blocks, contractKey, historyKey, stable, type AgRequest, type AgCall } from './antigravityProtocol'
+import { AntigravityError, blocks, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgCall } from './antigravityProtocol'
 import type { AgState } from './antigravityState'
 
 export interface AgCompletedAnswer {
@@ -31,11 +31,15 @@ export class AgCompletedAnswers {
   constructor(private readonly state?: AgState) {
     this.store = new AgResponseStore({ entries: 128, bytes: 16 * 1024 * 1024, entryBytes: 1024 * 1024, ttlMs: 30 * 60_000 }, undefined, state, 'completed-answers')
   }
-  private fingerprint(request: AgRequest) {
-    return createHash('sha256').update(stable([contractKey(request), historyKey(request.messages), request.tool_choice])).digest('hex')
+  private fingerprint(request: AgRequest, history = historyKey) {
+    return createHash('sha256').update(stable([contractKey(request), history(request.messages), request.tool_choice])).digest('hex')
   }
-  private key(request: AgRequest, scope: string, requestId?: string) {
-    return createHash('sha256').update(stable(requestId ? [scope, 'request', requestId] : [scope, contractKey(request), historyKey(request.messages), request.tool_choice])).digest('hex')
+  private key(request: AgRequest, scope: string, requestId?: string, history = historyKey) {
+    return createHash('sha256').update(stable(requestId ? [scope, 'request', requestId] : [scope, contractKey(request), history(request.messages), request.tool_choice])).digest('hex')
+  }
+  private readSaved(key: string, scope: string) {
+    try { return this.store.get(key, scope) }
+    catch (error) { if (!(error instanceof AntigravityError) || error.status !== 404) throw error }
   }
   eligible(request: AgRequest) {
     return blocks(request.messages.at(-1)!).some(block => block.type === 'tool_result')
@@ -73,7 +77,9 @@ export class AgCompletedAnswers {
     const fingerprint = this.fingerprint(request)
     const interrupted = this.state?.get('unfinished-requests', key, scope)
     if (interrupted) {
-      if (interrupted !== fingerprint) throw new AntigravityError('Request ID was reused with a different request', 409)
+      if (interrupted !== fingerprint && interrupted !== this.fingerprint(request, exactHistoryKey)) {
+        throw new AntigravityError('Request ID was reused with a different request', 409)
+      }
       throw new AntigravityError('This request was interrupted by a service restart without a saved response. Its outcome is uncertain. Review client tool history and any external effects before starting a new turn; do not automatically retry with a new request ID.', 409)
     }
     // Refuse admission instead of evicting another unresolved recovery guard.
@@ -93,11 +99,18 @@ export class AgCompletedAnswers {
 
   get(request: AgRequest, scope: string, requestId?: string): AgCompletedAnswer | undefined {
     if (!requestId && !this.eligible(request)) return
-    try {
-      const saved = this.store.get(this.key(request, scope, requestId), scope)
-      if ((requestId || saved.input.length) && saved.input[0] !== this.fingerprint(request)) throw new AntigravityError('Request ID was reused with a different request', 409)
-      return saved.response as unknown as AgCompletedAnswer
-    } catch (error) { if (!(error instanceof AntigravityError) || error.status !== 404) throw error }
+    const key = this.key(request, scope, requestId)
+    let saved = this.readSaved(key, scope)
+    if (!saved && !requestId && this.state) {
+      const previous = this.key(request, scope, undefined, exactHistoryKey)
+      if (previous !== key) saved = this.readSaved(previous, scope)
+    }
+    if (!saved) return
+    if ((requestId || saved.input.length) && saved.input[0] !== this.fingerprint(request)
+      && !(this.state && saved.input[0] === this.fingerprint(request, exactHistoryKey))) {
+      throw new AntigravityError('Request ID was reused with a different request', 409)
+    }
+    return saved.response as unknown as AgCompletedAnswer
   }
   put(request: AgRequest, scope: string, answer: AgCompletedAnswer, requestId?: string) {
     if (!requestId && !this.eligible(request)) return

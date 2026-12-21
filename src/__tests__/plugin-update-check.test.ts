@@ -8,7 +8,7 @@
  * package instead of failing the pass.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -319,79 +319,124 @@ describe("which registry plugin package names go to", () => {
 
 describe("bounded passes", () => {
   const names = Array.from({ length: 10 }, (_, i) => `pkg-${i}`)
+  const noDeadline = () => new AbortController().signal
+  const timeout = new DOMException("The operation timed out.", "TimeoutError")
 
   test("at most four lookups are in flight at once", async () => {
+    const fourStarted = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<string>()
     let inFlight = 0
     let peak = 0
     const fetchLatest = async () => {
       inFlight++
       peak = Math.max(peak, inFlight)
-      await Bun.sleep(5)
+      if (inFlight === 4) fourStarted.resolve()
+      const latest = await release.promise
       inFlight--
-      return "1.0.0"
+      return latest
     }
-    const result = await checkPluginPackages(names, { cachePath, fetchLatest })
-    expect(Object.keys(result)).toHaveLength(10)
+    const pending = checkPluginPackages(names, { cachePath, fetchLatest, createDeadlineSignal: noDeadline })
+    await fourStarted.promise
+    release.resolve("1.0.0")
+
+    const result = await pending
+    expect(Object.keys(result).sort()).toEqual(names)
     expect(peak).toBe(4)
   })
 
   test("one deadline bounds the whole pass; what it cut short is recorded and nothing more is asked", async () => {
+    const deadline = new AbortController()
+    const fourStarted = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<string>()
     const calls: string[] = []
     const fetchLatest = (name: string) => {
       calls.push(name)
-      return new Promise<string>(() => {})
+      if (calls.length === 4) fourStarted.resolve()
+      return release.promise
     }
-    const started = Date.now()
-    const result = await checkPluginPackages(names, { cachePath, fetchLatest, deadlineMs: 100, now: () => 7 })
+    const pending = checkPluginPackages(names, { cachePath, fetchLatest, createDeadlineSignal: () => deadline.signal, now: () => 7 })
+    await fourStarted.promise
+    deadline.abort(timeout)
 
-    expect(Date.now() - started).toBeLessThan(1000)
-    expect(calls).toHaveLength(4)
-    for (const name of names) expect(result[name]).toMatchObject({ checkedAt: 7, error: expect.any(String) })
-    expect(Object.keys(JSON.parse(readFileSync(cachePath, "utf8")).packages)).toHaveLength(10)
+    const result = await pending
+    release.resolve("1.0.0")
+    const expected = Object.fromEntries(names.map((name) => [name, { checkedAt: 7, error: timeout.message }]))
+    expect(calls).toEqual(names.slice(0, 4))
+    expect(result).toEqual(expected)
+    expect(JSON.parse(readFileSync(cachePath, "utf8"))).toEqual({ packages: expected })
   })
 
-  test("a registry that never answers holds a pass no longer than its deadline", async () => {
-    const hits: string[] = []
+  test("the deadline aborts the default fetch while the registry request is in flight", async () => {
+    const deadline = new AbortController()
+    const requestEntered = Promise.withResolvers<string>()
+    const requestAborted = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
     const hanging = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
+      idleTimeout: 0,
       fetch: (request) => {
-        hits.push(new URL(request.url).pathname)
-        return new Promise<Response>(() => {})
+        request.signal.addEventListener("abort", () => requestAborted.resolve(), { once: true })
+        requestEntered.resolve(new URL(request.url).pathname)
+        return reply.promise
       },
     })
+    const timedOut = Promise.withResolvers<never>()
+    const watchdog = setTimeout(() => {
+      timedOut.reject(new Error("Expected the default fetch to reach and disconnect from the registry"))
+    }, 10_000)
     try {
-      const started = Date.now()
-      const result = await checkPluginPackages(names, { cachePath, registry: `http://127.0.0.1:${hanging.port}`, deadlineMs: 200 })
-      expect(Date.now() - started).toBeLessThan(2000)
-      expect(hits.length).toBeLessThanOrEqual(4)
-      expect(result["pkg-0"]?.error).toBeString()
+      const pending = checkPluginPackages(["pkg-0"], {
+        cachePath, registry: hanging.url.origin, createDeadlineSignal: () => deadline.signal, now: () => 7,
+      })
+      const disconnected = requestEntered.promise.then((path) => {
+        expect(path).toBe("/-/package/pkg-0/dist-tags")
+        deadline.abort(timeout)
+        return requestAborted.promise
+      })
+
+      const [result] = await Promise.race([Promise.all([pending, disconnected]), timedOut.promise])
+      expect(result).toEqual({ "pkg-0": { checkedAt: 7, error: timeout.message } })
     } finally {
-      hanging.stop(true)
+      clearTimeout(watchdog)
+      deadline.abort(timeout)
+      reply.resolve(new Response(null, { status: 503 }))
+      await hanging.stop(true)
     }
-  })
+  }, 15_000)
 
   test("clearing cancels a pass in flight without recording the cancelled lookups", async () => {
     const entry = installPackage(dir, { name: "slow", version: "0.1.0" })
     trackPlugins([{ name: "slow", path: entry, status: "active" }])
-    const pending = refreshPluginUpdates({ cachePath, fetchLatest: () => new Promise<string>(() => {}) })
-    await Bun.sleep(10)
+    const passEntered = Promise.withResolvers<void>()
+    const lookupAborted = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<string>()
+    const pending = refreshPluginUpdates({
+      cachePath, createDeadlineSignal: noDeadline,
+      fetchLatest: (_name, signal) => {
+        signal.addEventListener("abort", () => lookupAborted.resolve(), { once: true })
+        passEntered.resolve()
+        return release.promise
+      },
+    })
+    await passEntered.promise
 
-    const started = Date.now()
     clearPluginUpdates()
-    await pending
+    await Promise.all([pending, lookupAborted.promise])
+    release.resolve("0.2.0")
 
-    expect(Date.now() - started).toBeLessThan(500)
-    expect(getPluginUpdates()[0]?.checkedAt).toBeUndefined()
-    expect(() => readFileSync(cachePath, "utf8")).toThrow()
+    expect(getPluginUpdates()).toEqual([{
+      name: "slow", path: entry, status: "active", checkable: true, package: "slow", installed: "0.1.0",
+    }])
+    expect(existsSync(cachePath)).toBe(false)
   })
 
   test("one pass at a time: requests during a pass share one queued pass that sees the latest plugins", async () => {
     const first = installPackage(join(dir, "a"), { name: "first", version: "1.0.0" })
     const added = installPackage(join(dir, "b"), { name: "added", version: "1.0.0" })
     trackPlugins([{ name: "first", path: first, status: "active" }])
-    let release: () => void = () => {}
-    const gate = new Promise<void>((resolve) => { release = resolve })
+    const passEntered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<string>()
     const calls: string[] = []
     let inFlight = 0
     let peak = 0
@@ -399,20 +444,21 @@ describe("bounded passes", () => {
       calls.push(name)
       inFlight++
       peak = Math.max(peak, inFlight)
-      await gate
+      if (name === "first") passEntered.resolve()
+      const latest = await release.promise
       inFlight--
-      return "2.0.0"
+      return latest
     }
-    const options = { cachePath, fetchLatest }
+    const options = { cachePath, fetchLatest, createDeadlineSignal: noDeadline }
 
     const running = refreshPluginUpdates(options)
-    await Bun.sleep(10)
+    await passEntered.promise
     trackPlugins([{ name: "first", path: first, status: "active" }, { name: "added", path: added, status: "active" }])
     const queued = refreshPluginUpdates(options)
     expect(refreshPluginUpdates(options)).toBe(queued)
     expect(calls).toEqual(["first"])
 
-    release()
+    release.resolve("2.0.0")
     await Promise.all([running, queued])
 
     expect(calls).toEqual(["first", "added"])

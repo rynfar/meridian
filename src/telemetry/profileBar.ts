@@ -70,6 +70,10 @@ export const themeCss = `
     --chatgpt:        #74aa9c;
     --chatgpt-bright: #9ec3ba;
     --chatgpt-rgb:    116,170,156;
+    /* Text on a solid brand fill. Black clears 4.5:1 on every brand and
+       tint (lowest: --claude, 4.97:1); white would be 4.23:1 there and
+       2.63:1 on --chatgpt, and --bg 4.48:1 on --claude. */
+    --on-brand:       #000000;
   }
   /* Banner backsplash — the brand look: a gentle diagonal wash with soft
      blue (top-left) and violet (bottom-right) glows. Pages must not set
@@ -142,6 +146,7 @@ export const profileBarCss = `
   }
   .meridian-header .mh-profile:hover { border-color: var(--accent, #58a6ff); }
   .meridian-header .mh-profile.visible { display: inline-flex; }
+  .meridian-header .mh-routing { white-space: nowrap; }
   .meridian-header .mh-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meridian-header .mh-profile .mh-profile-type {
     color: var(--muted, #8b949e); font-size: 10px; flex-shrink: 0; white-space: nowrap;
@@ -324,6 +329,7 @@ export const profileBarHtml = `
   <div class="mh-right">
     <span class="mh-prov" id="mhProv" role="group"></span>
     <span class="mh-drift" id="mhDrift" role="status" hidden></span>
+    <a class="mh-profile mh-routing" id="mhRouting" href="/settings#routing-card" title="Open Claude routing settings"></a>
     <a class="mh-profile" id="mhProfile" href="/" title="Active profile — switch from the home page"></a>
     <span class="mh-status-wrap" id="mhStatusWrap"><button type="button" class="mh-status" id="mhStatus" aria-label="Status unavailable" aria-controls="mhStatusDetails" aria-describedby="mhStatusDetails" aria-expanded="false" disabled><span class="mh-dot" id="mhDot"></span><span class="mh-status-text" id="mhStatusText"></span><span class="mh-host" id="mhHost" hidden></span></button><span class="mh-status-details" id="mhStatusDetails" hidden></span></span>
     <span class="mh-build" id="mhBuild"></span>
@@ -335,6 +341,7 @@ export const profileBarHtml = `
 export const profileBarJs = `
 (function() {
   var profileChip = document.getElementById('mhProfile');
+  var routingChip = document.getElementById('mhRouting');
   var buildChip = document.getElementById('mhBuild');
   var updateChip = document.getElementById('mhUpdate');
   var statusPill = document.getElementById('mhStatus');
@@ -606,9 +613,18 @@ export const profileBarJs = `
     });
 
     fetch('/profiles/list').then(function(r) { return r.json(); }).then(function(data) {
-      // One per provider: an instance serving Claude and ChatGPT has an active
-      // Claude account and an active ChatGPT seat, and both take work.
-      var actives = (data.profiles || []).filter(function(p) { return p.isActive; });
+      if (generation !== healthGeneration) return;
+      var profiles = data.profiles || [];
+      var routingLabels = { priority: 'Priority routing', sticky: 'Sticky routing', 'active+priority': 'Active + priority' };
+      var hasClaude = profiles.some(function(p) { return p.provider !== 'chatgpt'; });
+      var routing = hasClaude ? data.routing : '';
+      var routingLabel = Object.hasOwn(routingLabels, routing) ? routingLabels[routing] : '';
+      routingChip.textContent = routingLabel;
+      routingChip.classList.toggle('visible', !!routingLabel);
+      // Automatic Claude modes select per conversation. Keep any ChatGPT seat
+      // and the explicitly preferred Claude profile in active+priority.
+      var choosesClaudeProfile = routing === 'priority' || routing === 'sticky';
+      var actives = profiles.filter(function(p) { return p.isActive && (!choosesClaudeProfile || p.provider === 'chatgpt'); });
       if (actives.length === 0) { profileChip.classList.remove('visible'); return; }
       var claudeActive = actives.some(function(p) { return p.provider !== 'chatgpt'; });
       var seatActive = actives.some(function(p) { return p.provider === 'chatgpt'; });
@@ -632,6 +648,7 @@ export const profileBarJs = `
           ? 'Active profiles, one per provider — switch from the home page'
           : 'Active profile — switch from the home page';
       profileChip.title += ' — ' + actives.map(function(p) { return p.id; }).join(', ');
+      if (routing === 'active+priority' && claudeActive) profileChip.title += '. Preferred Claude profile can fail over.';
       profileChip.classList.add('visible');
     }).catch(function() {});
   }

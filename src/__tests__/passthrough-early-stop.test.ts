@@ -14,6 +14,7 @@ import { describe, it, expect } from "bun:test"
 import {
   clientAbortDisposition,
   coalesceCompleteToolResultContinuation,
+  toolResultUndo,
   settlesCheckpointThenContinues,
   isMidConvoEffortSystemMessage,
   findCompleteToolResultCheckpoint,
@@ -524,6 +525,30 @@ describe("coalesceCompleteToolResultContinuation", () => {
         { role: "user", content: [result("t2")] },
       ], ["t1", "t2"])).toBeUndefined()
     })
+  })
+})
+
+describe("toolResultUndo", () => {
+  const call = (id: string) => ({ type: "tool_use", id, name: "read", input: {} })
+  const result = (id: string) => ({ type: "tool_result", tool_use_id: id, content: id })
+  const starting = { role: "user", content: "Read both fixtures" }
+  const assistant = { role: "assistant", content: [call("a"), call("b")] }
+  const settled = { role: "user", content: [result("a"), result("b")] }
+  const replacement = { role: "user", content: "What were the values?" }
+  const uuids = [null, "tool-call-uuid", null]
+
+  it("reuses only the adjacent assistant checkpoint and delivers the result batch before the replacement", () => {
+    expect(toolResultUndo([starting, assistant, settled, replacement], 3, uuids)).toEqual({
+      rollbackUuid: "tool-call-uuid",
+      delta: [{ role: "user", content: [...settled.content, { type: "text", text: replacement.content }] }],
+    })
+  })
+
+  it("rejects an older checkpoint, a partial or mismatched batch, and an added result", () => {
+    expect(toolResultUndo([starting, assistant, settled, replacement], 3, ["older", null])).toBeUndefined()
+    expect(toolResultUndo([starting, assistant, { role: "user", content: [result("a")] }, replacement], 3, uuids)).toBeUndefined()
+    expect(toolResultUndo([starting, assistant, { role: "user", content: [result("a"), result("x")] }, replacement], 3, uuids)).toBeUndefined()
+    expect(toolResultUndo([starting, assistant, settled, { role: "user", content: [result("b")] }], 3, uuids)).toBeUndefined()
   })
 })
 

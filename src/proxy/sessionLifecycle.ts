@@ -62,12 +62,20 @@ import {
   getRecoveryClaimPath,
   getRecoveryClaimTombstonePath,
   parseRecoveryClaimOwnerJson,
-  recoveryClaimOwnerIsDead,
+  recoveryClaimIsAbandoned,
   type RecoveryClaimOwner,
 } from "./session/recoveryClaim"
 import {
+  abandonedBySelf,
+  dropLockToken,
+  holdLockToken,
+  lockRegistryId,
+  retryAbandonedLockRelease,
+} from "./session/liveLockTokens"
+import {
   captureProcessIncarnation,
   parseProcessIncarnation,
+  predatesBoot,
   processIncarnationIsDead,
   processIncarnationPredatesBoot,
   processIncarnationProbeBudgetMs,
@@ -109,6 +117,10 @@ export interface SessionLifecycleOptions {
   maxOwned?: number
   maxTombstones?: number
   maxDeletesPerRun?: number
+  /** Lower the remaining attempt allowance cooperatively, never replenish it.
+   * Checked before claims and after settlement; an active deletion completes
+   * and counts toward a lowered allowance before another claim can start. */
+  maxRemainingDeletes?: () => number
   lockWaitMs?: number
   lockRetryMs?: number
   lockStaleMs?: number
@@ -819,13 +831,19 @@ async function runGcOwned(pins: readonly TranscriptLocator[], options: SessionLi
   await retryDeferredLeaseReleases(options)
   await reconcile(pins, options)
   let currentPins = indexPins(pins)
-  const limit = option(options.maxDeletesPerRun, DEFAULT_MAX_DELETES, "maxDeletesPerRun")
+  let remaining = option(options.maxDeletesPerRun, DEFAULT_MAX_DELETES, "maxDeletesPerRun")
+  const lowerRemaining = () => {
+    remaining = Math.min(remaining, nonNegativeOption(
+      options.maxRemainingDeletes?.(), remaining, "maxRemainingDeletes",
+    ))
+  }
   const result: GcResult = { deleted: 0, notFound: 0, failed: 0, deferred: 0 }
   const runTimeoutMs = option(options.runTimeoutMs, DEFAULT_DELETE_TIMEOUT_MS, "runTimeoutMs")
   const deadline = Date.now() + runTimeoutMs
 
-  for (let index = 0; index < limit; index++) {
-    if (Date.now() >= deadline) break
+  for (; remaining > 0; remaining--) {
+    lowerRemaining()
+    if (remaining === 0 || Date.now() >= deadline) break
     const refreshedPins = options.pinProvider?.()
     if (refreshedPins) {
       currentPins = indexPins(refreshedPins)
@@ -873,6 +891,9 @@ async function runGcOwned(pins: readonly TranscriptLocator[], options: SessionLi
     if (failure) result.failed++
     else if (notFound) result.notFound++
     else result.deleted++
+    // Shutdown may have begun during the joined deletion or its settlement.
+    // Include that attempt in the newly reduced allowance, then decrement it.
+    lowerRemaining()
   }
 
   result.deferred += await countDeferred(currentPins, options)
@@ -1256,10 +1277,10 @@ try {
     if (performance.now() >= handshakeDeadline) {
       throw new Error("session deletion executor handshake timed out")
     }
+    // Not fsynced: only the live child polls for it, and an OS crash ends it.
     const gateHandle = await open(gatePath, "wx", 0o600)
     try {
       await gateHandle.writeFile("go\n", "utf8")
-      await gateHandle.sync()
     } finally {
       await gateHandle.close()
     }
@@ -1350,17 +1371,15 @@ interface SidecarLockCandidate {
   discard: () => Promise<void>
 }
 
-/** Initialise one lock candidate for a whole acquisition, not one per attempt.
+/** Initialise one lock candidate for a whole acquisition, not one per attempt:
+ *  each attempt is then one link, a metadata operation.
  *
- *  The fsync itself is load-bearing: a crash that leaves the lock linked to an
- *  unwritten inode is unrecoverable, because stale-lock recovery only retires a
- *  lock whose owner it can parse and prove dead. Paying it per attempt is what
- *  does not follow. An fsync costs ~100ms on a busy filesystem, so a 2s budget
- *  bought ~13 attempts rather than the ~80 a 25ms retry interval implies, and
- *  each one wrote into the very directory the holder must fsync to publish the
- *  sidecar, so waiters taxed the holder they were waiting for. One initialised
- *  inode, re-linked, keeps the durability and drops the cost to a rename-class
- *  metadata operation.
+ *  It is not fsynced. The lock only matters while its holder lives, and every
+ *  process reads it through the page cache, so a process crash loses nothing.
+ *  An OS crash or power loss can leave the lock linked to an unwritten inode,
+ *  whose owner nobody can parse; stale recovery reclaims such a lock once it
+ *  predates the current boot (lifecycleLockIsAbandoned). The fsync used to
+ *  cost ~250ms of journal wait on a loaded filesystem, several times a second.
  */
 export async function createInitializedSidecarLockCandidate(
   path: string,
@@ -1378,7 +1397,6 @@ export async function createInitializedSidecarLockCandidate(
   try {
     handle = await open(staging, "wx", 0o600)
     await handle.writeFile(contents, "utf8")
-    await handle.sync()
     await handle.close()
     handle = undefined
   } catch (error) {
@@ -1417,7 +1435,8 @@ async function withSidecarLock<T>(
     options.admissionSignal?.throwIfAborted()
     const incarnation = captureProcessIncarnation()
     if (!incarnation) throw new SessionLifecycleLockError("cannot capture lock owner process incarnation")
-    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: randomUUID(), incarnation })
+    const ownerToken = randomUUID()
+    const token = JSON.stringify({ pid: process.pid, hostname: hostname(), token: ownerToken, lockRegistryId, incarnation })
     const deadline = performance.now() + nonNegativeOption(options.lockWaitMs, DEFAULT_LOCK_WAIT_MS, "lockWaitMs")
     const retryMs = option(options.lockRetryMs, DEFAULT_LOCK_RETRY_MS, "lockRetryMs")
     const staleMs = option(options.lockStaleMs, DEFAULT_LOCK_STALE_MS, "lockStaleMs")
@@ -1428,6 +1447,9 @@ async function withSidecarLock<T>(
       `${token}\n${Date.now()}\n`,
     )
     let acquired = false
+    // Held until the release attempt is over, so a lock file that a failed
+    // release leaves behind reads as abandoned, not live (liveLockTokens).
+    holdLockToken(ownerToken)
     try {
       try {
         while (!acquired) {
@@ -1455,6 +1477,7 @@ async function withSidecarLock<T>(
       return await operation(paths)
     } finally {
       // Only the owner may release. A stale-lock recovery must not unlink a successor.
+      let releaseFailed = false
       try {
         if (acquired) {
           const contents = await readFile(paths.lock, "utf8")
@@ -1462,10 +1485,33 @@ async function withSidecarLock<T>(
         }
       } catch (error) {
         if (!hasCode(error, "ENOENT")) {
+          releaseFailed = true
           console.error("[sessionLifecycle] lock release failed:", errorMessage(error))
         }
       }
+      // The operation is over whether or not the file went away.
+      dropLockToken(ownerToken)
+      if (releaseFailed) retryLifecycleLockRelease(paths.lock, token, staleMs)
     }
+  })
+}
+
+/** Keep clearing a lock this process's failed release left behind, so other
+ *  processes waiting on it are unblocked once the error clears. It goes
+ *  through stale recovery, whose claim and identity recheck guard a successor. */
+function retryLifecycleLockRelease(lockPath: string, token: string, staleMs: number): void {
+  const stillLeaked = async (): Promise<boolean> => {
+    try {
+      return (await readFile(lockPath, "utf8")).startsWith(`${token}\n`)
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) return false
+      throw error
+    }
+  }
+  retryAbandonedLockRelease("sessionLifecycle", async () => {
+    if (!await stillLeaked()) return
+    await recoverStaleLock(lockPath, staleMs)
+    if (await stillLeaked()) throw new Error(`abandoned lock ${lockPath} is still present`)
   })
 }
 
@@ -1473,6 +1519,7 @@ interface CanonicalLifecycleLockOwner {
   pid: number
   hostname: string
   token: string
+  lockRegistryId?: string
   incarnation: ProcessIncarnation
 }
 
@@ -1496,6 +1543,7 @@ function parseCanonicalLifecycleLockOwner(contents: string): CanonicalLifecycleL
       pid: owner.pid,
       hostname: owner.hostname,
       token: owner.token,
+      lockRegistryId: typeof owner.lockRegistryId === "string" ? owner.lockRegistryId : undefined,
       incarnation,
     }
   } catch {
@@ -1503,9 +1551,15 @@ function parseCanonicalLifecycleLockOwner(contents: string): CanonicalLifecycleL
   }
 }
 
-function canonicalLifecycleLockOwnerIsDead(contents: string): boolean {
+/** Whether no running operation can hold this lock. One this live process
+ *  left behind when its release failed is abandoned at once. Otherwise the
+ *  lock must be stale, and its owner proven dead or, when no owner is
+ *  readable, the lock written before this boot. */
+function lifecycleLockIsAbandoned(contents: string, mtimeMs: number, staleMs: number): boolean {
   const owner = parseCanonicalLifecycleLockOwner(contents)
-  return owner ? processIncarnationIsDead(owner.incarnation) : false
+  if (owner && abandonedBySelf(owner)) return true
+  if (Date.now() - mtimeMs <= staleMs) return false
+  return owner ? processIncarnationIsDead(owner.incarnation) : predatesBoot(mtimeMs)
 }
 
 interface LifecycleRecoveryClaimSnapshot {
@@ -1540,6 +1594,9 @@ async function publishLifecycleRecoveryClaim(
   claimPath: string,
   owner: RecoveryClaimOwner,
 ): Promise<boolean> {
+  // Held until the recoverer releases the claim (see liveLockTokens).
+  holdLockToken(owner.token)
+  let claimed = false
   const candidate = `${claimPath}.candidate-${process.pid}-${owner.token}`
   let handle: Awaited<ReturnType<typeof open>> | undefined
   let published = false
@@ -1562,18 +1619,21 @@ async function publishLifecycleRecoveryClaim(
       await rename(candidate, claimPath)
       published = true
       await syncDirectoryDurably(dirname(claimPath))
+      claimed = true
       return true
     } catch (error) {
       if (await directoryRenameWasBlocked(error, claimPath)) return false
       throw error
     }
   } finally {
+    // Unless the caller now owns the claim, nothing here holds it.
+    if (!claimed) dropLockToken(owner.token)
     await handle?.close().catch(() => undefined)
     if (!published) await rm(candidate, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
-/** Retire only the observed dead claim generation. Its tombstone fences ABA. */
+/** Retire only the observed abandoned claim generation. Its tombstone fences ABA. */
 async function retireDeadLifecycleRecoveryClaim(
   claimPath: string,
   generation: string,
@@ -1583,7 +1643,7 @@ async function retireDeadLifecycleRecoveryClaim(
   if (
     !observed.owner
     || observed.owner.generation !== generation
-    || !recoveryClaimOwnerIsDead(observed.owner)
+    || !recoveryClaimIsAbandoned(observed.owner)
   ) return false
 
   const tombstone = getRecoveryClaimTombstonePath(claimPath, observed.owner.token)
@@ -1603,7 +1663,7 @@ async function retireDeadLifecycleRecoveryClaim(
     || !currentOwner
     || currentOwner.token !== observed.owner.token
     || currentOwner.generation !== generation
-    || !recoveryClaimOwnerIsDead(currentOwner)
+    || !recoveryClaimIsAbandoned(currentOwner)
   ) return false
 
   try {
@@ -1667,10 +1727,7 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
     if (hasCode(error, "ENOENT")) return
     throw error
   }
-  if (
-    Date.now() - info.mtimeMs <= staleMs
-    || !canonicalLifecycleLockOwnerIsDead(contents)
-  ) return
+  if (!lifecycleLockIsAbandoned(contents, info.mtimeMs, staleMs)) return
 
   const generation = contents
   const claimPath = getRecoveryClaimPath(lockPath, generation)
@@ -1702,10 +1759,7 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
       generationResolved = true
       return
     }
-    if (
-      Date.now() - currentInfo.mtimeMs <= staleMs
-      || !canonicalLifecycleLockOwnerIsDead(currentContents)
-    ) return
+    if (!lifecycleLockIsAbandoned(currentContents, currentInfo.mtimeMs, staleMs)) return
 
     const quarantine = `${lockPath}.stale-${process.pid}-${randomUUID()}`
     await rename(lockPath, quarantine)
@@ -1720,6 +1774,8 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
     else throw error
   } finally {
     await releaseLifecycleRecoveryClaim(claimPath, claimOwner)
+    // A claim whose cleanup failed now reads as abandoned, not live.
+    dropLockToken(claimOwner.token)
     if (generationResolved) await cleanupLifecycleRecoveryTombstones(claimPath)
   }
 }

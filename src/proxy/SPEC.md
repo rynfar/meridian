@@ -38,10 +38,10 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
-- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `models`, `tools`,
+- Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolInputJson` are additionally pure.
+  `buildInfo`, `retryAfter`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - No `as any`, `@ts-ignore`, `@ts-expect-error` or empty catch blocks.
@@ -53,9 +53,42 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
+  Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
+  tool results. With a validated history prefix and one echo of the exact
+  pending tool IDs, the SDK receives the results followed by the reminder as
+  ordinary user text. Changed history or an incomplete batch still requires
+  fresh replay.
+
+- **Streaming failure events describe unrecovered turns.** After SDK error
+  classification, a usable captured/uncaptured tool handoff or capped-turn
+  truncation logs `upstream.completed` with the normal streaming fields plus
+  `sdkTermination` and `recovery` (`tool_use`, `tool_use_uncaptured`, or
+  `max_tokens`), not `upstream.failed` / `proxy.anthropic.error`. Other exits,
+  including failed recovery publication, retain both failure events exactly
+  once with their original classification and stderr. This changes no recovery,
+  telemetry, idle-streak or wire behavior. See
+  [exit audit and live log evidence](../../docs/maintenance/PASSTHROUGH_HANDOFF_LOGGING.md).
+
+- **Externally stopped Claude Code processes are transient.** SDK exits 143
+  (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by
+  signal SIGTERM/SIGKILL` form, return 503 `api_error` with “Service temporarily
+  unavailable” and retry advice, not login advice. A null-code signal name
+  comes only from the SDK text before `Subprocess stderr:`, never quoted stderr.
+  Earlier global auth, entitlement, quota and request-error classification
+  keeps precedence. This
+  does not enable account failover (only quota/billing classes do that).
+  Shutdown still drains admitted work before its deadline; deadline expiry
+  force-closes sockets rather than promising delivery of an SSE error. See
+  [signal/drain evidence](../../docs/maintenance/SIGNAL_EXIT_TRANSIENT.md).
+
 - **OpenAI Responses (`/v1/responses`) for Codex** is pure translation
   forwarded in-process to `/v1/messages`, reusing auth, model mapping, sessions
   and the tool loop.
+  - The Claude translation path rejects malformed JSON before forwarding. It matches the Messages 400 status, `invalid_request_error` type and `Request body must be valid JSON` message, but uses the OpenAI `{"error":{"type":...,"message":...,"code":null}}` envelope.
+    Bodies must be JSON objects. A non-null `input` must be a string or array,
+    and a non-null `tools` field must be an array. Shape errors use the same
+    400 envelope and are rejected before SDK dispatch.
   - Only developer messages **before** the conversation starts fold into
     `system`; later ones stay in history, because rewriting `system` invalidated
     the whole prompt cache (observed 14/14 collapses).
@@ -74,6 +107,9 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   history block (full history every turn would otherwise read as undo or
   divergence); clients with a recognized session key keep real history so
   lineage can resume.
+  - Malformed JSON and non-object bodies receive HTTP 400 before translation
+    or SDK dispatch. The route uses its existing Anthropic-shaped
+    `invalid_request_error` envelope for these input errors.
   - Content parts map to Claude blocks: `text` and assistant `refusal` to
     text, data-URL `image_url` to image, a base64 PDF data URL in `file` to
     document, through the same `parseDataUrlImage` / `parseDataUrlPdf` the
@@ -86,6 +122,10 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     `[Image attached]` / `[Document attached]`, so unkeyed, only the latest
     turn's media reaches the model (media nested in a packed tool result is
     still dropped).
+  - Packed requests neither look up nor publish a fingerprint mapping. Their
+    translated first user message can be the latest turn shared by otherwise
+    unrelated conversations. An echoed tool-call ID still derives a key for
+    later rounds that preserve full history.
 - **Explicit Claude versions disable refusal model switching.** The existing
   per-request family pin also sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`
   for recognized versioned Claude IDs. Native refusal fallback can otherwise
@@ -152,24 +192,79 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   Claude Code validates the key as a positive integer and older versions read
   `0` as "write no transcripts".
   - *Why opt-in:* the cleanup deletes every file of its kind older than the
-    period in the whole config directory (transcripts Meridian still maps or
-    pins, file history, plans, tasks, uploads, shell snapshots, debug logs,
-    backups…), by mtime only, and can race a resume (`session` → *Known
-    limitations*). That is a data-deletion choice for the operator.
-  - *Why no Meridian-owned sweep yet:* the proposed idle sweep launched a
-    promptless Claude Code child per profile root without process custody (its
-    SDK slot was released before the child was joined, `close()` could succeed
-    with it unjoined, root reservation raced) and exported
-    `ProxyServer.transcriptSweep` without contract approval. Retention
-    therefore runs only inside request children; a profile that serves no
-    requests is not cleaned.
-  - *Follow-ups:* a pin-aware transcript GC that honors durable mappings and
-    publication leases, then an idle sweep with full process custody (slot held
-    until the child is joined, joined on close, atomic root reservation).
+    period in the whole config directory (file history, plans, tasks, uploads,
+    shell snapshots, debug logs, backups…), by mtime only. That is a
+    data-deletion choice for the operator.
+  - *Transcripts Meridian still needs survive it.* Before a child whose
+    cleanup is due (`.last-cleanup` a day old) starts, every transcript the
+    session store maps or a request has pinned in that root, and that the
+    cleanup could reach, gets a current mtime, its sidecar directory included
+    (`transcriptSweep.ts` → `protectPinnedTranscripts`). Files are found by
+    session id under `projects/`; roots are compared after resolving
+    symlinks. If any pinned file cannot be read or touched (other than being
+    gone), the request child runs without a period and the idle sweep skips
+    the root, so the cleanup never runs unprotected. Cost: one walk of
+    `projects/` per root per day, at most once an hour.
+  - *Idle sweep* (`transcriptSweep.ts`, only where retention is on). The
+    cleanup runs only inside a CLI process, so a root that serves no requests,
+    or only requests shorter than ~5 s, is never cleaned. Every three hours
+    (`MERIDIAN_TRANSCRIPT_SWEEP_INTERVAL_MS`, `0` off) Meridian starts one
+    promptless, network-less CLI process per due root, one root at a time, and
+    stops it once `.last-cleanup` advances (10-minute cap). Its custody:
+    - the child runs on the same gated path as a request (SDK process gate,
+      close-and-join) without the stall guard or reachability tracking, and
+      takes only a free SDK permit that leaves one for a client turn;
+    - the permit is released only once the exact process is joined; a child
+      that outlives the join budget keeps it until it does exit;
+    - `close()` stops the child before draining and joins it before the
+      backend closes, so it never succeeds with the child alive (past the
+      shutdown deadline it rejects with ownership retained);
+    - the root is reserved before its login is read and kept until the join;
+      request admission refuses the reservation while a request runs there and
+      preempts it when one arrives, so the child is stopped, never started;
+    - every outbound connection goes to a loopback proxy that refuses it, a
+      login due for refresh within 30 minutes is skipped, and
+      `MERIDIAN_CREDENTIALS_READONLY` starts nothing;
+    - an instance under `MERIDIAN_FOLLOW_ACTIVE` sweeps nothing: it shares
+      the followed instance's directories, whose pins live in that store;
+    - the stored login is compared before and after; a login that is usable
+      and expires no earlier afterwards was renewed elsewhere (the child has
+      no network) and is logged, any other change stops the sweep until
+      restart.
+    The sweep is internal: neither `ProxyServer` nor `ProxyInstance` carries
+    it (`proxy-server-no-transcript-sweep` test); `startProxyServer` finds it
+    in a module-level `WeakMap`, so embedders using `createProxyServer().app`
+    get none.
   - Settings writes are same-origin only (`transcriptRetentionSettings.ts`).
 - **`max_tokens` is not enforced by default:** the Agent SDK exposes no output
   cap, and the CLI's cap counts thinking plus text, so an answer-sized cap can
   leave no room for an answer. `MERIDIAN_ENFORCE_MAX_TOKENS=1` honors it exactly.
+- **Per-request cache lifetime** (`cacheTtl.ts`, #1618).
+  On the three Claude generation routes, `x-meridian-cache-ttl: 5m` sets
+  `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess.
+  Auxiliary requests retain their existing pin, except a side-call fork over
+  a conversation whose durable mapping was last used more than an hour ago
+  (`PROMPT_CACHE_TTL_MS`, logged `auxiliary=fork:cold`).
+  - *Cold fork.* Such a fork finds the conversation's one-hour cache expired
+    and writes the whole history. Written at five minutes, that entry did not
+    serve the conversation's next turn, which looks it up at the one-hour
+    tier and wrote the history again (2026-12-02, `opus[1m]` on Max: 33k
+    rewritten; evidence `omp-cold-fork-cache-tier-20261202`). At the CLI's
+    default tier the next turn reads it. A warm fork writes only its own
+    tail, which no later turn reads, so it keeps the cheaper pin. The age is
+    the durable mapping's `lastUsedAt`, which only a published turn moves:
+    further side calls before the next turn, or a conversation a keepalive
+    kept warm, also count as cold and write their small tail at the default
+    tier. The pin is dropped only once the fork is certain to resume; a fork
+    turned into a fresh replay, before or after the SDK starts, keeps it.
+  - Interactive and short-lived batch callers can share a Claude profile
+    while choosing the cache write tier that fits each workload. The
+    override follows the request through translation and profile failover.
+  - The token `5m` is case-insensitive. Surrounding whitespace is ignored.
+    Absent or blank uses the CLI default. Other values get a 400 before
+    generation.
+  - Existing entries retain their lifetime. A turn that makes a five-minute
+    write stops keepalive tracking for its session.
 - **Prompt-cache keepalive** (#1193, contributed by @XInTheDark, redesigned
   with the owner 2026-10-26; `cacheKeepalive.ts` schedules, pure;
   `cacheKeepaliveRunner.ts` sends one beat).
@@ -192,8 +287,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   - *55 minutes, 3 beats.* One beat 55 minutes after the latest real turn
     started, and 55 minutes after each reached beat: five minutes of margin
     under the hour for tick jitter (10 s), the 15 s settle after a new
-    mapping, a retry, and SDK start-up. At most three per idle period (≈3 h)
-    bounds the cost of a session that never comes back. A real turn ends the
+    mapping, a retry, and SDK start-up. At most three per idle period (≈3 h;
+    `MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS` changes it) bounds the cost of a session that never comes back. A real turn ends the
     period (and no beat runs while one is running); auxiliary/independent
     requests never touch the schedule.
   - *Main conversations only.* Subagent and one-shot requests (OpenCode's
@@ -207,6 +302,15 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     rewrote 86,385 tokens; with it, one beat at 55.3 min read 90,018 and the
     next turn read 90,018 and wrote 340, about 89% cheaper in input-token
     equivalents net of the beat.
+  - *Client mode* (deploy-only). `MERIDIAN_CACHE_KEEPALIVE=client` tracks the
+    same sessions but starts no beat on its own; `POST
+    /v1/sessions/:key/cache-beat` runs one now and answers with its outcome.
+    Only the operator chooses this mode; otherwise the endpoint answers
+    `disabled`. A client that knows whether its user is coming back picks the
+    time, within the same per-period cap (`MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS`,
+    default 3) and no sooner than 20 minutes after the latest turn or beat;
+    eligibility, the account rules, the in-flight cap and "never refresh an
+    expired prefix" still apply. The key must match the session key exactly.
   - *Never on someone's money or an exhausted window.* No beat on API-key or
     token profiles, while any live window reports `isUsingOverage`, a
     rejected or fully used window, priority cooldown, a spent refusal, or a
@@ -236,6 +340,70 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     session it keeps behind the interrupted-turn check (see `session` →
     *Interrupted turns*) stays untracked until a later turn writes the
     one-hour tier.
+- **Opt-in client tool result bounds (`toolResultLimits.ts`).** Disabled by
+  default when `MERIDIAN_MAX_TOOL_RESULT_PCT`, `MERIDIAN_MAX_TURN_RESULTS_PCT`,
+  and `MERIDIAN_MAX_TOOL_RESULT_BYTES` are unset (`0` or non-numeric/negative
+  values leave a bound at `Infinity`). When enabled, every turn (partitioned by
+  `assistant` messages so fresh replays enforce the exact same per-result and
+  per-turn allowances on historical turns as on live turns while giving each
+  turn its own full budget) charges UTF-8 bytes of BOTH text and non-text/media
+  blocks (plus emitted notices) against the turn allowance (tokens estimated at
+  2 bytes each). Any result exceeding its per-result limit or remaining turn
+  budget has its entire `tool_result.content` replaced with a code-point/UTF-8-safe
+  bounded `is_error` notice (`sliceUtf8Safe`) sizing at most the remaining
+  budget. Every primary-attempt cut (live or historical) emits out-of-band
+  `x-meridian-tool-results-withheld`, `x-meridian-tool-results-withheld-live`,
+  and `x-meridian-tool-results-withheld-tools` response headers on
+  `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` (JSON and SSE)
+  without mutating assistant prose; fallback-replay cuts are logged as
+  `session.tool_result_withheld`. Inline assistant `[meridian] Withheld …` notes
+  are opt-in (`MERIDIAN_TOOL_RESULT_NOTE=1`, overridden off by
+  `MERIDIAN_NO_TOOL_RESULT_NOTE=1`), emitted only for live-turn cuts by
+  prepending to the first real non-empty assistant text block, and suppressed on
+  structured output (including `/v1/responses` `text.format` and
+  `/v1/chat/completions` `response_format` alongside tools), auxiliary/keyless
+  one-shots (e.g. Zed title/summary via `adapter.isAuxiliaryRequest`),
+  tool-only turns, and silent/empty turns. For every resumed delta (including
+  append-only tool-result continuations, consecutive user messages, single-echo
+  or alternating `[assistant A, user A, assistant B, user B]` checkpoint
+  resumes, and tool-result undos), `capClientToolResults` runs on the
+  uncoalesced delta seeded by `priorSameTurnPrefix` BEFORE
+  `coalesceCompleteToolResultContinuation` collapses tool-call echoes, so every
+  resumed path and fresh/fallback replay apply identical assistant-partition
+  turn budgets. The cap runs once per request on the
+  prompt messages before replay budgeting and lineage-neutral rendering, and
+  inside `buildFreshPrompt` for fallback replays; lineage and SDK UUID mappings
+  retain the client's original messages.
+- **Compaction observability and opt-in notes (`compactionNote.ts`).** Every
+  SDK `system`/`compact_boundary` message is logged (`context_compacted` in
+  `/telemetry/logs`, `session.context_compacted` in structured logs) and exposed
+  on non-stream JSON responses (`/v1/messages`, `/v1/chat/completions`, and
+  `/v1/responses`) via out-of-band `x-meridian-context-compacted` and
+  `x-meridian-context-compacted-trigger` headers (SSE HTTP headers flush before
+  in-turn compaction arrives). Inline `[meridian] Claude Code compacted …`
+  assistant notes are **opt-in and disabled by default** (`MERIDIAN_COMPACTION_NOTE=1`,
+  overridden off by `MERIDIAN_NO_COMPACTION_NOTE=1`). When opted in, notes
+  inject cleanly before the first real non-empty `text_delta` (or first real
+  text block non-stream), inside a clean closed trailing text block on a
+  pure-prose stream (`openClientBlocks.size === 0`), or as the turn's answer on
+  a compaction-only turn (such as manual `/compact`) — never nested inside open
+  SSE blocks and suppressed on tool-only turns, auxiliary/keyless requests (e.g.
+  Zed title/summary via `adapter.isAuxiliaryRequest`), and structured outputs
+  (including `/v1/responses` `text.format` and `/v1/chat/completions`
+  `response_format` alongside tools). Non-stream and unstreamed-envelope
+  responses observe the full turn before writing, so `result.is_error` and
+  `stop_reason: "refusal"` suppress all compaction notes even when assistant text
+  is present; on live SSE streams, `result.is_error` and `stop_reason: "refusal"`
+  suppress unemitted, compaction-only, trailing, and subsequent notes (a note
+  already flushed before streamed `text_delta` cannot be retracted retroactively).
+
+## Zed Chat Completions
+
+- **Zed's thinking switch is authoritative for its request.** Zed's Chat
+  Completions client sends `reasoning_effort: "none"` with thinking off. The
+  adapter disables SDK thinking for that turn and omits effort. A supported
+  effort stays explicit and an omitted effort uses the adapter default.
+  Chat Completions selects Zed by its User-Agent or the explicit adapter tag.
 
 ## Codex Responses wire contract
 
@@ -272,6 +440,11 @@ response response.created → response.in_progress → output_item.added →
 - **Implicit SDK attachments** in passthrough are suppressed by default
   (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`), which also bypasses the CLI's
   kept-deferred-tools optimization.
+- **No proxy-side compaction in passthrough:** the CLI's auto-compaction is
+  off (`DISABLE_AUTO_COMPACT=1`) because the client owns the history. A turn
+  over the context window fails with the canonical prompt-too-long error
+  (400 `invalid_request_error`), which the client answers by compacting.
+  Inherited env or profile `envOverrides` may set another value.
 - **Passthrough turns default to `maxTurns=1`** to stop at the tool boundary;
   the client must send another request after executing tools.
 

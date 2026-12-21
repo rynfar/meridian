@@ -2,12 +2,29 @@
 
 [← Back to README](../README.md)
 
-This page covers installing and running Meridian beyond `npm install -g`: NixOS/Nix flakes, the Home Manager service, and Docker.
+This page covers installing and running Meridian beyond `npm install -g`: Homebrew, NixOS/Nix flakes, the Home Manager service, and Docker.
 
 The [optional Mac app](../apps/desktop/README.md) can connect through a local HTTP
 port. Docker and Nix keep ownership of their processes and updates; the app does
 not rewrite their configuration or install packages inside those environments.
 Headless deployments do not install or require Electron.
+
+## Homebrew
+
+On macOS, install Meridian's CLI and its Node.js runtime from the tap in this
+repository:
+
+```sh
+brew tap rynfar/meridian https://github.com/rynfar/meridian
+brew trust --formula rynfar/meridian/meridian
+brew install rynfar/meridian/meridian
+meridian profile add personal
+meridian
+```
+
+For an existing signed-in Claude installation, follow the
+[profile import flow](profiles.md#adding-profiles). To upgrade the Homebrew
+installation, run `brew update` and `brew upgrade rynfar/meridian/meridian`.
 
 ## NixOS / Nix Flake
 Meridian provides a Nix flake for declarative installation.
@@ -155,7 +172,7 @@ docker build -t meridian .
 
 For browser-login credentials, authenticate on the host and mount the credential directory. For macOS or headless deployments, use an OAuth-token profile below. Browser authorization can also be completed on another machine using [headless profile login](profiles.md#headless--ssh-complete-claude-oauth-with-a-pasted-code).
 
-The image runs as UID 1000; mounted credential directories must be writable by that user for refresh. Publish on loopback for local clients. Network deployments also need [proxy authentication](configuration.md#api-key-authentication).
+The image runs as UID 1000; mounted credential directories must be writable by that user for refresh. Publish on loopback for local clients. Network deployments also need [proxy authentication](configuration.md#api-key-authentication) behind TLS (plain HTTP exposes both submitted keys and session cookies); with `MERIDIAN_API_KEY` set, open the admin pages by signing in once at `/login` ([details](configuration.md#signing-in-from-a-browser)), and re-authenticate an expired profile from the Profiles page ([browser login](profiles.md#from-the-web-ui-re-authenticate-a-profile-without-a-terminal)) instead of running `claude login` inside the container.
 
 ### Single account
 
