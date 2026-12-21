@@ -3,6 +3,7 @@ import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
   chunked: boolean
+  allowSplit: boolean
   stepBytes: number
   stepTokens: number
   maxSteps: number
@@ -33,6 +34,7 @@ export function agHistoryLimits(env: Record<string, string | undefined> = proces
     : undefined
   return {
     chunked: enabled === '1',
+    allowSplit: enabled !== '0',
     stepBytes: integer('MERIDIAN_AGY_HISTORY_STEP_BYTES', 180_000, 190_000),
     stepTokens: integer('MERIDIAN_AGY_MAX_STEP_TOKENS', 52_000, 63_000),
     maxSteps: integer('MERIDIAN_AGY_HISTORY_MAX_STEPS', 12, 64),

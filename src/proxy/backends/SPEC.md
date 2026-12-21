@@ -119,9 +119,19 @@ clears both key forms for the request. The original scopes and expiry apply.
 
 Keep the existing byte guard and apply a separate estimated token guard to
 submitted inputs. The count endpoint and the guard use a conservative estimate
-that accounts for dense Unicode text. Neither supplies the provider tokenizer.
-This estimate can reject dense Unicode inputs that fit the former byte-only
-guard; the 52,000 step budget is a safety margin, not a measured cutoff.
+that charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte UTF-8 code
+points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic, Armenian, Hebrew,
+Arabic, and related alphabetic scripts) at `0.75` tokens/char (`0.375` per
+byte), and 3+/4-byte UTF-8 code points (CJK, emoji, and other dense scripts) at
+`1` token per UTF-8 byte. Neither supplies the provider tokenizer. Empirical
+`agy 1.6.1` measurements on realistic prose put Cyrillic at ~0.23 tokens/char on
+Gemini 4 Neon and ~0.38 on Claude Sonnet 5.5, while Hebrew/Arabic reached
+~0.68–0.71 tokens/char on Claude Sonnet 5.5; `0.75` removes the former
+2-token/char overestimation on Cyrillic without allowing a 180 KB Arabic/Hebrew
+step past the ~64,000-token single-step cutoff on Claude.
+This estimate can still reject dense 3+/4-byte Unicode inputs that fit the
+former byte-only guard; the 52,000 step budget is a safety margin, not a
+measured cutoff.
 A separate estimated context budget reserves output space for the next input.
 It charges the larger of two baselines:
 
@@ -192,10 +202,16 @@ checkpoint. An explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes precedence.
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
 dropping older completed units. The operator can opt into multi-step history
-loading. This experimental path submits complete historical units, denies
+loading with `MERIDIAN_AGY_CHUNKED_HISTORY=1`. This experimental path submits complete historical units, denies
 actions during priming, requires a new indexed input marker for each step and
 does not expose priming text or usage as the final answer. Structured output
-and native capability grants use the single-input policy. Priming failures do
+and native capability grants use the single-input policy. Explicit
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` also keeps the single-input policy (disabling
+both opt-in chunked history and the `#1649` lossless multi-step split on fresh,
+warm-overflow, and restored paths); leaving `MERIDIAN_AGY_CHUNKED_HISTORY` unset
+or empty keeps opt-in chunked history off while allowing `#1649` lossless
+splitting when a single input cannot fit. Live MCP tool-result batches (`#1656`)
+are unaffected by `MERIDIAN_AGY_CHUNKED_HISTORY=0`. Priming failures do
 not retry automatically; a normally completed priming step need not emit a
 visible acknowledgement. The final input carries, in conversation order, the
 newest unit, every complete unit that contains synthetic steering, and, when
@@ -254,7 +270,9 @@ to fit one history loading step while keeping all tool pairs intact; the step
 count limit and newest-unit limits still apply. Cold trim never starts past a
 complete unit that carries steering
 after the current typed request: when keeping it does not fit, cold trim fails
-with `prompt is too long` and the request goes to the split. Structured output and native capability grants are not
+with `prompt is too long` and the request goes to the split (or returns 400 when
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` disables splitting). Structured output, native
+capability grants, and explicit `MERIDIAN_AGY_CHUNKED_HISTORY=0` are not
 eligible. The plan checks every serialized step, the existing
 `MERIDIAN_AGY_HISTORY_MAX_STEPS` cap and the estimated context budget, with the
 per-image surcharge of the planned messages (also applied to an opt-in chunked
