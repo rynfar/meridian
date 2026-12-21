@@ -5135,6 +5135,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // and started repeating, which the non-streaming loop uses to return the
       // distinct set immediately rather than burning the whole turn budget.
       const capturedToolUses: Array<{ id: string; name: string; input: any }> = []
+      // First-seen causal sequence for non-stream passthrough tool_use IDs
+      // (content_block_start, PreToolUse capture, or assistant block arrival).
+      let nonStreamToolOrderSeq = 0
+      const toolUseCausalOrder = new Map<string, number>()
+      const noteToolUseOrder = (id: unknown): void => {
+        if (typeof id === "string" && id.length > 0 && !toolUseCausalOrder.has(id)) {
+          toolUseCausalOrder.set(id, nonStreamToolOrderSeq++)
+        }
+      }
+      const resetToolUseCausalOrder = (): void => {
+        nonStreamToolOrderSeq = 0
+        toolUseCausalOrder.clear()
+      }
       const capturedSignatures = new Set<string>()
       const capturedToolNames = new Set<string>()
       // Calls the hook DROPPED (exact duplicate / forced-single overflow /
@@ -5491,6 +5504,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 } else {
                   capturedSignatures.add(signature)
                   capturedToolNames.add(toolName)
+                  if (!stream) noteToolUseOrder(input.tool_use_id)
                   capturedToolUses.push({
                     id: input.tool_use_id,
                     name: toolName,
@@ -5583,6 +5597,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const compactions: Compaction[] = []
           const compactionNotes: string[] = []
           let assistantMessages = 0
+          let passthroughToolTurnMessageId: string | undefined
           let hasStructuredOutput = false
           let structuredOutput: unknown
           const upstreamStartAt = Date.now()
@@ -5680,6 +5695,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 compactionNotes.length = 0
                 sawResultError = false
                 assistantRefusal = null
+                resetToolUseCausalOrder()
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
                     await rotateManagedCreationTarget("non_stream_retry")
@@ -5809,6 +5825,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -5868,6 +5885,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     compactionNotes.length = 0
                     sawResultError = false
                     assistantRefusal = null
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -6017,7 +6035,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // Checkpoint settlement: the deny tool_results identify when all
               // visible calls have been handled. Freeze that assistant boundary,
               // then keep draining; iterator observation alone is not durable.
-              let assistantAddedForwardedCall = false
               if (
                 passthrough &&
                 message.type === "assistant" &&
@@ -6028,9 +6045,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // assistant metadata for call N+1. Keep extending the candidate
                 // until the full client-visible ID set is covered; internal and
                 // duplicate calls are filtered by noteAssistantMessage.
-                const expectedBefore = earlyStop.expected.size
                 noteAssistantMessage(earlyStop, message, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)
-                assistantAddedForwardedCall = earlyStop.expected.size > expectedBefore
               } else if (passthrough && message.type === "user" && !earlyStopFired) {
                 noteUserContent(earlyStop, (message as any).message?.content)
               }
@@ -6087,16 +6102,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // The predicate the tracker arms `expected` with, so the two
                   // sets are comparable by construction.
                   const block = event.content_block
-                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) streamedToolUseIds.add(block.id)
+                  if (isClientForwardedToolUse(block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)) {
+                    streamedToolUseIds.add(block.id)
+                    noteToolUseOrder(block.id)
+                  }
                 }
               }
               if (message.type === "assistant") {
                 assistantRefusal = assistantRefusalOf(message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
-                // One Anthropic assistant response may combine several SDK
-                // assistant fragments (for example parallel tool calls).
-                if (!passthrough || earlyStop.expected.size === 0 || assistantAddedForwardedCall) {
+                const hasVisibleToolUse = passthrough && contentBlocks.some(b => b.type === "tool_use")
+                const hasVisibleClientCall = passthrough && contentBlocks.some(b =>
+                  isClientForwardedToolUse(b, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch))
+                const messageId = message.message.id
+                const samePassthroughToolResponse =
+                  typeof messageId === "string" && messageId.length > 0 &&
+                  messageId === passthroughToolTurnMessageId
+                const isPassthroughTurn2 = hasVisibleToolUse && !samePassthroughToolResponse
+                if (!hasVisibleClientCall || samePassthroughToolResponse) {
                   sdkUuidMap = withClientAssistantUuid(
                     sdkUuidMap,
                     replyPosition,
@@ -6131,11 +6155,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 //    contain an encrypted signature that is only valid inside Claude's
                 //    native context. Non-native clients (OpenCode, GPT-compat) have no
                 //    renderer for them and may misinterpret or choke on the signature.
-                const isPassthroughTurn2 =
-                  passthrough &&
-                  assistantMessages > 1 &&
-                  contentBlocks.some((b) => b.type === "tool_use")
-
                 if (isPassthroughTurn2) {
                   // Skip all content from Turn 2 onwards in passthrough mode
                   claudeLog("passthrough.turn2_skipped", { mode: "non_stream", assistantMessages })
@@ -6170,12 +6189,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (passthrough && b.type === "tool_use" && typeof b.name === "string") {
                       b.name = resolveClientToolName(b.name as string, passthroughMcp?.clientNameByAlias, passthroughMcpName)
                     }
+                    if (passthrough && b.type === "tool_use") noteToolUseOrder(b.id)
                     contentBlocks.push(b)
                   }
                 }
                 // Capture token usage from the assistant message
                 const msgUsage = message.message.usage as TokenUsage | undefined
                 if (msgUsage) lastUsage = { ...lastUsage, ...msgUsage }
+                if (passthrough && !hasVisibleToolUse && contentBlocks.some(b => b.type === "tool_use")) {
+                  passthroughToolTurnMessageId = typeof messageId === "string" && messageId.length > 0 ? messageId : undefined
+                }
                 if (!isPassthroughTurn2 && typeof message.message.stop_reason === "string") {
                   // Hidden digest turns are consumed only for durability; they
                   // must not replace the client-visible tool_use stop reason.
@@ -6371,8 +6394,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // The PreToolUse hook normalizes tool input (e.g., subagent_type casing,
           // parameter name mapping). If the SDK already included the tool_use in
           // its content blocks, replace the input with the normalized version.
-          // If the SDK omitted it (blocked tools may not appear), add it.
-          if (passthrough && capturedToolUses.length > 0) {
+          // If the SDK omitted it (blocked tools may not appear), insert it at
+          // its first-seen causal position relative to existing tool_use blocks.
+          // Also strip calls the hook dropped and enforce forceSingleToolUse
+          // even when overflow calls skipped PreToolUse (e.g. CLI-refused
+          // parallel calls accepted from the same response).
+          if (passthrough && (capturedToolUses.length > 0 || droppedToolUseIds.size > 0 || forceSingleToolUse)) {
             // Strip calls the hook dropped — the model was told they were NOT
             // forwarded ("do not repeat" / forced-single overflow), so
             // delivering them anyway diverges the client's view from the
@@ -6381,28 +6408,94 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             if (droppedToolUseIds.size > 0) {
               for (let i = contentBlocks.length - 1; i >= 0; i--) {
                 const b = contentBlocks[i]!
-                if (b.type === "tool_use" && droppedToolUseIds.has((b as any).id)) {
+                if (b.type === "tool_use" && typeof b.id === "string" && droppedToolUseIds.has(b.id)) {
                   contentBlocks.splice(i, 1)
                 }
               }
             }
             const capturedById = new Map(capturedToolUses.map(tu => [tu.id, tu]))
             for (const block of contentBlocks) {
-              if (block.type === "tool_use" && capturedById.has((block as any).id)) {
-                const captured = capturedById.get((block as any).id)!
-                ;(block as any).name = captured.name
-                ;(block as any).input = captured.input
-                capturedById.delete((block as any).id)
+              if (block.type === "tool_use" && typeof block.id === "string" && capturedById.has(block.id)) {
+                const captured = capturedById.get(block.id)!
+                block.name = captured.name
+                block.input = captured.input
+                capturedById.delete(block.id)
               }
             }
-            // Add any remaining captured tool_use blocks not in content
-            for (const tu of capturedById.values()) {
-              contentBlocks.push({
+            // Insert any remaining captured tool_use blocks not in content at
+            // their first-seen causal position relative to existing tool_use
+            // blocks rather than blindly appending at the tail.
+            const orderOf = (id: string): number => toolUseCausalOrder.get(id) ?? Number.POSITIVE_INFINITY
+            const remainingCaptured = [...capturedById.values()].sort((a, b) => {
+              const orderA = orderOf(a.id)
+              const orderB = orderOf(b.id)
+              if (orderA === orderB) return 0
+              return orderA < orderB ? -1 : 1
+            })
+            for (const tu of remainingCaptured) {
+              const block: Record<string, unknown> = {
                 type: "tool_use",
                 id: tu.id,
                 name: tu.name,
                 input: tu.input,
+              }
+              const tuOrder = toolUseCausalOrder.get(tu.id)
+              if (tuOrder === undefined) {
+                contentBlocks.push(block)
+                continue
+              }
+              const insertIndex = contentBlocks.findIndex((existing) => {
+                if (existing.type !== "tool_use") return false
+                const existingOrder = typeof existing.id === "string"
+                  ? toolUseCausalOrder.get(existing.id)
+                  : undefined
+                return existingOrder !== undefined && existingOrder > tuOrder
               })
+              if (insertIndex === -1) {
+                contentBlocks.push(block)
+              } else {
+                contentBlocks.splice(insertIndex, 0, block)
+              }
+            }
+            if (forceSingleToolUse) {
+              let keptToolUse = false
+              let keptToolUseId: string | undefined
+              const overflowIds = new Set<string>()
+              let splicedAny = false
+              for (let i = 0; i < contentBlocks.length; ) {
+                const b = contentBlocks[i]!
+                if (b.type !== "tool_use") {
+                  i += 1
+                  continue
+                }
+                const blockId = typeof b.id === "string" && b.id.length > 0 ? b.id : undefined
+                if (!keptToolUse) {
+                  keptToolUse = true
+                  keptToolUseId = blockId
+                  i += 1
+                  continue
+                }
+                contentBlocks.splice(i, 1)
+                splicedAny = true
+                if (blockId && blockId !== keptToolUseId) {
+                  overflowIds.add(blockId)
+                  droppedToolUseIds.add(blockId)
+                }
+                claudeLog("passthrough.extra_tool_use_dropped", {
+                  name: typeof b.name === "string" ? b.name : undefined,
+                  reason: "forced_single",
+                })
+              }
+              if (splicedAny) {
+                sawDuplicateToolUse = true
+                if (overflowIds.size > 0) {
+                  for (let i = capturedToolUses.length - 1; i >= 0; i--) {
+                    if (overflowIds.has(capturedToolUses[i]!.id)) {
+                      capturedToolUses.splice(i, 1)
+                    }
+                  }
+                }
+              }
             }
           }
 
