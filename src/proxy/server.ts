@@ -5136,6 +5136,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           toolUseCausalOrder.set(id, nonStreamToolOrderSeq++)
         }
       }
+      const resetToolUseCausalOrder = (): void => {
+        nonStreamToolOrderSeq = 0
+        toolUseCausalOrder.clear()
+      }
       const capturedSignatures = new Set<string>()
       const capturedToolNames = new Set<string>()
       // Calls the hook DROPPED (exact duplicate / forced-single overflow /
@@ -5683,6 +5687,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 compactionNotes.length = 0
                 sawResultError = false
                 assistantRefusal = null
+                resetToolUseCausalOrder()
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
                     await rotateManagedCreationTarget("non_stream_retry")
@@ -5812,6 +5817,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
@@ -5871,6 +5877,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     compactionNotes.length = 0
                     sawResultError = false
                     assistantRefusal = null
+                    resetToolUseCausalOrder()
                     yield* runSdkQueryAttempt(buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,

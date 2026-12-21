@@ -4437,6 +4437,114 @@ describe("Integration: passthrough early stop", () => {
     })
   }
 
+  it("JSON forceSingleToolUse resets causal order across retried SDK attempts", async () => {
+    const sessionKey = `json-forced-single-retry-order-${TEST_RUN_ID}`
+    const requestId = `req-${sessionKey}`
+    usedSessionKeys.add(sessionKey)
+    telemetryStore.clear()
+    const dropReasons: Array<Record<string, unknown> | undefined> = []
+    mockLogObserver = (event, fields) => {
+      if (event === "passthrough.extra_tool_use_dropped") dropReasons.push(fields)
+    }
+    const headers = {
+      "x-meridian-agent": "pi",
+      "user-agent": "pi/1.4.0",
+      "x-session-affinity": sessionKey,
+      "x-request-id": requestId,
+    }
+    const callA = {
+      type: "tool_use",
+      id: "forced-single-retry-call-a",
+      name: "read",
+      input: { file_path: "/file-a" },
+    }
+    const callB = {
+      type: "tool_use",
+      id: "forced-single-retry-call-b",
+      name: "read",
+      input: { file_path: "/file-b" },
+    }
+    const callAFragment = {
+      ...assistantMessage([callA]),
+      test_skip_pre_tool_hook: true,
+    }
+    callAFragment.message.id = "msg_forced_single_retry_2"
+    const digest = assistantMessage([{ type: "text", text: "HIDDEN_RETRY_ORDER_DIGEST" }])
+    digest.message.id = "msg_hidden_retry_order_digest"
+    const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+      input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+
+    mockAttemptScripts = [
+      {
+        // Attempt 1 emits content_block_start for call_b with no assistant
+        // message, then fails with a recoverable retryable rate limit.
+        messages: [
+          messageStart("msg_forced_single_retry_1"),
+          toolUseBlockStart(0, callB.name, callB.id),
+          inputJsonDelta(0, JSON.stringify(callB.input)),
+          blockStop(0),
+        ],
+        terminalError: new Error("429 rate limit exceeded"),
+      },
+      {
+        // Attempt 2 emits call_a (CLI-refused, present in contentBlocks)
+        // followed by call_b (captured via PreToolUse hook, omitted from
+        // assistant content). call_b must NOT inherit its stale rank from attempt 1.
+        messages: [
+          messageStart("msg_forced_single_retry_2"),
+          toolUseBlockStart(0, callA.name, callA.id),
+          inputJsonDelta(0, JSON.stringify(callA.input)),
+          callAFragment,
+          blockStop(0),
+          toolUseBlockStart(1, callB.name, callB.id),
+          inputJsonDelta(1, JSON.stringify(callB.input)),
+          blockStop(1),
+          messageDelta("tool_use"),
+          messageStop(),
+          {
+            type: "test_pre_tool_hook",
+            tool_name: callB.name,
+            tool_use_id: callB.id,
+            tool_input: callB.input,
+          },
+          userDenyMessage(callB.id),
+          unavailableToolMessage(callA.id, callA.name),
+          messageStart("msg_hidden_retry_order_digest"),
+          textBlockStart(0),
+          textDelta(0, "HIDDEN_RETRY_ORDER_DIGEST"),
+          blockStop(0),
+          messageDelta("end_turn"),
+          messageStop(),
+          digest,
+          { type: "result", subtype: "success", is_error: false },
+        ],
+      },
+    ]
+
+    const res = await post(app, {
+      model: "opus[1m]",
+      max_tokens: 400,
+      stream: false,
+      tools,
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
+      messages: [{ role: "user", content: "read only the first file" }],
+    }, "unused", headers)
+    const body = await res.json() as {
+      content: unknown[]
+      stop_reason: string
+    }
+    expect(res.status).toBe(200)
+    expect(capturedQueryParamsAll.length).toBe(2)
+    expect(body.stop_reason).toBe("tool_use")
+    expect(body.content).toEqual([callA])
+    expect(JSON.stringify(body)).not.toContain(callB.id)
+    expect(JSON.stringify(body)).not.toContain("HIDDEN_RETRY_ORDER_DIGEST")
+    expect(dropReasons).toEqual([{ name: "read", reason: "forced_single" }])
+    expect(lookupSharedSession(sessionKey)).toBeUndefined()
+    const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+    expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+  })
+
   it("JSON forceSingleToolUse deduplicates repeated identical IDs across refused fragments", async () => {
     const sessionKey = `json-forced-single-dup-id-${TEST_RUN_ID}`
     const requestId = `req-${sessionKey}`
