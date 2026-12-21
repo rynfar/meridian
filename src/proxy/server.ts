@@ -5667,6 +5667,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             nonStreamToolBlockRecords.clear()
             activeNonStreamToolBlocks.clear()
             cliRejectedTools.clear()
+            nonStreamLastAttemptMaxTurns = undefined
           }
 
           try {
@@ -5838,7 +5839,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     resetToolUseCausalOrder()
-                    yield* runSdkQueryAttempt(buildQueryOptions({
+                    resetNonStreamRejectionTracking()
+                    const attemptQuery = buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -5854,7 +5856,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                         : undefined,
                       advisorModel,
-                    }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    }, requestAbort.controller)
+                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
                     return
                   }
 
@@ -5898,7 +5902,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sawResultError = false
                     assistantRefusal = null
                     resetToolUseCausalOrder()
-                    yield* runSdkQueryAttempt(buildQueryOptions({
+                    resetNonStreamRejectionTracking()
+                    const attemptQuery = buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -5914,7 +5919,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                         : undefined,
                       advisorModel,
-                    }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    }, requestAbort.controller)
+                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
                     return
                   }
 
@@ -7082,6 +7089,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // is attempt-local; the outer catch (recovery predicates) needs
             // the final value.
             let lastAttemptMaxTurns: number | undefined
+            const resetStreamRejectionTracking = (): void => {
+              streamedToolBlockRecords.clear()
+              cliRejectedTools.clear()
+              lastAttemptMaxTurns = undefined
+            }
             let pendingStructuredFrames: Array<{ payload: Uint8Array; source: string }> = []
             let pendingStructuredTextLength = 0
             let terminalDeltaSent = false
@@ -7405,6 +7417,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                     managedCreationAttemptStarted = true
                   }
+                  resetStreamRejectionTracking()
                   // Track whether client-visible SSE events were yielded.
                   // The SDK emits metadata events (session_id, internal routing)
                   // before the API call — those are NOT client-visible and must
@@ -7500,7 +7513,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                      yield* runSdkQueryAttempt(buildQueryOptions({
+                      resetStreamRejectionTracking()
+                      const attemptQuery = buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -7516,7 +7530,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                           : undefined,
                         advisorModel,
-                      }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      }, requestAbort.controller)
+                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
                       return
                     }
 
@@ -7554,7 +7570,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       pendingCompactionNotes.length = 0
                       sawResultError = false
                       assistantRefusal = null
-                      yield* runSdkQueryAttempt(buildQueryOptions({
+                      resetStreamRejectionTracking()
+                      const attemptQuery = buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -7570,7 +7587,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                           : undefined,
                         advisorModel,
-                      }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      }, requestAbort.controller)
+                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
                       return
                     }
 
