@@ -6,7 +6,9 @@
  * shapes for both non-stream and stream.
  */
 
-import { describe, it, expect, mock, beforeEach } from "bun:test"
+import { describe, it, expect, mock, beforeEach, spyOn } from "bun:test"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -99,6 +101,58 @@ describe("/v1/responses (#475)", () => {
   beforeEach(async () => {
     await clearSessionCache()
     capturedOptions = []
+  })
+
+  it.each(["off", "follow-external"])(
+    "returns an OpenAI-shaped 400 for malformed JSON with ChatGPT mode %s",
+    async (mode) => {
+      const previousMode = process.env.MERIDIAN_CHATGPT_CREDENTIALS
+      const previousPool = process.env.MERIDIAN_CODEX_POOL_PATH
+      const httpFetch = fetch
+      const upstreamFetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async () => new Response(null, { status: 503 }), { preconnect: httpFetch.preconnect },
+      ))
+      process.env.MERIDIAN_CHATGPT_CREDENTIALS = mode
+      process.env.MERIDIAN_CODEX_POOL_PATH = join(tmpdir(), "absent-responses-test-pool.json")
+      try {
+        const proxy = createProxyServer({ port: 0, host: "127.0.0.1" })
+        const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => proxy.app.fetch(request) })
+        try {
+          const res = await httpFetch(new URL("/v1/responses", listener.url), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: '{"model":"gpt-5.5","input":',
+          })
+
+          expect(res.status).toBe(400)
+          expect(res.headers.get("content-type")).toContain("application/json")
+          expect(await res.json()).toEqual({
+            error: { type: "invalid_request_error", message: "Request body must be valid JSON", code: null },
+          })
+        } finally {
+          await listener.stop(true)
+          await proxy.closeBackend?.()
+        }
+      } finally {
+        upstreamFetch.mockRestore()
+        if (previousMode === undefined) delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
+        else process.env.MERIDIAN_CHATGPT_CREDENTIALS = previousMode
+        if (previousPool === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
+        else process.env.MERIDIAN_CODEX_POOL_PATH = previousPool
+      }
+    },
+  )
+
+  it.each([
+    { label: "null body", body: null, message: "Request body must be a JSON object" },
+    { label: "array body", body: [], message: "Request body must be a JSON object" },
+    { label: "object input", body: { model: "claude-sonnet-5", input: {} }, message: "input: Expected a string or an array" },
+    { label: "object tools", body: { model: "claude-sonnet-5", input: "Hello", tools: {} }, message: "tools: Expected an array" },
+  ])("rejects $label before calling the SDK", async ({ body, message }) => {
+    const res = await postResponses(createTestApp(), body)
+    expect(capturedOptions).toHaveLength(0)
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message, code: null } })
   })
 
   it("400s when input is missing", async () => {

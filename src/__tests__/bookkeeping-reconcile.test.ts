@@ -311,3 +311,31 @@ it("ephemeral NULL/exact pins supplement durable pins and prepared cutoff is inc
   expect(row(exact).state).toBe("live")
   expect(row(stale).state).toBe("retired")
 })
+
+it("skips write transactions for clean pinned live resources while preserving exact pinned count", async () => {
+  // Seed in one transaction so 800 synchronous=FULL fsyncs do not dominate test runtime.
+  withBookkeepingWrite(directory, {}, (tx) => {
+    for (let i = 0; i < 400; i++) {
+      const resource = allocateResource(tx, canonicalizeLocator({ configDir: directory, sessionId: `pinned-${i}` }),
+        { state: "live", createdAt: 1, updatedAt: 1, attempts: 0 })
+      const locator = { ...resource.locator, lifecycleGeneration: resource.generation }
+      writeMappingRow(tx, locator.sessionId, {
+        claudeSessionId: locator.sessionId, createdAt: 1, lastUsedAt: 1, messageCount: 0,
+        currentTranscript: canonicalizeLocator(locator),
+      })
+    }
+  })
+  const unpinnedA = seed("unpinned-a")
+  const unpinnedB = seed("unpinned-b")
+  writeTimes = []
+  const first = await facade.reconcile([], options)
+  expect(first).toEqual({ liveRetired: 2, preparedRetired: 0, resourcesPinned: 400, deletingRecovered: 0 })
+  expect(writeTimes.length).toBe(1)
+  expect(row(unpinnedA).state).toBe("retired")
+  expect(row(unpinnedB).state).toBe("retired")
+
+  writeTimes = []
+  const second = await facade.reconcile([], options)
+  expect(second).toEqual({ liveRetired: 0, preparedRetired: 0, resourcesPinned: 400, deletingRecovered: 0 })
+  expect(writeTimes.length).toBe(0)
+})

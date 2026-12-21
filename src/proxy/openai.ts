@@ -96,6 +96,8 @@ export interface OpenAiChatRequest {
   temperature?: number
   top_p?: number
   tools?: OpenAiChatTool[]
+  /** Tool selection constraint (`"auto"`, `"required"`, `"none"`, or `{ type: "function", function: { name } }`). */
+  tool_choice?: unknown
   /** Standard OpenAI reasoning level (low/medium/high/…). */
   reasoning_effort?: string
   /** Anthropic-style nesting some clients use. */
@@ -157,7 +159,7 @@ export interface AnthropicRequestBody {
   temperature?: number
   top_p?: number
   tools?: AnthropicTool[]
-  /** Tool selection constraint (carried from Responses `tool_choice`, #475). */
+  /** Tool selection constraint (carried from Chat Completions #1666 or Responses #475 `tool_choice`). */
   tool_choice?: { type: "auto" | "any" | "tool"; name?: string }
   /** Reasoning effort carried from the OpenAI request so the internal
    *  /v1/messages hop forwards it to the SDK (value gated by normalizeEffort). */
@@ -565,6 +567,33 @@ function translateResponseFormat(format: unknown): unknown {
 }
 
 /**
+ * Map Chat Completions `tool_choice` onto Anthropic's shape.
+ *
+ * `"none"` and unknown/malformed values stay unset (issue #1661 covers
+ * `"none"`). Unlike Responses, Chat Completions names a forced function at
+ * `{ type: "function", function: { name } }`.
+ */
+function translateToolChoice(choice: unknown): AnthropicRequestBody["tool_choice"] {
+  if (choice === "auto") return { type: "auto" }
+  if (choice === "required") return { type: "any" }
+  if (choice !== null && typeof choice === "object" && !Array.isArray(choice)) {
+    const record = choice as { type?: unknown; function?: unknown }
+    if (
+      record.type === "function" &&
+      record.function !== null &&
+      typeof record.function === "object" &&
+      !Array.isArray(record.function)
+    ) {
+      const name = (record.function as { name?: unknown }).name
+      if (typeof name === "string" && name.trim().length > 0) {
+        return { type: "tool", name }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
  * Translate an OpenAI /v1/chat/completions request body into an Anthropic
  * /v1/messages request body.
  *
@@ -725,6 +754,10 @@ export function translateOpenAiToAnthropic(
   }
 
   if (systemPrompt) result.system = systemPrompt
+  if (tools.length > 0) {
+    const toolChoice = translateToolChoice(body.tool_choice)
+    if (toolChoice) result.tool_choice = toolChoice
+  }
   if (body.temperature !== undefined) result.temperature = body.temperature
   if (body.top_p !== undefined) result.top_p = body.top_p
   // Carry the reasoning level through so the internal /v1/messages hop can

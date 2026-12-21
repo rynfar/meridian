@@ -10,7 +10,8 @@
  *   - `meridian` startup          — warns if it is missing or out of date
  *   - `GET /health`               — reports whether it is installed
  *   - every request               — warns once when a Pi client sends no
- *                                   session identity (notePluginlessPiRequest)
+ *                                   session identity or when the pi-scrub
+ *                                   server plugin is inactive
  */
 
 import { execFileSync } from "node:child_process"
@@ -205,10 +206,12 @@ export function piStartupWarning(pluginRoot: string, agentDirectory: string = pi
 }
 
 let pluginlessPiWarned = false
+let missingPiScrubWarned = false
 
-/** Reset the warned flag. Used by tests. */
-export function clearPluginlessPiWarning(): void {
+/** Reset the request diagnostics for an isolated test. */
+export function clearPiRequestWarnings(): void {
   pluginlessPiWarned = false
+  missingPiScrubWarned = false
 }
 
 /**
@@ -236,5 +239,16 @@ export function notePluginlessPiRequest(input: {
     "conversation or give subagents the base model tier, and cannot apply " +
     "next-user-turn priority failback. " +
     "Fix: meridian setup --client pi, then select a model under the meridian provider."
+  )
+}
+
+/** Warn once per process when a Pi request arrives without an active server plugin. */
+export function noteMissingPiScrubRequest(hasActivePiScrub: boolean): string | undefined {
+  if (hasActivePiScrub || missingPiScrubWarned) return undefined
+  missingPiScrubWarned = true
+  return (
+    "No active pi-scrub server plugin for this Pi request. " +
+    "Claude subscriptions may refuse Pi requests without it. " +
+    "See @rynfar/meridian-plugin-pi-scrub in https://github.com/rynfar/meridian/blob/main/docs/plugins.md#official-plugins."
   )
 }

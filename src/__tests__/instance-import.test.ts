@@ -9,6 +9,7 @@ import { acquireWriterLease, type WriterLease } from "../proxy/chatgpt/lease"
 import { chatGptLockPath } from "../proxy/chatgpt/paths"
 import { parseInstanceImportArgs, InstanceImportUsageError } from "../proxy/instanceImport/cli"
 import { runInstanceImport, type InstancePaths } from "../proxy/instanceImport/importer"
+import { planInstanceImport } from "../proxy/instanceImport/plan"
 import { copyTelemetry, readTelemetry, verifyTelemetry } from "../proxy/instanceImport/telemetry"
 import { createSqliteStores } from "../telemetry/sqlite"
 import type { RequestMetric } from "../telemetry/types"
@@ -388,5 +389,98 @@ describe("meridian instance-import arguments", () => {
     expect(() => parseInstanceImportArgs(["--from", "/a", "--to", "/b", "--rename", "a"])).toThrow(InstanceImportUsageError)
     expect(() => parseInstanceImportArgs(["--from", "/a", "--to", "/b", "--dry-run"])).toThrow(new InstanceImportUsageError("unknown option \"--dry-run\""))
     expect(parseInstanceImportArgs(["--help"]).help).toBe(true)
+  })
+})
+
+describe("planInstanceImport per-seat ChatGPT settings", () => {
+  const plan = (sourceSettings: Record<string, unknown>, destinationSettings: Record<string, unknown>) =>
+    planInstanceImport({
+      source: {
+        accounts: [account(ALICE, "alice@example.com", "alice")],
+        settings: sourceSettings,
+        claudeProfiles: [],
+        pricing: {},
+      },
+      destination: {
+        accounts: [account(BOB, "bob@example.com", "bob")],
+        settings: destinationSettings,
+        claudeProfiles: [],
+        pricing: {},
+      },
+      renames: new Map(),
+      telemetryProfileIds: new Map(),
+    })
+
+  it("merges seatRenewalHours for disjoint seats without conflict", () => {
+    const result = plan(
+      { chatgpt: { seatRenewalHours: { [ALICE]: 24 } } },
+      { chatgpt: { seatRenewalHours: { [BOB]: 48 } } },
+    )
+
+    expect(result.conflicts).toEqual([])
+    expect(result.settings.chatgpt).toEqual({
+      seatRenewalHours: { [BOB]: 48, [ALICE]: 24 },
+    })
+  })
+
+  it("accepts equal seatRenewalHours values on the same seat without conflict", () => {
+    const result = plan(
+      { chatgpt: { seatRenewalHours: { [ALICE]: 24 } } },
+      { chatgpt: { seatRenewalHours: { [ALICE]: 24 } } },
+    )
+
+    expect(result.conflicts).toEqual([])
+    expect(result.settings.chatgpt).toBeUndefined()
+  })
+
+  it("rejects differing seatRenewalHours values for the same seat with a seat-labeled conflict", () => {
+    const result = plan(
+      { chatgpt: { seatRenewalHours: { [ALICE]: 24 } } },
+      { chatgpt: { seatRenewalHours: { [ALICE]: 48 } } },
+    )
+
+    expect(result.conflicts).toEqual([
+      "chatgpt.seatRenewalHours for alice@example.com · id:aaaaaa is 48 on the destination and 24 on the source",
+    ])
+  })
+
+  it("merges seatCreditsPolicy and seatRenewalHours together on disjoint seats", () => {
+    const result = plan(
+      { chatgpt: { seatCreditsPolicy: { [ALICE]: "never" }, seatRenewalHours: { [ALICE]: 12 } } },
+      { chatgpt: { seatCreditsPolicy: { [BOB]: "reserve" }, seatRenewalHours: { [BOB]: 72 } } },
+    )
+
+    expect(result.conflicts).toEqual([])
+    expect(result.settings.chatgpt).toEqual({
+      seatCreditsPolicy: { [BOB]: "reserve", [ALICE]: "never" },
+      seatRenewalHours: { [BOB]: 72, [ALICE]: 12 },
+    })
+  })
+
+  it("handles malformed non-object seatRenewalHours shapes safely", () => {
+    const badSource = plan(
+      { chatgpt: { seatRenewalHours: "invalid" } },
+      { chatgpt: { seatRenewalHours: { [BOB]: 48 } } },
+    )
+    expect(badSource.conflicts).toEqual([])
+    expect(badSource.settings.chatgpt).toBeUndefined()
+
+    const badDestination = plan(
+      { chatgpt: { seatRenewalHours: { [ALICE]: 24 } } },
+      { chatgpt: { seatRenewalHours: [48] } },
+    )
+    expect(badDestination.conflicts).toEqual([])
+    expect(badDestination.settings.chatgpt).toEqual({ seatRenewalHours: { [ALICE]: 24 } })
+  })
+
+  it("still conflicts on unequal non-seat chatgpt settings", () => {
+    const result = plan(
+      { chatgpt: { creditsPolicy: "reserve", seatRenewalHours: { [ALICE]: 24 } } },
+      { chatgpt: { creditsPolicy: "never", seatRenewalHours: { [BOB]: 48 } } },
+    )
+
+    expect(result.conflicts).toEqual([
+      'chatgpt.creditsPolicy is "never" on the destination and "reserve" on the source',
+    ])
   })
 })

@@ -234,6 +234,66 @@ describe("Thinking Passthrough", () => {
   })
 })
 
+describe("a Responses stream with a missing or text/plain media type", () => {
+  const plainLabelled = (text: string) => new Response(text, { headers: { "content-type": "text/plain; charset=UTF-8" } })
+
+  it("reaches the client as text/event-stream, byte for byte", async () => {
+    const { app } = makeServer()
+    const upstreamText = completedStream("gpt-5.6-sol")
+    upstream = () => plainLabelled(upstreamText)
+    const res = await post(app, codexBody("gpt-5.6-sol"))
+    expect(res.headers.get("content-type")).toBe("text/event-stream")
+    expect(await res.text()).toBe(upstreamText)
+  })
+
+  it("labels a Responses stream that has no content type", async () => {
+    const { app } = makeServer()
+    const upstreamText = completedStream("gpt-5.6-sol")
+    upstream = () => new Response(new TextEncoder().encode(upstreamText))
+    const res = await post(app, codexBody("gpt-5.6-sol"))
+    expect(res.headers.get("content-type")).toBe("text/event-stream")
+    expect(await res.text()).toBe(upstreamText)
+  })
+
+  it("still moves a stream that fails before any output to the next seat", async () => {
+    const { app } = makeServer()
+    let failNext = true
+    upstream = () => {
+      if (!failNext) return plainLabelled(completedStream("gpt-5.6-sol"))
+      failNext = false
+      return plainLabelled(
+        sse("response.created", { response: { id: "r", output: [] } })
+        + sse("response.failed", { response: { id: "r", status: "failed", error: { code: "server_error" } } }),
+      )
+    }
+    const text = await (await post(app, codexBody("gpt-5.6-sol"))).text()
+    expect(text).toContain("response.completed")
+    expect(text).not.toContain("response.failed")
+    expect(new Set(calls.map(call => call.headers.get("chatgpt-account-id"))).size).toBe(2)
+  })
+
+  it("still has its summaries removed with Thinking Passthrough off", async () => {
+    updateChatGptFeatures({ thinkingPassthrough: false })
+    const { app } = makeServer()
+    upstream = () => plainLabelled(completedStream("gpt-5.6-sol"))
+    const text = await (await post(app, codexBody("gpt-5.6-sol"))).text()
+    expect(text).not.toContain("Weighing options")
+    expect(text).toContain("gAAAA-opaque")
+  })
+})
+
+it.each([
+  ["application/json", '{"status":"completed"}'],
+  ["application/problem+json", '{"title":"Unexpected intermediary reply"}'],
+  ["text/html", "<html><title>Temporarily unavailable</title></html>"],
+] as const)("preserves a non-SSE upstream reply labelled %s", async (contentType, body) => {
+  const { app } = makeServer()
+  upstream = () => new Response(body, { headers: { "content-type": contentType } })
+  const response = await post(app, codexBody("gpt-5.6-sol"))
+  expect(response.headers.get("content-type")).toBe(contentType)
+  expect(await response.text()).toBe(body)
+})
+
 describe("telemetry", () => {
   it("records provider tokens with cached and reasoning tokens counted once, and values them at the built-in OpenAI rate", async () => {
     const { app } = makeServer()
@@ -268,12 +328,15 @@ describe("Max Budget", () => {
     expect(telemetryStore.getRecent({ limit: 5 })[0]?.error).toBe("refused_by_admission")
   })
 
-  it("stops a stream whose output passes the budget and records it", async () => {
+  it.each([["text/event-stream"], ["text/plain; charset=UTF-8"]])("stops a stream labelled %s whose output passes the budget and records it", async contentType => {
     setPricingOverride("gpt-5.6-sol", { inputPerMTok: 0, outputPerMTok: 10, cacheReadPerMTok: 0, cacheWritePerMTok: 0 })
     updateChatGptFeatures({ maxBudgetUsd: 0.02 })
     const { app } = makeServer()
     const deltas = Array.from({ length: 20 }, () => sse("response.output_text.delta", { delta: "x".repeat(4000) })).join("")
-    upstream = () => streamResponse(sse("response.created", { response: { id: "resp_b", output: [] } }) + deltas + completedStream("gpt-5.6-sol"))
+    upstream = () => new Response(
+      sse("response.created", { response: { id: "resp_b", output: [] } }) + deltas + completedStream("gpt-5.6-sol"),
+      { headers: { "content-type": contentType } },
+    )
     const text = await (await post(app, codexBody("gpt-5.6-sol"))).text()
     expect(text).toContain("max_budget_exceeded")
     expect(text).not.toContain("response.completed")

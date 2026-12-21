@@ -32,6 +32,12 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   request. Bodies are adapted only where the Codex backend requires it; the
   response streams back byte for byte. A GPT model is never answered by Claude
   (`/v1/messages` returns 404 when ChatGPT is configured).
+- **Normalize the observed Responses stream label.** ChatGPT has sent
+  successful Responses streams with no media type or as `text/plain; charset=UTF-8`.
+  Label those bodies `text/event-stream` before inspecting them for seat failover,
+  reasoning-summary filtering or output budget enforcement. Other media
+  types, unsuccessful responses, and Images replies keep their existing
+  handling.
 - **Exactly one program refreshes a seat.** ChatGPT refresh tokens are
   single-use: exchanging one invalidates every other copy and breaks the account
   (`refresh_token_reused`). Hence:
@@ -49,6 +55,14 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
     (`MERIDIAN_CREDENTIALS_READONLY`) treat a stamp younger than the exchange
     timeout plus 5 s as in flight, so they may lag a lost sign-in by up to
     about 20 s, and a stamp dated in the future is not trusted (#1463).
+  - the renewal pass falls due 80% into a token's life, or at the seat's own
+    `seatRenewalHours` interval (6-240 hours) after the token's `iat`, never later than a
+    request would renew it; a token without `iat` is left to the request path.
+    Each exchange the provider saw is recorded on the seat's own store record
+    (`renewals`, newest 64), in the commit of its tokens or beside the stamp a
+    failure leaves; an attempt that never reached the provider records
+    nothing. The history is never a credential, so a malformed entry is
+    dropped on read rather than failing the store. Owner approval pending.
 - Seats are profiles with `type: "chatgpt"` and their own active pointer; they
   never live in Claude's profile config. All additions are absent unless
   ChatGPT is enabled, and existing fields keep their meaning
@@ -57,6 +71,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   imports them**.
 - Reuses only `session` durability primitives (durable file writes, process
   incarnation, recovery claims) — never session lineage or caches.
+- A fetch rejection stops dispatch without trying another seat or benching the seat whose fetch failed, and keeps the generic HTTP 502. Turn telemetry records `cancelled` when the request signal is aborted and `upstream_unreachable` otherwise; an exception name is not evidence of cancellation. The internal turn event and operational log record the fetch stage and only allowlisted exception names and codes (direct code, then one cause). Raw errors, messages, URLs and abort reasons are never included; unreadable metadata leaves only the stage. A response relabeling exception keeps its existing 502 path without fetch diagnostics.
 
 User-facing behavior: `docs/configuration.md` → *ChatGPT subscriptions*,
 *ChatGPT migration*, *Moving ChatGPT seats between instances*.

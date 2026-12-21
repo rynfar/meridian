@@ -21,13 +21,13 @@ export async function measureAdmissionHeartbeat(budgetMs: number, wait: () => Pr
   } finally { clearInterval(timer) }
 }
 
-export function assertAdmissionDeadline(sample: Pick<AdmissionHeartbeat, "elapsedMs" | "budgetMs">): void {
+export function assertAdmissionNotEarly(sample: Pick<AdmissionHeartbeat, "elapsedMs" | "budgetMs">): void {
   assert(sample.elapsedMs >= sample.budgetMs, `early expiry: ${sample.elapsedMs} < ${sample.budgetMs}`)
-  assert(sample.elapsedMs < sample.budgetMs + 50, `late expiry: ${sample.elapsedMs}`)
 }
 
 export function assertAdmissionHeartbeat(sample: AdmissionHeartbeat): void {
-  assertAdmissionDeadline(sample)
+  assertAdmissionNotEarly(sample)
+  assert(sample.elapsedMs < sample.budgetMs + 50, `late expiry: ${sample.elapsedMs}`)
   // The requested interval does not guarantee callback cadence. The existing
   // gap bound measures responsiveness; require a real callback as well.
   assert(sample.ticks.length > 0, "timer starved: no callbacks")

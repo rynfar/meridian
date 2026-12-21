@@ -32,6 +32,9 @@ import { parseRetryAfterMs } from "./retryAfter"
 import { createPlatformCredentialStore, refreshOAuthToken, type CredentialStore } from "./tokenRefresh"
 import { followedUsageSnapshot } from "./followUsage"
 import { bundledClaudeCodeVersion } from "./models"
+import { parseResetGrantMetadata, type OAuthBankedResetGrant, type OAuthBankedResets } from "./oauthResetGrants"
+
+export type { OAuthBankedResetGrant, OAuthBankedResets } from "./oauthResetGrants"
 
 // Policy for the query flag and User-Agent: profiles-routing.spec.md, "OAuth usage request identity".
 const OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
@@ -117,26 +120,6 @@ export interface OAuthExtraUsageInfo {
    * same names.
    */
   exponent: number
-}
-
-export interface OAuthBankedResetGrant {
-  id: string | null
-  resetsLeft: number
-  expiresAt: number | null
-  /** Epoch ms the grant becomes usable, or null when absent/unreadable. */
-  startsAt: number | null
-  /** Provider's flags; null when absent or not a boolean. */
-  paused: boolean | null
-  usableNow: boolean | null
-}
-
-export interface OAuthBankedResets {
-  eligible: boolean
-  /** Provider's reason the account is ineligible, or null when absent/unreadable. */
-  ineligibleReason: string | null
-  /** The grant the provider would redeem next; null unless it names a listed grant. */
-  nextGrantId: string | null
-  grants: OAuthBankedResetGrant[]
 }
 
 export interface OAuthUsageSnapshot {
@@ -271,11 +254,13 @@ const RATE_LIMIT_REFRESH_AFTER = 3
 // limit outlasts a new token, and each refresh rotates the refresh token, so
 // an unbounded retry would spend refresh grants for nothing.
 const RATE_LIMIT_REFRESH_WINDOW_MS = 60 * 60_000
+const RATE_LIMIT_BACKOFF_MAX_MS = 15 * 60_000
 
 /** Per-profile cache. Key = profileId (or DEFAULT_KEY for the unscoped default). */
 const cacheByProfile = new Map<string, OAuthUsageSnapshot>()
 const inflightByProfile = new Map<string, Promise<RawUsageResult>>()
 const rateLimitedUntilByProfile = new Map<string, number>()
+const rateLimitBackoffByProfile = new Map<string, number>()
 const failureByProfile = new Map<string, OAuthUsageFailure>()
 /** The current run of 429s: which token drew them (a hash, never the token)
  *  and how many in a row. */
@@ -343,13 +328,15 @@ function parseBankedResets(raw: unknown): OAuthBankedResets | null {
     if (typeof grant !== "object" || grant === null || !("resets_left" in grant)
       || typeof grant.resets_left !== "number" || !Number.isSafeInteger(grant.resets_left) || grant.resets_left < 0) continue
 
+    const id = "id" in grant && typeof grant.id === "string" ? grant.id : null
     grants.push({
-      id: "id" in grant && typeof grant.id === "string" ? grant.id : null,
+      id,
       resetsLeft: grant.resets_left,
       expiresAt: parseResetDate("ends_at" in grant ? grant.ends_at : null),
       startsAt: parseResetDate("starts_at" in grant ? grant.starts_at : null),
       paused: optionalBoolean(grant, "paused"),
       usableNow: optionalBoolean(grant, "usable_now"),
+      ...parseResetGrantMetadata(grant, id),
     })
   }
   const next: unknown = "next_grant_id" in raw ? raw.next_grant_id : null
@@ -544,7 +531,7 @@ export interface FetchOAuthUsageOpts {
   ttlMs?: number
   /** Max age of a last-good snapshot served on fetch failure (default 15 min). */
   staleMaxMs?: number
-  /** Minimum per-profile cooldown after HTTP 429 (default 60s). */
+  /** Initial/minimum per-profile cooldown after HTTP 429 (default 60s). */
   rateLimitBackoffMs?: number
   force?: boolean
   store?: CredentialStore
@@ -801,7 +788,7 @@ export async function fetchOAuthUsage(opts?: FetchOAuthUsageOpts): Promise<OAuth
  *  the fetch itself didn't report a reason. */
 function missingReason(cacheKey: string): OAuthUsageError {
   const until = rateLimitedUntilByProfile.get(cacheKey)
-  return until !== undefined && Date.now() < until ? "rate_limited" : "no_token"
+  return until !== undefined && Date.now() < until ? "rate_limited" : "upstream_error"
 }
 
 /**
@@ -819,10 +806,6 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
       failureByProfile.delete(cacheKey)
       return withProvenance(cacheKey, { snapshot, error: null })
     }
-    // The override returns a bare snapshot-or-null, so the reason has to come
-    // from the one piece of real state that outlives it: the 429 cooldown.
-    // Defaulting to "no_token" here would make the override contradict the
-    // cooldown the same process just recorded.
     const error = missingReason(cacheKey)
     recordFailure(cacheKey, error)
     return withProvenance(cacheKey, { snapshot: null, error })
@@ -830,11 +813,15 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
   return withProvenance(cacheKey, await fetchOAuthUsageImpl(opts))
 }
 
+function nonNegativeFiniteMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
 async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsageResult> {
   const ttl = opts?.ttlMs ?? Math.min(CACHE_TTL_MS_MAX, Math.max(CACHE_TTL_MS_DEFAULT, envIntValue("USAGE_CACHE_TTL_MS") ?? 0))
   const cacheKey = opts?.profileId ?? DEFAULT_KEY
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch
-  const staleMaxMs = opts?.staleMaxMs ?? STALE_MAX_MS_DEFAULT
+  const staleMaxMs = nonNegativeFiniteMs(opts?.staleMaxMs, STALE_MAX_MS_DEFAULT)
 
   // On transient failure, serve the last-good snapshot (bounded) instead of
   // null — a credential-read blip or upstream 5xx should not blank the
@@ -888,7 +875,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   }
 
   const store = opts?.store ?? createPlatformCredentialStore({ claudeConfigDir: opts?.claudeConfigDir })
-  const rateLimitBackoffMs = opts?.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS_DEFAULT
+  const rateLimitBackoffMs = nonNegativeFiniteMs(opts?.rateLimitBackoffMs, RATE_LIMIT_BACKOFF_MS_DEFAULT)
   const refresh = opts?.refreshImpl ?? refreshOAuthToken
 
   async function fetchAndCacheUsage(): Promise<RawUsageResult> {
@@ -932,18 +919,28 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result) {
         if (result.__status === 429) {
-          // Floor at the backoff, but cap at staleMaxMs: the cooldown suppresses
-          // every fetch, so one longer than the stale window would age the
-          // last-good snapshot out with nothing able to refresh it — staleOr
-          // starts returning null and the display blanks for the remainder.
-          // Capping means at most one retry per stale window, still far below
-          // the every-poll retries this backoff exists to stop.
-          // The cap never drops below the backoff floor, so a small staleMaxMs
-          // can't disarm the throttle this whole change exists to provide.
-          const retryAfterMs = Math.min(
-            Math.max(rateLimitBackoffMs, result.retryAfterMs ?? 0),
-            Math.max(staleMaxMs, rateLimitBackoffMs),
-          )
+          const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, rateLimitBackoffMs)
+          // Respect the configured stale window (still bounded below by the
+          // effective floor and above by the 15-minute hard cap) in both branches
+          // so retries cannot starve a refreshing snapshot beyond staleMaxMs.
+          const capMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(staleMaxMs, floorMs))
+          let retryAfterMs: number
+          if (result.retryAfterMs !== null && Number.isFinite(result.retryAfterMs) && result.retryAfterMs > 0) {
+            retryAfterMs = Math.min(capMs, Math.max(floorMs, result.retryAfterMs))
+          } else {
+            const previous = rateLimitBackoffByProfile.get(cacheKey)
+            const backoffMs = Math.min(
+              capMs,
+              Math.max(floorMs, previous === undefined ? floorMs : previous * 2),
+            )
+            rateLimitBackoffByProfile.set(cacheKey, backoffMs)
+            // Keep the nominal delay separate: jitter must not compound across
+            // attempts. Clamp +/-20% jitter to the configured floor and cap.
+            retryAfterMs = Math.min(
+              capMs,
+              Math.max(floorMs, Math.round(backoffMs * (0.8 + Math.random() * 0.4))),
+            )
+          }
           rateLimitedUntilByProfile.set(cacheKey, Date.now() + retryAfterMs)
         }
         claudeLog("oauth_usage.upstream_error", { profile: cacheKey, status: result.__status })
@@ -954,6 +951,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       }
 
       rateLimitedUntilByProfile.delete(cacheKey)
+      rateLimitBackoffByProfile.delete(cacheKey)
       failureByProfile.delete(cacheKey)
       const snapshot = buildSnapshot(result)
       cacheByProfile.set(cacheKey, snapshot)
@@ -990,6 +988,7 @@ export function clearOAuthUsageForProfile(profileId?: string | null): void {
   cacheByProfile.delete(key)
   inflightByProfile.delete(key)
   rateLimitedUntilByProfile.delete(key)
+  rateLimitBackoffByProfile.delete(key)
   failureByProfile.delete(key)
   rateLimitRunByProfile.delete(key)
   lastRateLimitRefreshAtByProfile.delete(key)
@@ -1000,6 +999,7 @@ export function resetOAuthUsageCache(): void {
   cacheByProfile.clear()
   inflightByProfile.clear()
   rateLimitedUntilByProfile.clear()
+  rateLimitBackoffByProfile.clear()
   failureByProfile.clear()
   rateLimitRunByProfile.clear()
   lastRateLimitRefreshAtByProfile.clear()

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { withBookkeepingWrite } from "../../proxy/session/bookkeeping/database"
+import type { NativeDatabase } from "../../proxy/session/bookkeeping/nativeDatabase"
 import type { TranscriptResource } from "../../proxy/session/bookkeeping/types"
 import { sqliteLifecycleTest } from "./bookkeeping-lifecycle-install"
 import type { BookkeepingInitializeOptions } from "../../proxy/session/bookkeeping/connection"
@@ -10,12 +11,13 @@ export type LifecycleCommitFault = "busy-before" | "ioerr-before" | "ioerr-after
 /** Engine seam, armed only after setup; read COMMITs never consume a write fault. */
 export function lifecycleCommitInjection() {
   let fault: LifecycleCommitFault | undefined, writesUntilFault = 1, writing = false, hits = 0
+  let predicate: ((db: NativeDatabase) => boolean) | undefined
   const executeTransaction: NonNullable<BookkeepingInitializeOptions["executeTransaction"]> = (db, sql) => {
     if (sql === "BEGIN IMMEDIATE") writing = true
     if (sql === "BEGIN") writing = false
-    if (sql === "COMMIT" && writing && fault && --writesUntilFault === 0) {
+    if (sql === "COMMIT" && writing && fault && (!predicate || predicate(db)) && --writesUntilFault === 0) {
       const point = fault
-      fault = undefined; writing = false; hits++
+      fault = undefined; predicate = undefined; writing = false; hits++
       if (point === "ioerr-after") db.exec(sql)
       throw Object.assign(new Error(`injected ${point}`), {
         code: point === "busy-before" ? "SQLITE_BUSY" : "SQLITE_IOERR",
@@ -26,7 +28,9 @@ export function lifecycleCommitInjection() {
   }
   return {
     executeTransaction,
-    arm(point: LifecycleCommitFault, writeOrdinal = 1) { fault = point; writesUntilFault = writeOrdinal },
+    arm(point: LifecycleCommitFault, writeOrdinal = 1, match?: (db: NativeDatabase) => boolean) {
+      fault = point; writesUntilFault = writeOrdinal; predicate = match
+    },
     get hits() { return hits },
   }
 }

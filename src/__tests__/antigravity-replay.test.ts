@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import Database from 'libsql'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -46,17 +47,43 @@ describe('Antigravity completed answer storage', () => {
     expect(new AgCompletedAnswers(state).get(request(), 'owner', 'saved')).toEqual(answer)
   })
   it('releases cleanly joined requests and never evicts unresolved guards for admission', () => {
-    const state = new AgState(join(directory(), 'state.sqlite')); cleanup.push(() => state.close())
-    const store = new AgCompletedAnswers(state)
-    const release = store.claim(request(), 'owner', 'clean')
-    release(); release()
-    store.claim(request(), 'owner', 'clean')()
-    expect(state.records('unfinished-requests')).toHaveLength(0)
-    for (let i = 0; i < 128; i++) new AgCompletedAnswers(state).claim(request(), 'owner', `pending-${i}`)
-    expect(() => new AgCompletedAnswers(state).claim(request(), 'owner', 'overflow')).toThrow('journal is full')
-    expect(() => new AgCompletedAnswers(state).claim(request(), 'owner', 'pending-0')).toThrow('outcome is uncertain')
-    for (const row of state.records('unfinished-requests')) state.put('unfinished-requests', row.id, row.scope, 'expired', Date.now() - 1, 128, 65536)
-    new AgCompletedAnswers(state).claim(request(), 'owner', 'after-expiry')()
+    const path = join(directory(), 'state.sqlite')
+    const state = new AgState(path); cleanup.push(() => state.close())
+    const body = request(), journal = 'unfinished-requests'
+    const now = 1_800_000_000_000
+    const clock = spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const store = new AgCompletedAnswers(state)
+      const release = store.claim(body, 'owner', 'clean')
+      release(); release()
+      store.claim(body, 'owner', 'clean')()
+      expect(state.records(journal)).toHaveLength(0)
+
+      store.claim(body, 'owner', 'pending-0')
+      const [pending] = state.records(journal)
+      if (!pending) throw new Error('Expected a durable guard for pending-0')
+      const fillerIds = Array.from({ length: 127 }, (_, index) => (index + 1).toString(16).padStart(64, '0'))
+      // Clone the production guard's stored fields without paying for a commit per fixture row.
+      const db = new Database(path)
+      try {
+        const insert = db.prepare(`INSERT INTO ag_state (kind, id, scope, json, bytes, expires)
+          SELECT kind, ?, scope, json, bytes, expires FROM ag_state WHERE kind = ? AND id = ?`)
+        db.transaction(() => {
+          for (const id of fillerIds) insert.run(id, journal, pending.id)
+        }).immediate()
+      } finally { db.close() }
+
+      const recovered = new AgCompletedAnswers(state)
+      const expires = now + 30 * 60_000
+      clock.mockReturnValue(expires - 1)
+      expect(() => recovered.claim(body, 'owner', 'overflow')).toThrow('journal is full')
+      expect(state.records(journal).map(row => row.id).sort()).toEqual([pending.id, ...fillerIds].sort())
+      expect(() => recovered.claim(body, 'owner', 'pending-0')).toThrow('outcome is uncertain')
+
+      clock.mockReturnValue(expires)
+      recovered.claim(body, 'owner', 'after-expiry')()
+      expect(state.records(journal)).toHaveLength(0)
+    } finally { clock.mockRestore() }
   })
 
   it('requires exact contract/history/tool choice and credential scope, but allows a transport change', () => {

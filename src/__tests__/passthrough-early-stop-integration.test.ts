@@ -140,7 +140,7 @@ installMcpToolsMock(() => ({
 
 const { createProxyServer } = await import("../proxy/server")
 const { clearSessionCache } = await import("../proxy/session/cache")
-const { evictSharedSession, lookupSharedSession, storeSharedSession, setSessionStoreDir } = await import("../proxy/sessionStore")
+const { evictSharedSession, lookupSharedSession, readSessionStoreSnapshot, storeSharedSession, setSessionStoreDir } = await import("../proxy/sessionStore")
 const { diagnosticLog, telemetryStore } = await import("../telemetry")
 
 function userDenyMessage(toolUseId: string) {
@@ -1392,19 +1392,21 @@ describe("Integration: passthrough early stop", () => {
   // system[text]); the generic helpers reject role=system and forced a fresh
   // replay. Oh My Pi (adapter pi) produces the same tail when it upgrades a
   // developer-origin note to a mid-conversation system turn, and OpenCode 2
-  // for an instruction update. The opt-in must resume and
-  // deliver the reminder as user text; Crush stands for every other adapter.
+  // for an instruction update. A keyed LiteLLM tool loop can send the same
+  // tail. Supported adapters resume and deliver the reminder as user text.
   const reminderCases = [false, true].flatMap(stream =>
-    ["claude-code", "pi", "opencode", "crush"].flatMap(adapter =>
+    ["claude-code", "pi", "opencode", "passthrough", "crush"].flatMap(adapter =>
       ["unchanged", "revised", "inserted"].flatMap(historyChange =>
         [false, true].map(image => ({ stream, adapter, historyChange, image })))))
   for (const { stream, adapter, historyChange, image } of reminderCases) {
-    it(`scopes trailing reminder checkpoint resume to Claude Code, pi and OpenCode (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
+    it(`scopes trailing reminder checkpoint resume to supported adapters (adapter=${adapter}, stream=${stream}, historyChange=${historyChange}, image=${image})`, async () => {
       const sessionId = `cc-delta-${adapter}-${stream}-${historyChange}-${image}-${TEST_RUN_ID}`
       const resultContent = image
         ? [{ type: "text", text: "hi" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "test-image" } }]
         : "hi"
-      const headers = { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
+      const headers: Record<string, string> = adapter === "passthrough"
+        ? { "user-agent": "litellm/1.108.0", "x-litellm-session-id": sessionId }
+        : { "x-meridian-agent": adapter, [adapter === "crush" ? "x-session-id" : "x-opencode-session"]: sessionId }
       const initialSystemText = "You are Claude Code, Anthropic's official CLI for Claude."
       const trailingSystemText = "<system-reminder>Total tokens: 4151</system-reminder>"
       const toolTurn = assistantMessage([
@@ -1519,7 +1521,280 @@ describe("Integration: passthrough early stop", () => {
         if (!row) await new Promise((resolve) => setTimeout(resolve, 10))
       }
       expect(row).toBeDefined()
+      expect(row!.adapter).toBe(adapter)
       expect(row!.isResume).toBe(true)
+    })
+  }
+
+  // NOTE: agent-specific (claude-code). On claude-fable-5-1, claude-cli 2.1.289
+  // appends a reminder to the trailing system turn that lives for that one
+  // request: the next request carries the turn without it. Hashed into the
+  // lineage, it made every tool round after the first replay the conversation
+  // (E2E.md, "Claude Code system turns across tool rounds"). The shapes are
+  // the captured ones.
+  for (const stream of [false, true]) {
+    it(`resumes the tool round after a system turn that carried a one-request reminder (stream=${stream})`, async () => {
+      const sessionId = `cc-one-request-reminder-${stream}-${TEST_RUN_ID}`
+      const headers = { "x-meridian-agent": "claude-code", "x-opencode-session": sessionId }
+      const environment = "# Environment\nYou have been invoked in the following environment: ..."
+      const batching = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
+      const tokensLeft = (count: number) => `<total_tokens>${count} tokens left</total_tokens>`
+      const trailing = (count: number) => ({ role: "system", content: [
+        { type: "text", text: tokensLeft(count), cache_control: { type: "ephemeral" } },
+        { type: "text", text: batching },
+      ] })
+      const call = (id: string) => ({ type: "tool_use", id, name: "read", input: { file_path: id } })
+      const toolTurnScript = (id: string, turn: ReturnType<typeof assistantMessage>) => [
+        messageStart(`msg_${id}`),
+        toolUseBlockStart(0, "read", id),
+        inputJsonDelta(0, JSON.stringify({ file_path: id })),
+        blockStop(0),
+        messageDelta("tool_use"),
+        turn,
+        userDenyMessage(id),
+        assistantMessage([{ type: "text", text: "ONE_REQUEST_REMINDER_DIGEST" }]),
+      ]
+      const checkpointAt = async (uuid: string) => {
+        let stored: any
+        for (let i = 0; i < 500 && stored?.passthroughToolCallAssistantUuid !== uuid; i++) {
+          stored = lookupSharedSession(sessionId)
+          if (stored?.passthroughToolCallAssistantUuid !== uuid) await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        expect(stored?.passthroughToolCallAssistantUuid).toBe(uuid)
+      }
+      const request = (messages: unknown[]) => postClaudeCode(app, {
+        model: "claude-fable-5-1", max_tokens: 400, stream, tools: [READ_TOOL], messages,
+      }, sessionId, headers)
+
+      // Round one: the first user turn and the environment as a system turn.
+      const firstTurn = assistantMessage([call("cc-orr-tu1")])
+      mockMessages = toolTurnScript("cc-orr-tu1", firstTurn)
+      const first = await request([
+        { role: "user", content: "read the fixtures" },
+        { role: "system", content: [{ type: "text", text: environment, cache_control: { type: "ephemeral" } }] },
+      ])
+      expect(first.status).toBe(200)
+      await first.text()
+      await checkpointAt(firstTurn.uuid)
+
+      // Round two: its results, and a system turn ending in the reminder.
+      const roundOne = [
+        { role: "user", content: "read the fixtures" },
+        { role: "system", content: environment },
+        { role: "assistant", content: [call("cc-orr-tu1")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "cc-orr-tu1", content: "one" }] },
+      ]
+      const secondTurn = assistantMessage([call("cc-orr-tu2")])
+      mockMessages = toolTurnScript("cc-orr-tu2", secondTurn)
+      const second = await request([...roundOne, trailing(14994880)])
+      expect(second.status).toBe(200)
+      await second.text()
+      await checkpointAt(secondTurn.uuid)
+      expect(capturedQueryParamsAll[1].options.resumeSessionAt).toBe(firstTurn.uuid)
+
+      // Round three: round two's system turn has come back without the
+      // reminder, as a plain string, and a new one trails the new results.
+      mockMessages = [
+        messageStart("msg_cc_orr_3"),
+        textBlockStart(0),
+        textDelta(0, "both fixtures read"),
+        blockStop(0),
+        messageDelta("end_turn"),
+        messageStop(),
+        assistantMessage([{ type: "text", text: "both fixtures read" }]),
+      ]
+      const third = await request([...roundOne,
+        { role: "system", content: tokensLeft(14994880) },
+        { role: "assistant", content: [call("cc-orr-tu2")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "cc-orr-tu2", content: "two" }] },
+        trailing(14989880),
+      ])
+      expect(third.status).toBe(200)
+      const thirdBody = await third.text()
+      expect(thirdBody).toContain("both fixtures read")
+      expect(thirdBody).not.toContain("conversation_history")
+
+      const resumed = capturedQueryParamsAll[2]
+      expect(resumed.options.resume).toBe(capturedQueryParamsAll[1].options.sessionId)
+      expect(resumed.options.resumeSessionAt).toBe(secondTurn.uuid)
+      // The SDK is handed round two's result and this request's own system
+      // turn as user text, reminder included: it is dropped from the lineage,
+      // not from what the model reads.
+      expect(typeof resumed.prompt).not.toBe("string")
+      const promptMessages: any[] = []
+      for await (const message of resumed.prompt) promptMessages.push(message)
+      expect(promptMessages).toHaveLength(1)
+      expect(promptMessages[0].message.content).toEqual([
+        { type: "tool_result", tool_use_id: "cc-orr-tu2", content: "two" },
+        { type: "text", text: tokensLeft(14989880) },
+        { type: "text", text: batching },
+      ])
+    })
+  }
+
+  for (const stream of [false, true]) {
+    for (const revised of [false, true]) {
+      for (const reminder of [false, true]) {
+        it(`preserves durable system tails after cache breakpoints (stream=${stream}, revised=${revised}, reminder=${reminder})`, async () => {
+          const sessionId = `cc-durable-tail-${stream}-${revised}-${reminder}-${TEST_RUN_ID}`
+          const batching = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
+          const prefix = { type: "text", text: "Stable prefix.", cache_control: { type: "ephemeral" } }
+          const durable = (text: string) => ({ role: "system", content: [prefix, { type: "text", text },
+            ...(reminder ? [{ type: "text", text: batching }] : [])] })
+          const call = { type: "tool_use", id: "cc-tail-tu", name: "read", input: { file_path: "fixture.txt" } }
+          const firstTurn = assistantMessage([call])
+          const request = (messages: unknown[]) => postClaudeCode(app, {
+            model: "claude-fable-5-1", max_tokens: 400, stream, tools: [READ_TOOL], messages,
+          }, sessionId, { "x-meridian-agent": "claude-code", "x-opencode-session": sessionId })
+          mockMessages = [messageStart("msg_cc_tail"), toolUseBlockStart(0, "read", call.id),
+            inputJsonDelta(0, JSON.stringify(call.input)), blockStop(0), messageDelta("tool_use"),
+            firstTurn, userDenyMessage(call.id), assistantMessage([{ type: "text", text: "TAIL_DIGEST" }])]
+          const first = await request([{ role: "user", content: "read the fixture" }, durable("Durable A.")])
+          expect(first.status).toBe(200)
+          await first.text()
+          for (let i = 0; i < 500 && lookupSharedSession(sessionId)?.passthroughToolCallAssistantUuid !== firstTurn.uuid; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+          }
+          expect(lookupSharedSession(sessionId)?.passthroughToolCallAssistantUuid).toBe(firstTurn.uuid)
+
+          mockMessages = [messageStart("msg_cc_tail_answer"), textBlockStart(0), textDelta(0, "fixture read"),
+            blockStop(0), messageDelta("end_turn"), messageStop(), assistantMessage([{ type: "text", text: "fixture read" }])]
+          const durableText = revised ? "Durable B." : "Durable A."
+          const requestId = `cc-durable-tail-request-${stream}-${revised}-${reminder}-${TEST_RUN_ID}`
+          const second = await postClaudeCode(app, {
+            model: "claude-fable-5-1", max_tokens: 400, stream, tools: [READ_TOOL], messages: [
+              { role: "user", content: "read the fixture" }, durable(durableText),
+              { role: "assistant", content: [call] },
+              { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "fixture value" }] },
+            ],
+          }, sessionId, { "x-meridian-agent": "claude-code", "x-opencode-session": sessionId, "x-request-id": requestId })
+          expect(second.status).toBe(200)
+          expect(await second.text()).toContain("fixture read")
+          const query = capturedQueryParamsAll[1]
+          if (revised) {
+            expect(query.options.resume).toBeUndefined()
+            expect(query.options.resumeSessionAt).toBeUndefined()
+            expect(typeof query.prompt).toBe("string")
+            expect(query.prompt).toContain("<conversation_history>")
+            expect(query.prompt).toContain("Durable B.")
+            expect(query.prompt).not.toContain("Durable A.")
+          } else {
+            expect(query.options.resume).toBe(capturedQueryParamsAll[0].options.sessionId)
+            expect(query.options.resumeSessionAt).toBe(firstTurn.uuid)
+            const promptMessages = []
+            for await (const message of query.prompt) promptMessages.push(message)
+            expect(promptMessages).toHaveLength(1)
+            expect(promptMessages[0].message.content).toEqual([
+              { type: "tool_result", tool_use_id: call.id, content: "fixture value" },
+            ])
+          }
+          let row = telemetryStore.getRecent({ limit: 200 }).find(message => message.requestId === requestId)
+          for (let i = 0; i < 500 && !row; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            row = telemetryStore.getRecent({ limit: 200 }).find(message => message.requestId === requestId)
+          }
+          expect(row).toMatchObject(revised
+            ? { lineageType: "new", isResume: false }
+            : { lineageType: "continuation", isResume: true })
+          if (revised) expect(diagnosticLog.getRecent({ limit: 200 }).some(entry =>
+            entry.message.includes(requestId) && entry.message.includes("diverged=modified-history"))).toBe(true)
+        })
+      }
+    }
+  }
+
+  // NOTE: agent-specific (claude-code). claude-cli 2.1.294 on claude-fable-5-1
+  // also ends a tool-result request with a system turn holding the reminder
+  // alone, which the next request carries no trace of: the reply sits where
+  // that turn was. Stored, every later round replayed `modified-history` (live
+  // 2026-10-07/08: 187 subagent rounds, about 226K cache writes each against
+  // 21K for a resumed round).
+  for (const stream of [false, true]) {
+    it(`resumes the tool round after a reminder-only system turn (stream=${stream})`, async () => {
+      const sessionId = `cc-reminder-only-${stream}-${TEST_RUN_ID}`
+      const headers = { "x-meridian-agent": "claude-code", "x-opencode-session": sessionId }
+      const batching = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
+      const reminderOnly = { role: "system", content: [{ type: "text", text: batching }] }
+      const call = (id: string) => ({ type: "tool_use", id, name: "read", input: { file_path: id } })
+      const toolTurnScript = (id: string, turn: ReturnType<typeof assistantMessage>) => [
+        messageStart(`msg_${id}`),
+        toolUseBlockStart(0, "read", id),
+        inputJsonDelta(0, JSON.stringify({ file_path: id })),
+        blockStop(0),
+        messageDelta("tool_use"),
+        turn,
+        userDenyMessage(id),
+        assistantMessage([{ type: "text", text: "REMINDER_ONLY_DIGEST" }]),
+      ]
+      const checkpointAt = async (uuid: string) => {
+        let stored: any
+        for (let i = 0; i < 500 && stored?.passthroughToolCallAssistantUuid !== uuid; i++) {
+          stored = lookupSharedSession(sessionId)
+          if (stored?.passthroughToolCallAssistantUuid !== uuid) await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        expect(stored?.passthroughToolCallAssistantUuid).toBe(uuid)
+        return stored
+      }
+      const request = (messages: unknown[]) => postClaudeCode(app, {
+        model: "claude-fable-5-1", max_tokens: 400, stream, tools: [READ_TOOL], messages,
+      }, sessionId, headers)
+
+      const firstTurn = assistantMessage([call("cc-ro-tu1")])
+      mockMessages = toolTurnScript("cc-ro-tu1", firstTurn)
+      const first = await request([{ role: "user", content: "read the fixtures" }])
+      expect(first.status).toBe(200)
+      await first.text()
+      await checkpointAt(firstTurn.uuid)
+
+      // Round two: its results, then a system turn holding only the reminder.
+      const roundOne = [
+        { role: "user", content: "read the fixtures" },
+        { role: "assistant", content: [call("cc-ro-tu1")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "cc-ro-tu1", content: "one" }] },
+      ]
+      const secondTurn = assistantMessage([call("cc-ro-tu2")])
+      mockMessages = toolTurnScript("cc-ro-tu2", secondTurn)
+      const second = await request([...roundOne, reminderOnly])
+      expect(second.status).toBe(200)
+      await second.text()
+      const afterSecond = await checkpointAt(secondTurn.uuid)
+      // The reply's SDK message is recorded where the next request puts it:
+      // after round one, not after the reminder that request will not carry.
+      expect(afterSecond.messageCount).toBe(roundOne.length)
+      expect(afterSecond.sdkMessageUuids?.[roundOne.length]).toBe(secondTurn.uuid)
+
+      // Round three: no trace of round two's system turn; a new one trails.
+      mockMessages = [
+        messageStart("msg_cc_ro_3"),
+        textBlockStart(0),
+        textDelta(0, "both fixtures read"),
+        blockStop(0),
+        messageDelta("end_turn"),
+        messageStop(),
+        assistantMessage([{ type: "text", text: "both fixtures read" }]),
+      ]
+      const third = await request([...roundOne,
+        { role: "assistant", content: [call("cc-ro-tu2")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "cc-ro-tu2", content: "two" }] },
+        reminderOnly,
+      ])
+      expect(third.status).toBe(200)
+      const thirdBody = await third.text()
+      expect(thirdBody).toContain("both fixtures read")
+
+      const resumed = capturedQueryParamsAll[2]
+      expect(resumed.options.resume).toBe(capturedQueryParamsAll[1].options.sessionId)
+      expect(resumed.options.resumeSessionAt).toBe(secondTurn.uuid)
+      // The model still reads this request's reminder: it is left out of the
+      // lineage, not out of what the SDK is handed.
+      expect(typeof resumed.prompt).not.toBe("string")
+      const promptMessages: any[] = []
+      for await (const message of resumed.prompt) promptMessages.push(message)
+      expect(promptMessages).toHaveLength(1)
+      expect(promptMessages[0].message.content).toEqual([
+        { type: "tool_result", tool_use_id: "cc-ro-tu2", content: "two" },
+        { type: "text", text: batching },
+      ])
     })
   }
 
@@ -3622,6 +3897,803 @@ describe("Integration: passthrough early stop", () => {
     expect(capturedQueryParamsAll[5]?.options.allowedTools).not.toContain("mcp__oc__read")
   })
 
+  for (const earlyStopEnabled of [false, true]) for (const missingUuid of ["none", "first", "later", "both"]) {
+    it(`JSON turn identity hides a new digest call (${JSON.stringify({ earlyStopEnabled, missingUuid })})`, async () => {
+      if (!earlyStopEnabled) process.env.MERIDIAN_PASSTHROUGH_EARLY_STOP = "0"
+      const sessionKey = `json-turn-identity-${earlyStopEnabled}-${missingUuid}-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionKey)
+      const headers = { "x-meridian-agent": "pi", "user-agent": "pi/1.4.0", "x-session-affinity": sessionKey }
+      const calls = [0, 1].map(index => ({ type: "tool_use", id: `turn1-${index}`, name: "read",
+        input: { file_path: `/file-${index}` } }))
+      const fragments = calls.map((call, index) => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_visible_tools"
+        return { ...fragment, ...((missingUuid === "both" || missingUuid === (index === 0 ? "first" : "later")) ? { uuid: undefined } : {}), test_skip_pre_tool_hook: true }
+      })
+      const hidden = assistantMessage([
+        { type: "text", text: "TURN2_PRIVATE_TEXT" },
+        { type: "thinking", thinking: "TURN2_PRIVATE_THINKING", signature: "hidden-signature" },
+        { type: "tool_use", id: "turn2-new-call", name: "read", input: { file_path: "/hidden" } },
+      ])
+      hidden.message.id = "msg_hidden_retry"
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+      // Bare-name refusals bypass the hook/held-deny release. All results arrive
+      // before the first turn's wire boundary; no assistant/user follows it
+      // until the hidden model turn is already generating.
+      mockMessages = [messageStart("msg_visible_tools"),
+        ...calls.flatMap((call, index) => [toolUseBlockStart(index, call.name, call.id),
+          inputJsonDelta(index, JSON.stringify(call.input)), fragments[index]!, blockStop(index)]),
+        ...calls.map(call => unavailableToolMessage(call.id, call.name)),
+        messageDelta("tool_use"), messageStop(), messageStart("msg_hidden_retry"),
+        { ...hidden, test_skip_pre_tool_hook: true },
+        messageDelta("end_turn"), messageStop(), { type: "result", subtype: "success", is_error: false },
+      ]
+      const messages = [{ role: "user", content: "read both files" }]
+      const response = await post(app, { model: "opus[1m]", max_tokens: 400, stream: false, tools, messages }, "unused", headers)
+      const body = await response.json()
+      expect(response.status).toBe(200)
+      expect(body.content).toEqual(calls)
+      expect(body.stop_reason).toBe("tool_use")
+      expect(JSON.stringify(body)).not.toContain("TURN2_PRIVATE")
+      expect(JSON.stringify(body)).not.toContain("turn2-new-call")
+      expect(capturedQueryParamsAll[0].options.maxTurns).toBeGreaterThan(1)
+      expect(yieldedCount).toBe(mockMessages.length)
+    })
+  }
+
+  for (const missingId of ["first", "later", "both", "empty", "different"]) {
+    it(`JSON turn identity fails closed for unproven fragment membership (${missingId})`, async () => {
+      const first = assistantMessage([{ type: "tool_use", id: "visible", name: "read", input: { file_path: "/visible" } }])
+      const later = assistantMessage([
+        { type: "text", text: "UNPROVEN_TEXT" },
+        { type: "thinking", thinking: "UNPROVEN_THOUGHT", signature: "unproven" },
+        { type: "tool_use", id: "unproven", name: "read", input: { file_path: "/unproven" } },
+      ])
+      first.message.id = "msg_tools"
+      later.message.id = "msg_tools"
+      // Omit IDs at runtime without weakening the SDK's declared message type.
+      const firstMessage = { ...first.message, ...(["first", "both"].includes(missingId) ? { id: undefined } : {}) }
+      const laterMessage = { ...later.message, id: missingId === "different" ? "msg_other"
+        : missingId === "empty" ? "" : ["later", "both"].includes(missingId) ? undefined : "msg_tools" }
+      mockMessages = [
+        { ...first, message: firstMessage, test_skip_pre_tool_hook: true },
+        { ...later, message: laterMessage, test_skip_pre_tool_hook: true },
+        { type: "result", subtype: "success", is_error: false },
+      ]
+      const response = await post(app, { model: "opus[1m]", max_tokens: 400, stream: false,
+        tools: [READ_TOOL], messages: [{ role: "user", content: "read visible file" }],
+      })
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      expect(body.content).toEqual(first.message.content)
+      expect(body.stop_reason).toBe("tool_use")
+      expect(JSON.stringify(body)).not.toContain("UNPROVEN")
+    })
+  }
+
+  for (const missingUuid of ["none", "first", "later", "both"]) {
+    it(`JSON same-response UUID follows the final fragment after settlement (${missingUuid})`, async () => {
+      const sessionKey = `json-fragment-uuid-${missingUuid}-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionKey)
+      const headers = { "x-meridian-agent": "pi", "user-agent": "pi/1.4.0", "x-session-affinity": sessionKey }
+      const calls = [0, 1].map(index => ({ type: "tool_use", id: `uuid-call-${index}`, name: "read",
+        input: { file_path: `/file-${index}` } }))
+      const fragments = calls.map((call, index) => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_uuid_fragments"
+        return { ...fragment,
+          ...((missingUuid === "both" || missingUuid === (index === 0 ? "first" : "later")) ? { uuid: undefined } : {}),
+          test_skip_pre_tool_hook: true }
+      })
+      const hidden = assistantMessage([{ type: "text", text: "PRIVATE_UUID_DIGEST" }])
+      // No partial events: settlement may precede the final assistant fragment.
+      mockMessages = [fragments[0]!, userDenyMessage(calls[0]!.id), fragments[1]!,
+        userDenyMessage(calls[1]!.id), hidden,
+        { type: "result", subtype: "success", is_error: false }]
+      const response = await post(app, { model: "opus[1m]", max_tokens: 400, stream: false,
+        tools: [READ_TOOL], messages: [{ role: "user", content: "read both files" }],
+      }, "unused", headers)
+      expect(response.status).toBe(200)
+      expect((await response.json()).content).toEqual(calls)
+      const stored = lookupSharedSession(sessionKey)
+      if (missingUuid === "both") {
+        expect(stored).toBeUndefined()
+      } else {
+        expect(stored).toBeDefined()
+        expect(stored?.sdkMessageUuids?.at(-1)).toBe(fragments[1]!.uuid ?? null)
+        expect(stored?.sdkMessageUuids).not.toContain(hidden.uuid)
+      }
+    })
+  }
+
+  it("JSON structured-output retry records the successful internal attempt UUID", async () => {
+    const sessionKey = `json-structured-retry-${TEST_RUN_ID}`
+    usedSessionKeys.add(sessionKey)
+    const headers = { "x-meridian-agent": "pi", "user-agent": "pi/1.4.0", "x-session-affinity": sessionKey }
+    const rejectedUuid = "11111111-1111-4111-8111-111111111111"
+    const acceptedUuid = "22222222-2222-4222-8222-222222222222"
+    const rejected = assistantMessage([
+      { type: "tool_use", id: "structured-rejected", name: "StructuredOutput", input: { answer: 1 } },
+    ])
+    rejected.message.id = "msg_A"
+    rejected.uuid = rejectedUuid
+    const accepted = assistantMessage([
+      { type: "tool_use", id: "structured-accepted", name: "StructuredOutput", input: { answer: "ok" } },
+    ])
+    accepted.message.id = "msg_B"
+    accepted.uuid = acceptedUuid
+    const schema = {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+      additionalProperties: false,
+    }
+    mockMessages = [
+      { ...rejected, test_skip_pre_tool_hook: true },
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "structured-rejected",
+            content: "Output does not match the required schema", is_error: true }],
+        },
+        parent_tool_use_id: null,
+        uuid: crypto.randomUUID(),
+        session_id: "test-session",
+      },
+      { ...accepted, test_skip_pre_tool_hook: true },
+      { type: "result", subtype: "success", is_error: false, structured_output: { answer: "ok" } },
+    ]
+    const response = await post(app, {
+      model: "opus[1m]", max_tokens: 400, stream: false,
+      messages: [{ role: "user", content: "Return an answer." }],
+      output_config: { format: { type: "json_schema", schema } },
+    }, "unused", headers)
+    const body = await response.json()
+    expect(response.status).toBe(200)
+    expect(body.content).toEqual([{ type: "text", text: '{"answer":"ok"}' }])
+    expect(body.stop_reason).toBe("end_turn")
+    expect(JSON.stringify(body)).not.toContain("structured-rejected")
+    expect(JSON.stringify(body)).not.toContain("structured-accepted")
+    const stored = lookupSharedSession(sessionKey)
+    expect(stored?.sdkMessageUuids?.at(-1)).toBe(acceptedUuid)
+    expect(stored?.sdkMessageUuids).not.toContain(rejectedUuid)
+  })
+
+  for (const stream of [false, true]) for (const count of [2, 3]) for (const lateMetadata of [false, true]) {
+    it(`fragmented refused batch forwards every call (${JSON.stringify({ stream, count, lateMetadata })})`, async () => {
+      const sessionKey = `fragmented-refused-${stream}-${count}-${lateMetadata}-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionKey)
+      const headers = { "x-meridian-agent": "pi", "user-agent": "pi/1.4.0", "x-session-affinity": sessionKey }
+      const calls = Array.from({ length: count }, (_, index) => ({
+        type: "tool_use", id: `refused-${index}`, name: "read", input: { file_path: `/file-${index}` },
+      }))
+      const fragments = calls.map(call => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_fragmented_refused"
+        return { ...fragment, test_skip_pre_tool_hook: true }
+      })
+      const digest = assistantMessage([{ type: "text", text: "hidden digest" }])
+      digest.message.id = "msg_hidden_digest"
+      const refusals = calls.map(call => unavailableToolMessage(call.id, call.name))
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+      mockMessages = [
+        messageStart("msg_fragmented_refused"),
+        ...calls.flatMap((call, index) => [
+          toolUseBlockStart(index, call.name, call.id), inputJsonDelta(index, JSON.stringify(call.input)),
+          ...(lateMetadata ? [] : [fragments[index]!]), blockStop(index),
+        ]),
+        messageDelta("tool_use"), messageStop(),
+        ...(lateMetadata ? [fragments[0]!, ...refusals, ...fragments.slice(1)] : refusals),
+        messageStart("msg_hidden_digest"), textBlockStart(0), textDelta(0, "hidden digest"), blockStop(0),
+        messageDelta("end_turn"), messageStop(), digest,
+        { type: "result", subtype: "success", is_error: false },
+      ]
+      const messages = [{ role: "user", content: "read every file" }]
+      const response = await post(app, {
+        model: "opus[1m]", max_tokens: 400, stream, tools, messages,
+      }, "unused", headers)
+      const body = await response.text()
+      expect(response.status).toBe(200)
+      expect(body).not.toContain("hidden digest")
+      expect(body).not.toContain("event: error")
+      let delivered: unknown[]
+      if (stream) {
+        const events = parseSSE(body).map(row => ({ ...row, data: row.data as {
+          index?: number
+          content_block?: Record<string, unknown>
+          delta?: { type?: string; partial_json?: string; stop_reason?: string }
+        } }))
+        delivered = events.filter(row => row.event === "content_block_start").map(row => ({
+          ...row.data.content_block,
+          input: JSON.parse(events.filter(delta => delta.event === "content_block_delta" &&
+            delta.data.index === row.data.index && delta.data.delta?.type === "input_json_delta")
+            .map(delta => delta.data.delta?.partial_json).join("")),
+        }))
+        expect(events.find(row => row.event === "message_delta")?.data.delta?.stop_reason).toBe("tool_use")
+      } else {
+        const json = JSON.parse(body)
+        delivered = json.content
+        expect(json.stop_reason).toBe("tool_use")
+      }
+      expect(delivered).toEqual(calls)
+      expect(capturedQueryParamsAll[0].options.maxTurns).toBe(4)
+      expect(yieldedCount).toBe(mockMessages.length)
+    })
+  }
+
+  for (const scenario of [
+    {
+      name: "first-captured-second-refused",
+      hookIndex: 0,
+      toolChoice: { type: "tool", name: "read" },
+      expectNormalizedFirstInput: true,
+    },
+    {
+      name: "both-refused",
+      hookIndex: -1,
+      toolChoice: { type: "tool", name: "read", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+    {
+      name: "first-refused-second-captured",
+      hookIndex: 1,
+      toolChoice: { type: "auto", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+  ] as const) {
+    it(`JSON forceSingleToolUse caps CLI-refused parallel overflow and replays cleanly (${scenario.name})`, async () => {
+      const sessionKey = `json-forced-single-refused-${scenario.name}-${TEST_RUN_ID}`
+      const requestId = `req-${sessionKey}`
+      usedSessionKeys.add(sessionKey)
+      telemetryStore.clear()
+      const dropReasons: Array<Record<string, unknown> | undefined> = []
+      mockLogObserver = (event, fields) => {
+        if (event === "passthrough.extra_tool_use_dropped") dropReasons.push(fields)
+      }
+      const headers = {
+        "x-meridian-agent": "pi",
+        "user-agent": "pi/1.4.0",
+        "x-session-affinity": sessionKey,
+        "x-request-id": requestId,
+      }
+      const calls = [
+        {
+          type: "tool_use",
+          id: `forced-single-${scenario.name}-0`,
+          name: "read",
+          input: scenario.expectNormalizedFirstInput
+            ? { filePath: "/file-0" }
+            : { file_path: "/file-0" },
+        },
+        {
+          type: "tool_use",
+          id: `forced-single-${scenario.name}-1`,
+          name: "read",
+          input: { file_path: "/file-1" },
+        },
+      ]
+      const expectedFirstCall = {
+        type: "tool_use",
+        id: calls[0]!.id,
+        name: "read",
+        input: { file_path: "/file-0" },
+      }
+      const fragments = calls.map(call => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_forced_single_refused"
+        return { ...fragment, test_skip_pre_tool_hook: true }
+      })
+      const digest = assistantMessage([{ type: "text", text: "HIDDEN_FORCED_SINGLE_DIGEST" }])
+      digest.message.id = "msg_hidden_forced_single_digest"
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+      const hookedCall = scenario.hookIndex >= 0 ? calls[scenario.hookIndex] : undefined
+      mockMessages = [
+        messageStart("msg_forced_single_refused"),
+        ...calls.flatMap((call, index) => [
+          toolUseBlockStart(index, call.name, call.id),
+          inputJsonDelta(index, JSON.stringify(call.input)),
+          fragments[index]!,
+          blockStop(index),
+        ]),
+        messageDelta("tool_use"),
+        messageStop(),
+        ...(hookedCall
+          ? [
+              {
+                type: "test_pre_tool_hook",
+                tool_name: hookedCall.name,
+                tool_use_id: hookedCall.id,
+                tool_input: hookedCall.input,
+              },
+              userDenyMessage(hookedCall.id),
+            ]
+          : []),
+        ...calls
+          .filter((_, index) => index !== scenario.hookIndex)
+          .map(call => unavailableToolMessage(call.id, call.name)),
+        messageStart("msg_hidden_forced_single_digest"),
+        textBlockStart(0),
+        textDelta(0, "HIDDEN_FORCED_SINGLE_DIGEST"),
+        blockStop(0),
+        messageDelta("end_turn"),
+        messageStop(),
+        digest,
+        { type: "result", subtype: "success", is_error: false },
+      ]
+
+      const firstMessages = [{ role: "user", content: "read only the first file" }]
+      const firstResponse = await post(app, {
+        model: "opus[1m]",
+        max_tokens: 400,
+        stream: false,
+        tools,
+        tool_choice: scenario.toolChoice,
+        messages: firstMessages,
+      }, "unused", headers)
+      const firstBody = await firstResponse.json() as {
+        content: unknown[]
+        stop_reason: string
+      }
+      expect(firstResponse.status).toBe(200)
+      expect(firstBody.stop_reason).toBe("tool_use")
+      expect(firstBody.content).toEqual([expectedFirstCall])
+      expect(JSON.stringify(firstBody)).not.toContain(calls[1]!.id)
+      expect(JSON.stringify(firstBody)).not.toContain("HIDDEN_FORCED_SINGLE_DIGEST")
+      expect(dropReasons).toEqual([{ name: "read", reason: "forced_single" }])
+      // Diverging SDK transcript contains both calls, so it must not be stored for resume.
+      expect(lookupSharedSession(sessionKey)).toBeUndefined()
+      const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+      expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+
+      // Follow-up turn returns only the kept call's result and replays cleanly.
+      mockMessages = [
+        assistantMessage([{ type: "text", text: "handled single result" }]),
+        { type: "result", subtype: "success", is_error: false },
+      ]
+      const secondResponse = await post(app, {
+        model: "opus[1m]",
+        max_tokens: 400,
+        stream: false,
+        tools,
+        messages: [
+          ...firstMessages,
+          { role: "assistant", content: [expectedFirstCall] },
+          {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: expectedFirstCall.id, content: "SINGLE_RESULT_OK" }],
+          },
+        ],
+      }, "unused", headers)
+      const secondBody = await secondResponse.json() as { content: unknown[]; stop_reason: string }
+      expect(secondResponse.status).toBe(200)
+      expect(secondBody.stop_reason).toBe("end_turn")
+      expect(secondBody.content).toContainEqual({ type: "text", text: "handled single result" })
+      expect(capturedQueryParamsAll[1]?.options.resume).toBeUndefined()
+      expect(capturedQueryParamsAll[1]?.options.resumeSessionAt).toBeUndefined()
+      const replayPrompt = String(capturedQueryParamsAll[1]?.prompt ?? "")
+      expect(replayPrompt).toContain(expectedFirstCall.id)
+      expect(replayPrompt).toContain("SINGLE_RESULT_OK")
+      expect(replayPrompt).not.toContain(calls[1]!.id)
+    })
+  }
+
+  for (const scenario of [
+    {
+      name: "first-captured-omitted-second-refused",
+      hookIndex: 0,
+      omitFragmentIndex: 0,
+      withStreamEvents: true,
+      earlyStopOff: false,
+      toolChoice: { type: "tool", name: "read" },
+      expectNormalizedFirstInput: true,
+    },
+    {
+      name: "first-refused-second-captured-omitted",
+      hookIndex: 1,
+      omitFragmentIndex: 1,
+      withStreamEvents: true,
+      earlyStopOff: false,
+      toolChoice: { type: "auto", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+    {
+      name: "first-captured-omitted-second-refused-no-stream-events",
+      hookIndex: 0,
+      omitFragmentIndex: 0,
+      withStreamEvents: false,
+      earlyStopOff: true,
+      toolChoice: { type: "tool", name: "read" },
+      expectNormalizedFirstInput: true,
+    },
+    {
+      name: "first-refused-second-captured-omitted-no-stream-events",
+      hookIndex: 1,
+      omitFragmentIndex: 1,
+      withStreamEvents: false,
+      earlyStopOff: true,
+      toolChoice: { type: "auto", disable_parallel_tool_use: true },
+      expectNormalizedFirstInput: false,
+    },
+  ] as const) {
+    it(`JSON forceSingleToolUse preserves causal order when a captured call is omitted from assistant content (${scenario.name})`, async () => {
+      if (scenario.earlyStopOff) process.env.MERIDIAN_PASSTHROUGH_EARLY_STOP = "0"
+      const sessionKey = `json-forced-single-omitted-${scenario.name}-${TEST_RUN_ID}`
+      const requestId = `req-${sessionKey}`
+      usedSessionKeys.add(sessionKey)
+      telemetryStore.clear()
+      const dropReasons: Array<Record<string, unknown> | undefined> = []
+      mockLogObserver = (event, fields) => {
+        if (event === "passthrough.extra_tool_use_dropped") dropReasons.push(fields)
+      }
+      const headers = {
+        "x-meridian-agent": "pi",
+        "user-agent": "pi/1.4.0",
+        "x-session-affinity": sessionKey,
+        "x-request-id": requestId,
+      }
+      const calls = [
+        {
+          type: "tool_use",
+          id: `forced-single-omitted-${scenario.name}-0`,
+          name: "read",
+          input: scenario.expectNormalizedFirstInput
+            ? { filePath: "/file-0" }
+            : { file_path: "/file-0" },
+        },
+        {
+          type: "tool_use",
+          id: `forced-single-omitted-${scenario.name}-1`,
+          name: "read",
+          input: { file_path: "/file-1" },
+        },
+      ]
+      const expectedFirstCall = {
+        type: "tool_use",
+        id: calls[0]!.id,
+        name: "read",
+        input: { file_path: "/file-0" },
+      }
+      const fragments = calls.map(call => {
+        const fragment = assistantMessage([call])
+        fragment.message.id = "msg_forced_single_omitted"
+        return { ...fragment, test_skip_pre_tool_hook: true }
+      })
+      const digest = assistantMessage([{ type: "text", text: "HIDDEN_OMITTED_ORDER_DIGEST" }])
+      digest.message.id = "msg_hidden_omitted_order_digest"
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+      const hookedCall = calls[scenario.hookIndex]!
+      const hookEvent = {
+        type: "test_pre_tool_hook",
+        tool_name: hookedCall.name,
+        tool_use_id: hookedCall.id,
+        tool_input: hookedCall.input,
+      }
+      const nonOmittedIndex = scenario.omitFragmentIndex === 0 ? 1 : 0
+      mockMessages = scenario.withStreamEvents
+        ? [
+            messageStart("msg_forced_single_omitted"),
+            ...calls.flatMap((call, index) => [
+              toolUseBlockStart(index, call.name, call.id),
+              inputJsonDelta(index, JSON.stringify(call.input)),
+              ...(index === scenario.omitFragmentIndex ? [] : [fragments[index]!]),
+              blockStop(index),
+            ]),
+            messageDelta("tool_use"),
+            messageStop(),
+            hookEvent,
+            userDenyMessage(hookedCall.id),
+            ...calls
+              .filter((_, index) => index !== scenario.hookIndex)
+              .map(call => unavailableToolMessage(call.id, call.name)),
+            messageStart("msg_hidden_omitted_order_digest"),
+            textBlockStart(0),
+            textDelta(0, "HIDDEN_OMITTED_ORDER_DIGEST"),
+            blockStop(0),
+            messageDelta("end_turn"),
+            messageStop(),
+            digest,
+            { type: "result", subtype: "success", is_error: false },
+          ]
+        : [
+            ...(scenario.hookIndex === 0
+              ? [hookEvent, fragments[nonOmittedIndex]!]
+              : [fragments[nonOmittedIndex]!, hookEvent]),
+            userDenyMessage(hookedCall.id),
+            ...calls
+              .filter((_, index) => index !== scenario.hookIndex)
+              .map(call => unavailableToolMessage(call.id, call.name)),
+            digest,
+            { type: "result", subtype: "success", is_error: false },
+          ]
+
+      const firstMessages = [{ role: "user", content: "read only the first file" }]
+      const firstResponse = await post(app, {
+        model: "opus[1m]",
+        max_tokens: 400,
+        stream: false,
+        tools,
+        tool_choice: scenario.toolChoice,
+        messages: firstMessages,
+      }, "unused", headers)
+      const firstBody = await firstResponse.json() as {
+        content: unknown[]
+        stop_reason: string
+      }
+      expect(firstResponse.status).toBe(200)
+      expect(firstBody.stop_reason).toBe("tool_use")
+      expect(firstBody.content).toEqual([expectedFirstCall])
+      expect(JSON.stringify(firstBody)).not.toContain(calls[1]!.id)
+      expect(JSON.stringify(firstBody)).not.toContain("HIDDEN_OMITTED_ORDER_DIGEST")
+      expect(dropReasons).toEqual([{ name: "read", reason: "forced_single" }])
+      // Diverging SDK transcript must not be stored for resume.
+      expect(lookupSharedSession(sessionKey)).toBeUndefined()
+      const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+      expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+    })
+  }
+
+  it("JSON forceSingleToolUse resets causal order across retried SDK attempts", async () => {
+    const sessionKey = `json-forced-single-retry-order-${TEST_RUN_ID}`
+    const requestId = `req-${sessionKey}`
+    usedSessionKeys.add(sessionKey)
+    telemetryStore.clear()
+    const dropReasons: Array<Record<string, unknown> | undefined> = []
+    mockLogObserver = (event, fields) => {
+      if (event === "passthrough.extra_tool_use_dropped") dropReasons.push(fields)
+    }
+    const headers = {
+      "x-meridian-agent": "pi",
+      "user-agent": "pi/1.4.0",
+      "x-session-affinity": sessionKey,
+      "x-request-id": requestId,
+    }
+    const callA = {
+      type: "tool_use",
+      id: "forced-single-retry-call-a",
+      name: "read",
+      input: { file_path: "/file-a" },
+    }
+    const callB = {
+      type: "tool_use",
+      id: "forced-single-retry-call-b",
+      name: "read",
+      input: { file_path: "/file-b" },
+    }
+    const callAFragment = {
+      ...assistantMessage([callA]),
+      test_skip_pre_tool_hook: true,
+    }
+    callAFragment.message.id = "msg_forced_single_retry_2"
+    const digest = assistantMessage([{ type: "text", text: "HIDDEN_RETRY_ORDER_DIGEST" }])
+    digest.message.id = "msg_hidden_retry_order_digest"
+    const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+      input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+
+    mockAttemptScripts = [
+      {
+        // Attempt 1 emits content_block_start for call_b with no assistant
+        // message, then fails with a recoverable retryable rate limit.
+        messages: [
+          messageStart("msg_forced_single_retry_1"),
+          toolUseBlockStart(0, callB.name, callB.id),
+          inputJsonDelta(0, JSON.stringify(callB.input)),
+          blockStop(0),
+        ],
+        terminalError: new Error("429 rate limit exceeded"),
+      },
+      {
+        // Attempt 2 emits call_a (CLI-refused, present in contentBlocks)
+        // followed by call_b (captured via PreToolUse hook, omitted from
+        // assistant content). call_b must NOT inherit its stale rank from attempt 1.
+        messages: [
+          messageStart("msg_forced_single_retry_2"),
+          toolUseBlockStart(0, callA.name, callA.id),
+          inputJsonDelta(0, JSON.stringify(callA.input)),
+          callAFragment,
+          blockStop(0),
+          toolUseBlockStart(1, callB.name, callB.id),
+          inputJsonDelta(1, JSON.stringify(callB.input)),
+          blockStop(1),
+          messageDelta("tool_use"),
+          messageStop(),
+          {
+            type: "test_pre_tool_hook",
+            tool_name: callB.name,
+            tool_use_id: callB.id,
+            tool_input: callB.input,
+          },
+          userDenyMessage(callB.id),
+          unavailableToolMessage(callA.id, callA.name),
+          messageStart("msg_hidden_retry_order_digest"),
+          textBlockStart(0),
+          textDelta(0, "HIDDEN_RETRY_ORDER_DIGEST"),
+          blockStop(0),
+          messageDelta("end_turn"),
+          messageStop(),
+          digest,
+          { type: "result", subtype: "success", is_error: false },
+        ],
+      },
+    ]
+
+    const res = await post(app, {
+      model: "opus[1m]",
+      max_tokens: 400,
+      stream: false,
+      tools,
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
+      messages: [{ role: "user", content: "read only the first file" }],
+    }, "unused", headers)
+    const body = await res.json() as {
+      content: unknown[]
+      stop_reason: string
+    }
+    expect(res.status).toBe(200)
+    expect(capturedQueryParamsAll.length).toBe(2)
+    expect(body.stop_reason).toBe("tool_use")
+    expect(body.content).toEqual([callA])
+    expect(JSON.stringify(body)).not.toContain(callB.id)
+    expect(JSON.stringify(body)).not.toContain("HIDDEN_RETRY_ORDER_DIGEST")
+    expect(dropReasons).toEqual([{ name: "read", reason: "forced_single" }])
+    expect(lookupSharedSession(sessionKey)).toBeUndefined()
+    const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+    expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+  })
+
+  it("JSON forceSingleToolUse deduplicates repeated identical IDs across refused fragments", async () => {
+    const sessionKey = `json-forced-single-dup-id-${TEST_RUN_ID}`
+    const requestId = `req-${sessionKey}`
+    usedSessionKeys.add(sessionKey)
+    telemetryStore.clear()
+    const headers = {
+      "x-meridian-agent": "pi",
+      "user-agent": "pi/1.4.0",
+      "x-session-affinity": sessionKey,
+      "x-request-id": requestId,
+    }
+    const call = { type: "tool_use", id: "dup-single-0", name: "read", input: { file_path: "/file-0" } }
+    const frag0 = assistantMessage([call])
+    frag0.message.id = "msg_forced_single_dup"
+    const frag1 = assistantMessage([{ ...call, input: { file_path: "/file-1" } }])
+    frag1.message.id = "msg_forced_single_dup"
+    mockMessages = [
+      { ...frag0, test_skip_pre_tool_hook: true },
+      { ...frag1, test_skip_pre_tool_hook: true },
+      unavailableToolMessage(call.id, call.name),
+      { type: "result", subtype: "success", is_error: false },
+    ]
+    const response = await post(app, {
+      model: "opus[1m]",
+      max_tokens: 400,
+      stream: false,
+      tools: [READ_TOOL],
+      tool_choice: { type: "tool", name: "read", disable_parallel_tool_use: true },
+      messages: [{ role: "user", content: "read one file" }],
+    }, "unused", headers)
+    const body = await response.json() as { content: unknown[]; stop_reason: string }
+    expect(response.status).toBe(200)
+    expect(body.stop_reason).toBe("tool_use")
+    expect(body.content).toEqual([call])
+    expect(lookupSharedSession(sessionKey)).toBeUndefined()
+    const telemetryRow = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+    expect(telemetryRow?.envelopeViolations ?? []).toEqual([])
+  })
+
+  it("JSON forceSingleToolUse overflow preserves prior clean session without storing refused overflow or breaking #1596/#1597", async () => {
+    const savedCompactionNote = process.env.MERIDIAN_COMPACTION_NOTE
+    const savedMaxResultBytes = process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+    process.env.MERIDIAN_COMPACTION_NOTE = "1"
+    process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "500"
+    try {
+      const sessionKey = `json-forced-single-multiturn-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionKey)
+      const headers = { "x-meridian-agent": "pi", "user-agent": "pi/1.4.0", "x-session-affinity": sessionKey }
+      const tools = [READ_TOOL, { name: "lsp_diagnostics", defer_loading: true,
+        input_schema: { type: "object", properties: { file: { type: "string" } } } }]
+
+      // Turn 1: clean tool turn establishes durable checkpoint for t1.
+      const t1 = assistantMessage([{ type: "tool_use", id: "prior-t1", name: "read", input: { file_path: "/init" } }])
+      mockMessages = [t1, userDenyMessage("prior-t1"), { type: "result", subtype: "success", is_error: false }]
+      const turn1 = await post(app, {
+        model: "opus[1m]", max_tokens: 400, stream: false, tools,
+        messages: [{ role: "user", content: "init" }],
+      }, "unused", headers)
+      expect(turn1.status).toBe(200)
+      const storedAfterTurn1 = lookupSharedSession(sessionKey)
+      expect(storedAfterTurn1?.passthroughToolCallIds).toEqual(["prior-t1"])
+
+      // Turn 2: forced-single turn with a compact_boundary and a refused parallel second call.
+      const calls = [
+        { type: "tool_use", id: "overflow-0", name: "read", input: { file_path: "/a" } },
+        { type: "tool_use", id: "overflow-1", name: "read", input: { file_path: "/b" } },
+      ]
+      const frags = calls.map(call => {
+        const frag = assistantMessage([call])
+        frag.message.id = "msg_turn2_overflow"
+        return { ...frag, test_skip_pre_tool_hook: true }
+      })
+      mockMessages = [
+        {
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 12000, post_tokens: 4000, duration_ms: 500 },
+          uuid: crypto.randomUUID(),
+        },
+        messageStart("msg_turn2_overflow"),
+        toolUseBlockStart(0, "read", calls[0]!.id),
+        inputJsonDelta(0, JSON.stringify(calls[0]!.input)),
+        frags[0]!,
+        blockStop(0),
+        toolUseBlockStart(1, "read", calls[1]!.id),
+        inputJsonDelta(1, JSON.stringify(calls[1]!.input)),
+        frags[1]!,
+        blockStop(1),
+        messageDelta("tool_use"),
+        messageStop(),
+        {
+          type: "test_pre_tool_hook",
+          tool_name: calls[0]!.name,
+          tool_use_id: calls[0]!.id,
+          tool_input: calls[0]!.input,
+        },
+        userDenyMessage(calls[0]!.id),
+        unavailableToolMessage(calls[1]!.id, calls[1]!.name),
+        { type: "result", subtype: "success", is_error: false },
+      ]
+      const turn2Messages = [
+        { role: "user", content: "init" },
+        { role: "assistant", content: [{ type: "tool_use", id: "prior-t1", name: "read", input: { file_path: "/init" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "prior-t1", content: "init-ok" }] },
+      ]
+      const turn2 = await post(app, {
+        model: "opus[1m]", max_tokens: 400, stream: false, tools,
+        tool_choice: { type: "tool", name: "read", disable_parallel_tool_use: true },
+        messages: turn2Messages,
+      }, "unused", headers)
+      const turn2Body = await turn2.json() as { content: unknown[]; stop_reason: string }
+      expect(turn2.status).toBe(200)
+      expect(turn2Body.stop_reason).toBe("tool_use")
+      // Only overflow-0 is returned, and the tool-only turn does not gain a compaction-only text block.
+      expect(turn2Body.content).toEqual([calls[0]])
+      expect(turn2.headers.get("x-meridian-context-compacted")).toBe("1")
+      // Turn 2 must not replace Turn 1's checkpoint with [overflow-0, overflow-1].
+      expect(lookupSharedSession(sessionKey)).toEqual(storedAfterTurn1)
+
+      // Turn 3: follow-up sends only overflow-0's result; checkpoint mismatch replays cleanly.
+      mockMessages = [
+        assistantMessage([{ type: "text", text: "after overflow replay" }]),
+        { type: "result", subtype: "success", is_error: false },
+      ]
+      const turn3 = await post(app, {
+        model: "opus[1m]", max_tokens: 400, stream: false, tools,
+        messages: [
+          ...turn2Messages,
+          { role: "assistant", content: [calls[0]] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: calls[0]!.id, content: "x".repeat(900) }] },
+        ],
+      }, "unused", headers)
+      const turn3Body = await turn3.json() as { content: unknown[]; stop_reason: string }
+      expect(turn3.status).toBe(200)
+      expect(turn3Body.stop_reason).toBe("end_turn")
+      expect(turn3Body.content).toContainEqual({ type: "text", text: "after overflow replay" })
+      expect(turn3.headers.get("x-meridian-tool-results-withheld")).toBe("1")
+      expect(capturedQueryParamsAll[2]?.options.resume).toBeUndefined()
+      const turn3Prompt = String(capturedQueryParamsAll[2]?.prompt ?? "")
+      expect(turn3Prompt).toContain(calls[0]!.id)
+      expect(turn3Prompt).not.toContain(calls[1]!.id)
+    } finally {
+      if (savedCompactionNote !== undefined) process.env.MERIDIAN_COMPACTION_NOTE = savedCompactionNote
+      else delete process.env.MERIDIAN_COMPACTION_NOTE
+      if (savedMaxResultBytes !== undefined) process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = savedMaxResultBytes
+      else delete process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+    }
+  })
+
   it("stream: a second headerless CLI refusal grants the next result turn its tools", async () => {
     delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
     const pi = { "x-meridian-agent": "pi", "user-agent": "pi/0.85.0" }
@@ -4579,6 +5651,82 @@ describe("Integration: passthrough early stop", () => {
     // The old source must therefore be absent before message_stop is received,
     // forcing the client's next tool-result request to replay in full.
     expect(lookupSharedSession(`${sessionHeader}-${TEST_RUN_ID}`)).toBeUndefined()
+  })
+
+  it("stream: concurrent unkeyed packed chat completions recover their own capped tool calls", async () => {
+    const toolIds = ["unkeyed-chat-a", "unkeyed-chat-b", "unkeyed-chat-c"]
+    const allAtCap = Promise.withResolvers<void>()
+    let arrivals = 0
+    mockBeforeTerminalError = () => {
+      if (++arrivals === toolIds.length) allAtCap.resolve()
+      return allAtCap.promise
+    }
+    mockAttemptScripts = toolIds.map(id => ({
+      messages: [
+        assistantMessage([{ type: "tool_use", id, name: "read", input: { file_path: "x" } }]),
+        userDenyMessage(id),
+        { type: "result", subtype: "error_max_turns", is_error: true },
+      ],
+      terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+    }))
+
+    const mappingsBefore = readSessionStoreSnapshot()
+    const outputs = await Promise.all(toolIds.map(async (_, index) => {
+      const response = await app.fetch(new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-api-key": "dummy" },
+        body: JSON.stringify({
+          model: "fable[1m]", max_tokens: 400, stream: true,
+          tools: [{ type: "function", function: { name: READ_TOOL.name, description: READ_TOOL.description, parameters: READ_TOOL.input_schema } }],
+          messages: [
+            { role: "user", content: "Conversation " + index + " is independent." },
+            { role: "assistant", content: "Understood." },
+            { role: "user", content: "Read x with the read tool." },
+          ],
+        }),
+      }))
+      expect(response.status).toBe(200)
+      return readNaturallyClosedStream(response)
+    }))
+    const frames = outputs.map(output => output.split("\n").filter(line => line.startsWith("data: {"))
+      .map(line => JSON.parse(line.slice(6))))
+    expect(frames.map(chunks => chunks.flatMap(chunk => chunk.error ? [chunk.error] : [])))
+      .toEqual([[], [], []])
+    expect(arrivals).toBe(3)
+    expect(capturedQueryParamsAll.map(params => params.options.maxTurns)).toEqual([1, 1, 1])
+    for (const output of outputs) {
+      expect(output).toContain('"finish_reason":"tool_calls"')
+      expect(output).toContain("data: [DONE]")
+    }
+    const returnedIds = frames.map(chunks => chunks.flatMap(chunk =>
+      chunk.choices?.[0]?.delta?.tool_calls?.flatMap((call: { id?: string }) => call.id ? [call.id] : []) ?? [],
+    ))
+    expect(returnedIds.map(ids => ids.length)).toEqual([1, 1, 1])
+    expect(returnedIds.flat().sort()).toEqual(toolIds)
+    expect(readSessionStoreSnapshot()).toEqual(mappingsBefore)
+  })
+
+  it("does not trust a public Messages request's packed-chat marker", async () => {
+    mockMessages = [assistantMessage([{ type: "text", text: "first answer" }])]
+    const messages = [{ role: "user", content: "A fingerprint-keyed Messages conversation." }]
+    const postMessages = (history: typeof messages) => app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json", "x-api-key": "dummy", "x-meridian-agent": "openai",
+        "x-meridian-packed-chat": "1", "x-meridian-internal-hop": "public-forgery",
+      },
+      body: JSON.stringify({ model: "fable[1m]", max_tokens: 400, stream: false, messages: history }),
+    }))
+    const first = await postMessages(messages)
+    expect(first.status).toBe(200)
+    await first.json()
+    mockMessages = [assistantMessage([{ type: "text", text: "second answer" }])]
+    const second = await postMessages([...messages,
+      { role: "assistant", content: "first answer" }, { role: "user", content: "A follow-up question." },
+    ])
+    expect(second.status).toBe(200)
+    await second.json()
+    expect(capturedQueryParamsAll[1].options.resume).toBe(initialManagedSessionId())
   })
 
   it("non-stream: a session-keyed chat completions tool loop stores the checkpoint and resumes it", async () => {

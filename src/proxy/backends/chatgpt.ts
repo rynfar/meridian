@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto"
 import { AssignmentStore, type ProfileExhaustion } from "../routing"
 import { isImageEndpoint, type UpstreamBackend, type UpstreamRequest } from "../upstream/backend"
 import { adaptResponsesBody, type BodyAdaptation, type ReasoningSummaryLevel } from "../chatgpt/body"
+import { chatGptFetchDiagnostic, type ChatGptDispatchDiagnostic } from "../chatgpt/dispatchFailure"
 import { buildCodexImagesRequest, buildCodexRequest } from "../chatgpt/request"
 import { isModelRefusal, sniffChatGptFailure, type ChatGptFailureKind } from "../chatgpt/stream"
 import { aggregateResponsesStream, tapResponsesStream, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
@@ -54,7 +55,7 @@ export interface ChatGptAttempt {
 }
 
 /** One per client turn, success or failure. Carries no credential. */
-export interface ChatGptTurnEvent {
+export interface ChatGptTurnEvent extends Partial<ChatGptDispatchDiagnostic> {
   requestId: string
   startedAt: number
   requestModel: string | null
@@ -84,6 +85,8 @@ export interface ChatGptSeatRefusal {
   until: number
   /** The limit state the refusing response stated, when it stated one. */
   rateLimit: ChatGptRateLimit | null
+  /** When the refused attempt started, so a refusal of a token since renewed can be told apart. */
+  startedAt: number
 }
 
 export interface ChatGptHooks {
@@ -221,6 +224,14 @@ function forwardHeaders(upstream: Response): Headers {
     if (value !== null) headers.set(name, value)
   }
   return headers
+}
+
+function asEventStream(upstream: Response): Response {
+  const mediaType = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+  if (!upstream.ok || !upstream.body || (mediaType && mediaType !== "text/plain")) return upstream
+  const headers = new Headers(upstream.headers)
+  headers.set("content-type", "text/event-stream")
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers })
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -464,6 +475,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         settled = true
         hooks?.onRefusalsSettled?.({ requestId, refused: refusals, servedBy })
       }
+      const failDispatch = (error: "cancelled" | "upstream_unreachable", diagnostic?: ChatGptDispatchDiagnostic) => {
+        settle(null)
+        const response = errorResponse(502, "api_error", "The ChatGPT upstream could not be reached.")
+        report({ status: response.status, error, ...diagnostic })
+        return response
+      }
 
       // The reserve tier: seats under the `reserve` policy whose plan quota is
       // spent but whose credits can still pay, offered only once every seat
@@ -502,6 +519,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         // read: look once more before giving up on the seat.
         if (!credential.ok && credential.reason === "expired") credential = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })
         if (!credential.ok) { reasons.add(credential.reason); continue }
+        let authAttemptStartedAt = now()
         dispatched.add(seat)
 
         let retriedAuth = false
@@ -512,10 +530,16 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           try {
             upstream = await dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal })
-          } catch {
-            // Unreachable for one seat is unreachable for all; report the shape only.
-            settle(null)
-            return fail(errorResponse(502, "api_error", "The ChatGPT upstream could not be reached."), "upstream_unreachable")
+          } catch (error) {
+            const reason = inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
+            return failDispatch(reason, chatGptFetchDiagnostic(error))
+          }
+          if (!imageOperation) {
+            try {
+              upstream = asEventStream(upstream)
+            } catch {
+              return failDispatch("upstream_unreachable")
+            }
           }
 
           const sniffed = await sniffChatGptFailure(upstream)
@@ -589,6 +613,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             if (fresh.ok && fresh.account.accessToken !== credential.account.accessToken) {
               void sniffed.body.cancel().catch(() => {})
               credential = fresh
+              authAttemptStartedAt = now()
               retriedAuth = true
               continue
             }
@@ -596,7 +621,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
           const refusal: ChatGptSeatRefusal = {
             requestId, seat, kind: failureKind, status: upstream.status,
-            until: bench(seat, failureKind, rateLimit), rateLimit,
+            until: bench(seat, failureKind, rateLimit), rateLimit, startedAt: authAttemptStartedAt,
           }
           refusals.push(refusal)
           if (onCredits) reserveRefusedUntil.set(reserveKey(seat, model), refusal.until)
