@@ -6366,7 +6366,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // parameter name mapping). If the SDK already included the tool_use in
           // its content blocks, replace the input with the normalized version.
           // If the SDK omitted it (blocked tools may not appear), add it.
-          if (passthrough && capturedToolUses.length > 0) {
+          // Also strip calls the hook dropped and enforce forceSingleToolUse
+          // even when overflow calls skipped PreToolUse (e.g. CLI-refused
+          // parallel calls accepted from the same response).
+          if (passthrough && (capturedToolUses.length > 0 || droppedToolUseIds.size > 0 || forceSingleToolUse)) {
             // Strip calls the hook dropped — the model was told they were NOT
             // forwarded ("do not repeat" / forced-single overflow), so
             // delivering them anyway diverges the client's view from the
@@ -6375,18 +6378,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             if (droppedToolUseIds.size > 0) {
               for (let i = contentBlocks.length - 1; i >= 0; i--) {
                 const b = contentBlocks[i]!
-                if (b.type === "tool_use" && droppedToolUseIds.has((b as any).id)) {
+                if (b.type === "tool_use" && typeof b.id === "string" && droppedToolUseIds.has(b.id)) {
                   contentBlocks.splice(i, 1)
                 }
               }
             }
             const capturedById = new Map(capturedToolUses.map(tu => [tu.id, tu]))
             for (const block of contentBlocks) {
-              if (block.type === "tool_use" && capturedById.has((block as any).id)) {
-                const captured = capturedById.get((block as any).id)!
-                ;(block as any).name = captured.name
-                ;(block as any).input = captured.input
-                capturedById.delete((block as any).id)
+              if (block.type === "tool_use" && typeof block.id === "string" && capturedById.has(block.id)) {
+                const captured = capturedById.get(block.id)!
+                block.name = captured.name
+                block.input = captured.input
+                capturedById.delete(block.id)
               }
             }
             // Add any remaining captured tool_use blocks not in content
@@ -6397,6 +6400,46 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 name: tu.name,
                 input: tu.input,
               })
+            }
+            if (forceSingleToolUse) {
+              let keptToolUse = false
+              let keptToolUseId: string | undefined
+              const overflowIds = new Set<string>()
+              let splicedAny = false
+              for (let i = 0; i < contentBlocks.length; ) {
+                const b = contentBlocks[i]!
+                if (b.type !== "tool_use") {
+                  i += 1
+                  continue
+                }
+                const blockId = typeof b.id === "string" && b.id.length > 0 ? b.id : undefined
+                if (!keptToolUse) {
+                  keptToolUse = true
+                  keptToolUseId = blockId
+                  i += 1
+                  continue
+                }
+                contentBlocks.splice(i, 1)
+                splicedAny = true
+                if (blockId && blockId !== keptToolUseId) {
+                  overflowIds.add(blockId)
+                  droppedToolUseIds.add(blockId)
+                }
+                claudeLog("passthrough.extra_tool_use_dropped", {
+                  name: typeof b.name === "string" ? b.name : undefined,
+                  reason: "forced_single",
+                })
+              }
+              if (splicedAny) {
+                sawDuplicateToolUse = true
+                if (overflowIds.size > 0) {
+                  for (let i = capturedToolUses.length - 1; i >= 0; i--) {
+                    if (overflowIds.has(capturedToolUses[i]!.id)) {
+                      capturedToolUses.splice(i, 1)
+                    }
+                  }
+                }
+              }
             }
           }
 

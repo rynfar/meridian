@@ -182,6 +182,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     Hidden digest content, stop reasons and UUIDs stay internal. This changes
     neither SSE delivery, checkpoint eligibility nor max-turns error recovery.
     HTTP regressions are in `passthrough-early-stop-integration.test.ts`.
+  - When `tool_choice` forces a single tool (`type: "tool"` or
+    `disable_parallel_tool_use: true`), the JSON merge caps the response to
+    the first non-dropped `tool_use` block even when overflow calls skipped
+    the PreToolUse hook (such as CLI-refused parallel calls), removes any
+    dropped IDs from `capturedToolUses`, and marks the turn as a
+    forced-single overflow so its diverging SDK transcript is not stored for
+    resume.
 - **Transcript retention is opt-in and delegated to Claude Code (#1261,
   owner decision 2026-10-27).** Meridian's empty `settingSources` (#490/#634)
   also skips Claude Code's retention cleanup, so transcripts Meridian's own GC
