@@ -48,6 +48,8 @@ const ADAPTIVE_ONLY = { ...ADAPTIVE_AND_ENABLED, enabledThinking: false }
  * `src/proxy/openai.ts`; a test asserts the two stay identical.
  */
 export const BUILTIN_CATALOG: readonly CatalogModel[] = [
+  { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", contextWindow: 1_000_000, ...ADAPTIVE_ONLY },
+  { id: "claude-opus-5-6", name: "Claude Opus 5.6", contextWindow: 1_000_000, ...ADAPTIVE_ONLY },
   { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextWindow: 1_000_000, ...ADAPTIVE_AND_ENABLED },
   { id: "claude-sonnet-5", name: "Claude Sonnet 5", contextWindow: 1_000_000, ...ADAPTIVE_AND_ENABLED },
   { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", contextWindow: 200_000, ...ADAPTIVE_AND_ENABLED },
