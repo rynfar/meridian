@@ -3545,10 +3545,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // The Sonnet the SDK will actually serve (query.ts spreads the explicit
         // pin last). Plain `sonnet` on Sonnet 5+ has a native 1M window, so the
         // replay budget must not assume 200k from the alias alone (#1212).
+        const resolvedOpusModel = envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
         const resolvedSonnetModel = envOverrides?.ANTHROPIC_DEFAULT_SONNET_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_SONNET_MODEL
         const resolvedHaikuModel = () => model === "haiku"
           ? envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
           : undefined
+        const disable1mContext = (envOverrides?.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? profileEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT) === "1"
+        let extendedContextDowngraded = false
         const profileCredentialStore = credentialStoreForProfile(profile)
 
         // Drops transport metadata some clients pass through `system`.
@@ -3772,7 +3775,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Thinking Passthrough forwards the blocks, so default them to readable.
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
         const resolvedThinkingModel = model === "opus" || model === "opus[1m]"
-          ? envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
+          ? resolvedOpusModel
           : model === "sonnet" || model === "sonnet[1m]"
             ? resolvedSonnetModel
             : resolvedHaikuModel()
@@ -4715,11 +4718,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         messages: lineageMessages,
       })
 
+      const resolvedBudgetModel = () => model === "sonnet"
+        ? resolvedSonnetModel
+        : model === "opus"
+          ? resolvedOpusModel
+          : resolvedHaikuModel()
       // Opt-in client tool result bounds (disabled by default): applied before
       // replay budgeting or rendering so withheld results neither drop history
       // nor overflow the live turn, while fresh replays stay consistent per turn.
       const toolResultLimits = resolveToolResultLimits(
-        contextWindowFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel()),
+        contextWindowFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded),
       )
       const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
       const cappedToolResults = toolLimitsActive
@@ -4751,7 +4759,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const freshReplay = !isResume && !resumeSessionId
       // Client usage describes its resumed context, not the fresh transcript;
       // derive replay capacity from the actual SDK model's window instead.
-      const modelReplayBudget = () => replayBudgetFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel())
+      const modelReplayBudget = () => replayBudgetFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded)
       let currentReplayBudget = modelReplayBudget()
       let replayTrimRetries = 0
       let replayOmittedMessages = 0
@@ -5876,6 +5884,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (isExtraUsageRequiredError(errMsg) && hasExtendedContext(model)) {
                     const from = model
                     model = stripExtendedContext(model)
+                    extendedContextDowngraded = true
                     rebudgetReplay("extra_usage_required")
                     recordExtendedContextUnavailable(profile.id)
                     claudeLog("upstream.context_fallback", {
@@ -5950,6 +5959,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (hasExtendedContext(model)) {
                       const from = model
                       model = stripExtendedContext(model)
+                      extendedContextDowngraded = true
                       rebudgetReplay("rate_limit")
                       // Bench [1m] until the window resets. Without this the next
                       // request maps straight back to [1m], so one rate limit costs
@@ -7546,6 +7556,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (isExtraUsageRequiredError(errMsg) && hasExtendedContext(model)) {
                       const from = model
                       model = stripExtendedContext(model)
+                      extendedContextDowngraded = true
                       rebudgetReplay("extra_usage_required")
                       recordExtendedContextUnavailable(profile.id)
                       claudeLog("upstream.context_fallback", {
@@ -7618,6 +7629,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       if (hasExtendedContext(model)) {
                         const from = model
                         model = stripExtendedContext(model)
+                        extendedContextDowngraded = true
                         rebudgetReplay("rate_limit")
                         // Bench [1m] until the window resets. Without this the next
                         // request maps straight back to [1m], so one rate limit costs
