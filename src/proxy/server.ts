@@ -3431,7 +3431,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with no session identity — those fall back to the profile-wide bench,
         // exactly as before.
         const benchSessionKey = adapter.getSessionId(c, body) || undefined
-        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey)
+        const benchParentSessionKey = adapter.getExtendedContextBenchParentSessionId?.(c, body) || undefined
+        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey, benchParentSessionKey)
         // Error telemetry names the initially resolved model for this account
         // attempt. Later context fallbacks do not rewrite that identity.
         attemptedModel = model

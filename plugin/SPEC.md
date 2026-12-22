@@ -42,7 +42,10 @@ conversation identity and the right request shape:
 - OpenCode V2 attached compaction (`fork-compaction`) and Pi compaction and
   side calls (`fork-side-call`) declare a `fork-` source, never `subagent-`:
   they carry the conversation's history, so they keep its model tier. Owner
-  decision 2026-10-26 (#1448). Delegated children and detached one-shots (V2
+  decision 2026-10-26 (#1448). Pi `fork-side-call` requests also send
+  `x-parent-session-id` naming the current conversation so Meridian honors its
+  active `[1m]` rate-limit pause without wiring side calls into subtree
+  cancellation (#1450). Delegated children and detached one-shots (V2
   title/summary) keep the base (200k) subagent tier.
 - The Pi model catalog mirrors the server's effort list (`VALID_EFFORTS`); a
   test keeps them identical.

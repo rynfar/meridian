@@ -110,12 +110,62 @@ describe("Pi extension request identity", () => {
     expect(first).not.toBe(second)
   })
 
-  test("marks a side call with its own session ID independent under that ID", async () => {
-    const headers = sent(shape({ sessionId: "compaction-session" }))
+  test("marks a side call with its own session ID and parent session ID for bench lookup", async () => {
+    const headers = sent(shape({ sessionId: "compaction-session", headers: { "x-parent-session-id": "stale-parent" } }))
     expect(headers["x-session-affinity"]).toBe("compaction-session")
     expect(headers["x-meridian-source"]).toBe("fork-side-call")
+    expect(headers["x-parent-session-id"]).toBe(SESSION)
     expect(headers[PRIORITY_ATTESTATION_HEADER]).toBeUndefined()
     expect(await readWithAdapter(headers, c => piAdapter.getSessionId(c))).toBe("compaction-session")
+    expect(await readWithAdapter(headers, c => piAdapter.getExtendedContextBenchParentSessionId?.(c))).toBe(SESSION)
+    expect(piAdapter.getParentSessionId).toBeUndefined()
+  })
+
+  test("does not send x-parent-session-id for non-side-call sources or delegated children", async () => {
+    const declared = shape({ sessionId: "child-session", headers: { "X-Meridian-Source": "subagent-reviewer", "x-parent-session-id": "stale" } })
+    expect(declared["x-parent-session-id"]).toBeNull()
+    expect(sent(declared)["x-parent-session-id"]).toBeUndefined()
+
+    const envChild = shape({ sessionId: "child-session" }, { session: rootSession(), childSource: "subagent-scout" })
+    expect(envChild["x-parent-session-id"]).toBeNull()
+
+    const activeAgent = shape(
+      { sessionId: "child-session" },
+      { session: rootSession() },
+      normalizeContext({ messages: [{ role: "system", content: '<active_agent name="worker"/>', timestamp: 0 } satisfies SystemMessage] }),
+    )
+    expect(activeAgent["x-parent-session-id"]).toBeNull()
+  })
+
+  test("does not send x-parent-session-id when fork-side-call comes from an override or environment", () => {
+    const declared = shape({
+      sessionId: "other-session",
+      headers: { "X-Meridian-Source": "fork-side-call", "x-parent-session-id": "stale" },
+    })
+    expect(declared["x-meridian-source"]).toBe("fork-side-call")
+    expect(declared["x-parent-session-id"]).toBeNull()
+    expect(sent(declared)["x-parent-session-id"]).toBeUndefined()
+
+    const envSource = childSourceFromEnvironment({ MERIDIAN_SOURCE: "fork-side-call" })
+    expect(envSource).toBe("fork-side-call")
+    const fromEnv = shape(
+      { sessionId: "other-session", headers: { "x-parent-session-id": "stale" } },
+      { session: rootSession(), childSource: envSource },
+    )
+    expect(fromEnv["x-meridian-source"]).toBe("fork-side-call")
+    expect(fromEnv["x-parent-session-id"]).toBeNull()
+    expect(sent(fromEnv)["x-parent-session-id"]).toBeUndefined()
+  })
+
+  test("Pi adapter reads x-parent-session-id only for distinct fork-side-call requests", async () => {
+    const read = (headers: Record<string, string>) =>
+      readWithAdapter(headers, c => piAdapter.getExtendedContextBenchParentSessionId?.(c))
+    expect(await read({ "x-meridian-source": "fork-side-call", "x-session-affinity": "side-1", "x-parent-session-id": ` ${SESSION} ` })).toBe(SESSION)
+    expect(await read({ "x-meridian-source": "fork-memory-extract", "x-session-affinity": "side-1", "x-parent-session-id": SESSION })).toBeUndefined()
+    expect(await read({ "x-meridian-source": "subagent-reviewer", "x-session-affinity": "side-1", "x-parent-session-id": SESSION })).toBeUndefined()
+    expect(await read({ "x-session-affinity": "side-1", "x-parent-session-id": SESSION })).toBeUndefined()
+    expect(await read({ "x-meridian-source": "fork-side-call", "x-session-affinity": SESSION, "x-parent-session-id": SESSION })).toBeUndefined()
+    expect(await read({ "x-meridian-source": "fork-side-call", "x-session-affinity": "side-1", "x-parent-session-id": "   " })).toBeUndefined()
   })
 
   test("treats nothing as a side call before Pi reports a session", () => {
@@ -534,9 +584,11 @@ describe("Pi extension requests on the wire", () => {
     expect(primary!.get("x-api-key")).toBe("meridian")
     expect(primary!.has("x-opencode-agent-mode")).toBe(false)
     expect(primary!.has("x-meridian-source")).toBe(false)
+    expect(primary!.has("x-parent-session-id")).toBe(false)
     expect(verifyPriorityAttestation(primary!.get(PRIORITY_ATTESTATION_HEADER) ?? undefined, KEY)?.generation).toBe("pi1")
     expect(sideCall!.get("x-session-affinity")).toBe("side-session")
     expect(sideCall!.get("x-meridian-source")).toBe("fork-side-call")
+    expect(sideCall!.get("x-parent-session-id")).toBe(SESSION)
     expect(sideCall!.has(PRIORITY_ATTESTATION_HEADER)).toBe(false)
   })
 })
