@@ -13,7 +13,7 @@ import { createPassthroughMcpServer, PASSTHROUGH_MCP_NAME } from "./passthroughT
 import { stopAfterForwardedBatch } from "./passthroughDenial"
 import { env, envInt } from "../env"
 import type { Effort } from "./effort"
-import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
+import { thinkingCompatibilityError } from "./haikuCompatibility"
 
 /**
  * Env defaults that quiet the subprocess's own outbound traffic.
@@ -673,8 +673,12 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
   const sdkSettingSources = passthrough ? [] : (settingSources ?? [])
   const resolvedModel = model === "haiku"
     ? ctx.envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? "claude-haiku-5-5"
-    : model
-  const thinkingError = haikuThinkingCompatibilityError(resolvedModel, thinking)
+    : model === "opus" || model === "opus[1m]"
+      ? ctx.envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_OPUS_MODEL ?? "claude-opus-5-5"
+      : model === "sonnet" || model === "sonnet[1m]"
+        ? ctx.envOverrides?.ANTHROPIC_DEFAULT_SONNET_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_SONNET_MODEL ?? "claude-sonnet-5-5"
+        : model
+  const thinkingError = thinkingCompatibilityError(resolvedModel, thinking)
   if (thinkingError) throw new Error(thinkingError)
   const cwdNote = buildCwdNote(workingDirectory, clientWorkingDirectory, {
     clientEnvironmentMayDifferFromProxy,

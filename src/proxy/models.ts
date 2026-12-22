@@ -556,6 +556,16 @@ export function sonnetHasNative1mContext(sonnetModel?: string): boolean {
 }
 
 /**
+ * Whether the concrete Opus id behind the `opus` alias runs with a native 1M
+ * window without requiring the `[1m]` suffix. Scoped to Opus 5.6 so legacy
+ * Opus 5.5 and earlier pins keep existing 200K downgrade behavior.
+ */
+export function opusHasNative1mContext(opusModel?: string): boolean {
+  const normalized = opusModel?.trim().toLowerCase().replace(/\[1m\]$/, "") ?? ""
+  return /^claude-opus-5-6(?:-|$)/.test(normalized)
+}
+
+/**
  * Subscription tiers that include legacy Opus 4.6's 1M extended context window
  * at no Extra Usage cost, per Anthropic's docs
  * (https://code.claude.com/docs/en/model-config#extended-context): Max, Team,

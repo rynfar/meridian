@@ -1,4 +1,4 @@
-import { CANONICAL_HAIKU_MODEL, hasExtendedContext, sonnetHasNative1mContext, type ClaudeModel } from "./models"
+import { CANONICAL_HAIKU_MODEL, hasExtendedContext, opusHasNative1mContext, sonnetHasNative1mContext, type ClaudeModel } from "./models"
 
 /** Approximate replay estimate: overestimates Cyrillic-like scripts, but can
  * underestimate CJK, base64, and multi-page documents. Reactive overflow
@@ -23,14 +23,18 @@ export function estimateTokens(content: unknown): number {
 }
 
 /** resolvedModel is the effective SDK tier pin, including profile/shell and
- * per-request overrides. Haiku 5.5's 1M window is native, not a [1m] beta, and
- * plain `sonnet` on Sonnet 5+ already runs with a 1M window (#1212). */
+ * per-request overrides. Haiku 5.5's 1M window is native, not a [1m] beta,
+ * plain `sonnet` on Sonnet 5+ already runs with a 1M window (#1212), and
+ * plain `opus` on Opus 5.6 runs natively at 1M unless 1M is disabled. */
 export function contextWindowFor(
   model: string,
   resolvedModel = model === "haiku" ? CANONICAL_HAIKU_MODEL : model,
+  disable1mContext = false,
 ): number {
+  if (disable1mContext) return 200_000
   if (resolvedModel === "claude-haiku-5-5") return 1_000_000
   if (hasExtendedContext(model as ClaudeModel)) return 1_000_000
+  if (model === "opus" && opusHasNative1mContext(resolvedModel)) return 1_000_000
   return model === "sonnet" && sonnetHasNative1mContext(resolvedModel) ? 1_000_000 : 200_000
 }
 
@@ -44,14 +48,22 @@ export const REPLAY_RESERVE_TOKENS = 64_000
  *  English tokens, roughly half the window, for conversations that used to fit.
  *  Capping keeps the 1M budget byte-for-byte unchanged and lifts 200k models to
  *  the same ~80% share. Underestimates are still covered by the overflow retry. */
-export function replayReserveFor(model: string, resolvedModel?: string): number {
-  return Math.min(REPLAY_RESERVE_TOKENS, Math.floor(contextWindowFor(model, resolvedModel) * 0.1))
+export function replayReserveFor(
+  model: string,
+  resolvedModel?: string,
+  disable1mContext = false,
+): number {
+  return Math.min(REPLAY_RESERVE_TOKENS, Math.floor(contextWindowFor(model, resolvedModel, disable1mContext) * 0.1))
 }
 
-export function replayBudgetFor(model: string, resolvedModel?: string): number {
+export function replayBudgetFor(
+  model: string,
+  resolvedModel?: string,
+  disable1mContext = false,
+): number {
   const configured = replayBudgetOverride()
   if (configured !== undefined) return configured
-  return Math.floor(contextWindowFor(model, resolvedModel) * 0.9) - replayReserveFor(model, resolvedModel)
+  return Math.floor(contextWindowFor(model, resolvedModel, disable1mContext) * 0.9) - replayReserveFor(model, resolvedModel, disable1mContext)
 }
 
 /** Test-only override. Proving the trim against a real model otherwise needs a

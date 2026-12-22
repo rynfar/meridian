@@ -53,6 +53,14 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Advertise Opus and Sonnet 5.6 as explicit native 1M models.** Both are
+  subject to the existing context opt-out; bare `opus` and `sonnet` aliases
+  stay on 5.5. Both `server.ts` and `buildQueryOptions` share
+  `thinkingCompatibilityError` in `haikuCompatibility.ts`, rejecting disabled or
+  manual thinking before SDK dispatch for these adaptive-only models rather than
+  silently changing the requested behaviour. Sonnet 5.6 list pricing uses its
+  0.05× cache read rate ($0.10/MTok) instead of Sonnet 5.5's 0.10× rate.
+
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
   tool results. With a validated history prefix and one echo of the exact

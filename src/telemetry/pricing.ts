@@ -12,8 +12,8 @@
  * Users can override any rate, or add models missing from this table, via
  * the settings page (persisted by pricingStore.ts; overrides win in
  * resolveModelPricing). Cache rates are derived from the input rate unless
- * a model has an explicit exception (Opus 5.5 reads are 0.05×, Fable 5.2
- * reads 0.025×):
+ * a model has an explicit exception (Opus 5.5, Opus 5.6, and Sonnet 5.6
+ * reads are 0.05×, Fable 5.2 reads 0.025×):
  *   - cache read  = 0.10× input
  *   - cache write = 1.25× input (5-minute TTL, the TTL the SDK uses, see
  *     MONITORING.md; 1-hour TTL writes bill at 2×, so if a client opted into
@@ -101,6 +101,8 @@ const OPUS = rates(5, 25) // Opus 4.5 through 5
 // Opus 5.5 cache reads are 5% of input (official model specs, 2026-09-22).
 const OPUS_55: ModelPricing = { ...rates(4, 20), cacheReadPerMTok: 0.2 }
 const OPUS_LEGACY = rates(15, 75) // Opus 4.1 and earlier
+// Sonnet 5.6 cache reads are 5% of input ($0.10/MTok).
+const SONNET_56: ModelPricing = { ...rates(2, 10), cacheReadPerMTok: 0.1 }
 const SONNET_55 = rates(2, 10)
 const SONNET = rates(3, 15) // every Sonnet generation to date, standard rate
 // Sonnet 5 introductory pricing runs through 2026-08-31; standard 3/15 applies
@@ -134,6 +136,7 @@ export const BUILTIN_MODEL_PRICING: Record<string, ModelPricing> = {
   "claude-mythos-5-1": FABLE,
   "claude-mythos-5": FABLE,
   opus: OPUS_55,
+  "claude-opus-5-6": OPUS_55,
   "claude-opus-5-5": OPUS_55,
   "claude-opus-5": OPUS,
   "claude-opus-4-8": OPUS,
@@ -145,6 +148,7 @@ export const BUILTIN_MODEL_PRICING: Record<string, ModelPricing> = {
   "claude-opus-4-20250514": OPUS_LEGACY,
   "claude-3-opus-20240229": OPUS_LEGACY,
   sonnet: SONNET_55,
+  "claude-sonnet-5-6": SONNET_56,
   "claude-sonnet-5-5": SONNET_55,
   "claude-sonnet-5": SONNET_5_INTRO,
   "claude-sonnet-4-6": SONNET,
