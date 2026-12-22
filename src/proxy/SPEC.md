@@ -61,6 +61,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   silently changing the requested behaviour. Sonnet 5.6 list pricing uses its
   0.05× cache read rate ($0.10/MTok) instead of Sonnet 5.5's 0.10× rate.
 
+- **Certification and runtime use different source-read budgets.** Runtime observation keeps its two-second scan budget. Build preflight and both certification snapshots read the complete source within the same size and entry caps without a cumulative scan deadline, so a cold cache does not cut off an otherwise valid source snapshot. Each build-side Git command still has a 30-second deadline; an interrupted Git read fails the build instead of selecting the uncertified archive path. Build locks, the artifact inventory, ledger reads and runtime verification keep their existing bounds.
+
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
   tool results. With a validated history prefix and one echo of the exact

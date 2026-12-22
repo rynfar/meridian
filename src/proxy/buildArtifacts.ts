@@ -3,7 +3,7 @@ import { existsSync, opendirSync, readdirSync, realpathSync, renameSync, rmSync,
 import { join } from "node:path"
 import { z } from "zod"
 import { BuildProvenanceError, gitOutput, snapshotSource } from "./buildSnapshot"
-import { fingerprintBudget, fingerprintFile, readProvenanceText } from "./buildFingerprint"
+import { fingerprintBudget, fingerprintFile, readProvenanceText, type ProvenanceRead } from "./buildFingerprint"
 import { acquireBuildLock, buildBusy } from "./buildLock"
 export { acquireBuildLock } from "./buildLock"
 
@@ -22,9 +22,10 @@ export const buildManifestSchema = z.object({
 }).strict()
 export type BuildManifest = z.infer<typeof buildManifestSchema>
 
-export function buildStore(root: string): string {
-  if (realpathSync(gitOutput(root, ["rev-parse", "--show-toplevel"])) !== realpathSync(root)) throw new BuildProvenanceError("invalid")
-  return join(gitOutput(root, ["rev-parse", "--absolute-git-dir"]), "meridian-builds")
+export function buildStore(root: string, read: ProvenanceRead = "runtime"): string {
+  const limit = read === "build" ? "build" : undefined
+  if (realpathSync(gitOutput(root, ["rev-parse", "--show-toplevel"], limit)) !== realpathSync(root)) throw new BuildProvenanceError("invalid")
+  return join(gitOutput(root, ["rev-parse", "--absolute-git-dir"], limit), "meridian-builds")
 }
 
 export function artifactInventory(directory: string): Record<string, string> {
@@ -65,7 +66,7 @@ export function readCertifiedBuild(root: string): BuildManifest {
 }
 
 export function certifyBuild(root: string, gates: (identity: BuildManifest["build"]) => void): BuildManifest {
-  const store = buildStore(root)
+  const store = buildStore(root, "build")
   const release = acquireBuildLock(store)
   try {
     const scopePath = join(store, "scope")
@@ -78,14 +79,14 @@ export function certifyBuild(root: string, gates: (identity: BuildManifest["buil
     }
     const counter = Math.max(0, ...counters) + 1
     if (!Number.isSafeInteger(counter)) throw new BuildProvenanceError("invalid")
-    const snapshot = snapshotSource(root)
+    const snapshot = snapshotSource(root, "build")
     const build = identitySchema.parse({ ...snapshot, source: "local", kind: "artifact", counter, counterScope,
       attemptId: randomUUID(), builtAt: new Date().toISOString(), certification: "verified",
       displayVersion: `${snapshot.releaseVersion ? `v${snapshot.releaseVersion}` : `package-${snapshot.version}`}-${counter}-${snapshot.branch ?? "detached"}-${snapshot.sha.slice(0, 8)}${snapshot.dirty ? "-dirty" : ""}`,
     })
     rmSync(join(root, "dist"), { recursive: true, force: true })
     gates(build)
-    if (JSON.stringify(snapshotSource(root)) !== JSON.stringify(snapshot)) throw new BuildProvenanceError("inputs-changed")
+    if (JSON.stringify(snapshotSource(root, "build")) !== JSON.stringify(snapshot)) throw new BuildProvenanceError("inputs-changed")
     const manifest = buildManifestSchema.parse({ schema: 1, build, artifacts: artifactInventory(join(root, "dist")) })
     if (Object.keys(manifest.artifacts).length === 0) throw new BuildProvenanceError("invalid")
     const content = JSON.stringify(manifest)
