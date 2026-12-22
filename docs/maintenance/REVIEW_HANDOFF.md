@@ -1,6 +1,49 @@
-# Meridian review checkpoint — 2026-11-10 UTC
+# Meridian review checkpoint — 2026-12-21 UTC
 
-Last code delivery: `8f5e705a72a928be910e4c234c6b75fc289c068d` (1.89.0 release). The 1.89.0 release is recorded first, then the 2026-11-09 work, then the 2026-11-02 work, then the 2026-11-01 review of the new contributor PRs; older sections below are unchanged history. The previous checkpoint is [immutable at 95b3af5a](https://github.com/rynfar/meridian/blob/95b3af5a2441731285c6c0dbfb29fc0b72411bf8/docs/maintenance/REVIEW_HANDOFF.md).
+Last code delivery: `4710d2144178901977dd1778ff35e56e62add539` (Homebrew 1.99.0 formula; 1.99.0 release at `a6439061d99bad3f0851300eb8d76d5714b981f3`). The 1.99.0 release and Waves 1–3 review are recorded first, followed by the 2026-11-10 checkpoint and older unchanged history. The previous checkpoint is [immutable at 95b3af5a](https://github.com/rynfar/meridian/blob/95b3af5a2441731285c6c0dbfb29fc0b72411bf8/docs/maintenance/REVIEW_HANDOFF.md).
+
+## 2026-12-21: 1.99.0 released and Waves 1–3 landed
+
+[Record](evidence/review-20261221/release-1.99.0.md). Release Please [#1660](https://github.com/rynfar/meridian/pull/1660) head `4d77ad6c` merged as `a6439061` (`verified: true`). `@rynfar/meridian@1.99.0` is npm `latest` with publish and SLSA v1 attestations (published and installed-package validated), and `ghcr.io/rynfar/meridian:1.99.0`, `:1.99`, and `:latest` are published for `linux/amd64` and `linux/arm64`. Homebrew formula PR [#1694](https://github.com/rynfar/meridian/pull/1694) squash-merged as `4710d214`. `desktop / mac` notarization again failed with HTTP 401 and remains open for owner credential renewal; repository secrets were untouched.
+
+### PRs landed into 1.99.0
+
+Alongside earlier post-`1.98.0` commits (`#1658`, `#1540`, `#1587`, `#1611`, `#1594`, `#1596`, `#1597`), these 14 PRs landed into `1.99.0` with preserved Git Authors:
+
+| PR | Commit | Git Author | Summary |
+|---|---|---|---|
+| [#1673](https://github.com/rynfar/meridian/pull/1673) | `a68255bc` | Damian Nowak | `test: pin the Profiles reset fixture clock` |
+| [#1634](https://github.com/rynfar/meridian/pull/1634) | `6f9e2db7` | Máté Rémiás | `fix(pi): write a cold side-call fork at the default cache tier` |
+| [#1674](https://github.com/rynfar/meridian/pull/1674) | `9523b68b` | Damian Nowak | `fix(chatgpt): distinguish cancelled dispatch from connection failure` |
+| [#1677](https://github.com/rynfar/meridian/pull/1677) | `900ad6d9` | Damian Nowak | `fix(storage): use rollback journals for telemetry and Antigravity state` |
+| [#1687](https://github.com/rynfar/meridian/pull/1687) | `221b3107` | Trevor Walker | `fix(instance-import): merge chatgpt.seatRenewalHours by seat id` (fixes `#1670`) |
+| [#1688](https://github.com/rynfar/meridian/pull/1688) | `affa66ec` | Trevor Walker | `fix(deps): update bundled brace-expansion, fast-uri, and hono` (fixes `#1684`) |
+| [#1667](https://github.com/rynfar/meridian/pull/1667) | `5140d2af` | sarankumar | `fix: pass grep tool pattern with -e so a leading dash is not an option` |
+| [#1662](https://github.com/rynfar/meridian/pull/1662) | `c83cee6e` | imw | `fix(antigravity): hold the newest tool-result round instead of double-charging it` (fixes `#1657`) |
+| [#1664](https://github.com/rynfar/meridian/pull/1664) | `038dd820` | Pascal Garber | `fix(proxy): register tools added mid-conversation` |
+| [#1690](https://github.com/rynfar/meridian/pull/1690) | `27c9df36` | Trevor Walker | `fix(openai): translate Chat Completions tool_choice` (fixes `#1666`) |
+| [#1665](https://github.com/rynfar/meridian/pull/1665) | `e4dd2d2f` | David | `fix(antigravity): accept replayed Claude Code requests and resolve bare-family effort` |
+| [#1689](https://github.com/rynfar/meridian/pull/1689) | `0905c793` | Trevor Walker | `fix(antigravity): reduce 2-byte UTF-8 token overestimate and honor MERIDIAN_AGY_CHUNKED_HISTORY=0` (fixes `#1683`) |
+| [#1682](https://github.com/rynfar/meridian/pull/1682) | `fd85ceac` | Aleksey Proshutinskiy | `perf(bookkeeping): skip clean pinned pages in reconcile and batch SDK child deletions` |
+| [#1538](https://github.com/rynfar/meridian/pull/1538) | `010d5d14` | Richard A Steenbergen | `fix: preserve refused tool-call batches in JSON passthrough` |
+
+### Post-1.99.0 Wave 3 PRs on `main` (queued in open Release Please PR #1695 for 1.99.1)
+
+- [#1691](https://github.com/rynfar/meridian/pull/1691) `fc5f5674` (`Trevor Walker`, fixes `#1450`): `fix(pi): honor parent conversation's [1m] rate-limit pause on side calls`
+- [#1693](https://github.com/rynfar/meridian/pull/1693) `250fa7c3` (`Trevor Walker`, fixes `#1466`): `fix(proxy): classify CLI-rejected unparseable tool JSON under maxTurns=1`
+
+### Held PRs awaiting owner action or live evidence
+
+Do not merge without owner input:
+
+- [#1606](https://github.com/rynfar/meridian/pull/1606) (`Nowaker`, `de384ca5`, ChatGPT `/callback/<id>`): needs explicit owner approval for public API route, `Referrer-Policy: no-referrer` fix, and cross-machine relay E2E.
+- [#1672](https://github.com/rynfar/meridian/pull/1672) (`smediainfo`, `55c5ab21`, `MERIDIAN_NET_USAGE`): needs explicit owner approval + issue and fixes for review findings.
+- [#1692](https://github.com/rynfar/meridian/pull/1692) (`d40245b4`, `#1604` Claude Desktop side-call lease): held pending live Claude Desktop header capture / E2E.
+- [#1314](https://github.com/rynfar/meridian/pull/1314) (`Cd1s`, `849d6809`): pre-existing conflicting PR on Antigravity long histories (untouched).
+
+### Scrub repositories
+
+All 5 scrub repos (`meridian-plugin-pi-scrub`, `meridian-plugin-opencode-scrub`, `meridian-plugin-openclaw-scrub`, `meridian-plugin-hermes-scrub`, `hudscrub`) had 0 open PRs and 0 open issues.
 
 ## 2026-11-10: 1.89.0 released
 
