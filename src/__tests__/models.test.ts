@@ -201,10 +201,23 @@ describe("mapModelToClaudeModel", () => {
       expect(claudeModelFamily("fable[1m]")).toBe("fable")
       expect(claudeModelFamily("claude-mythos-5-1")).toBe("fable")
       expect(claudeModelFamily("claude-opus-4-1")).toBe("opus")
+      expect(claudeModelFamily("claude-opus-5-6")).toBe("opus")
       expect(claudeModelFamily("opus[1m]")).toBe("opus")
       expect(claudeModelFamily("claude-sonnet-4-5-20250929")).toBe("sonnet")
+      expect(claudeModelFamily("claude-sonnet-5-6")).toBe("sonnet")
       expect(claudeModelFamily("claude-haiku-4-5")).toBe("haiku")
       expect(claudeModelFamily("unknown-model")).toBe("sonnet")
+    })
+  })
+
+  describe("opus and sonnet 5.6", () => {
+    it("routes claude-opus-5-6 through the opus tier and claude-sonnet-5-6 through sonnet", () => {
+      expect(mapModelToClaudeModel("claude-opus-5-6")).toBe("opus[1m]")
+      expect(mapModelToClaudeModel("claude-opus-5-6", "max", "primary")).toBe("opus[1m]")
+      expect(mapModelToClaudeModel("claude-opus-5-6", "max", "subagent")).toBe("opus")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6")).toBe("sonnet")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6", "max", "primary")).toBe("sonnet")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6", "max", "subagent")).toBe("sonnet")
     })
   })
 

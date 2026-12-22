@@ -81,8 +81,11 @@ describe("replay budget", () => {
   })
 
   it("budgets plain sonnet at 1M when it resolves to Sonnet 5+ (#1212)", () => {
+    expect(contextWindowFor("sonnet", "claude-sonnet-5-6")).toBe(1_000_000)
     expect(contextWindowFor("sonnet", "claude-sonnet-5-5")).toBe(1_000_000)
     expect(contextWindowFor("sonnet", "claude-sonnet-5")).toBe(1_000_000)
+    expect(replayBudgetFor("sonnet", "claude-sonnet-5-6")).toBe(replayBudgetFor("opus[1m]"))
+    expect(replayReserveFor("sonnet", "claude-sonnet-5-6")).toBe(64_000)
     expect(replayBudgetFor("sonnet", "claude-sonnet-5-5")).toBe(replayBudgetFor("opus[1m]"))
     expect(replayReserveFor("sonnet", "claude-sonnet-5-5")).toBe(64_000)
     // Sonnet 4.x keeps 200k unless the [1m] tier was selected.

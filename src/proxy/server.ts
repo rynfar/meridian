@@ -122,7 +122,7 @@ import {
   isCompactionNoteEnabled,
   type Compaction,
 } from "./compactionNote"
-import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
+import { thinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
 import { promisify } from "util"
@@ -3773,14 +3773,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
         const resolvedThinkingModel = model === "opus" || model === "opus[1m]"
           ? envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
-          : model === "sonnet" || model === "sonnet[1m]" ? resolvedSonnetModel : undefined
-        const requiresAdaptive = resolvedThinkingModel === "claude-opus-5-6" || resolvedThinkingModel === "claude-sonnet-5-6"
-        const thinkingCompatibilityError = requiresAdaptive && thinking && thinking.type !== "adaptive"
-          ? `${resolvedThinkingModel} requires adaptive thinking. Omit thinking or use thinking.type: adaptive with effort.`
-          : haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
-        if (thinkingCompatibilityError) {
+          : model === "sonnet" || model === "sonnet[1m]"
+            ? resolvedSonnetModel
+            : resolvedHaikuModel()
+        const thinkingError = thinkingCompatibilityError(resolvedThinkingModel, thinking)
+        if (thinkingError) {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingCompatibilityError } }, 400)
+          return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingError } }, 400)
         }
         const requestedDisplay = thinking && thinking.type !== "disabled" ? thinking.display : undefined
         if (requestedDisplay !== undefined && !isCliThinkingDisplay(requestedDisplay)) {

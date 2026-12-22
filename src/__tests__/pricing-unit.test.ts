@@ -56,10 +56,20 @@ describe("resolveModelPricing", () => {
       inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.2, cacheWritePerMTok: 2.5,
     })
   })
-  it("prices Opus 5.5 including its reduced cache-read rate", () => {
-    expect(resolveModelPricing("claude-opus-5-5[1m]")).toEqual({
-      inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5,
-    })
+  it("prices Sonnet 5.6 including its 0.05x cache-read rate", () => {
+    for (const model of ["claude-sonnet-5-6", "claude-sonnet-5-6[1m]"]) {
+      expect(resolveModelPricing(model)).toEqual({
+        inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1, cacheWritePerMTok: 2.5,
+      })
+    }
+    expect(resolveModelPricing("claude-sonnet-5-5")?.cacheReadPerMTok).toBe(0.2)
+  })
+  it("prices Opus 5.5 and Opus 5.6 including their reduced cache-read rate", () => {
+    for (const model of ["claude-opus-5-5[1m]", "claude-opus-5-6", "claude-opus-5-6[1m]"]) {
+      expect(resolveModelPricing(model)).toEqual({
+        inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 5,
+      })
+    }
     expect(resolveModelPricing("claude-opus-5")?.inputPerMTok).toBe(5)
   })
   it("prices Fable 5.2 and Mythos 5.2 including their reduced cache-read rate", () => {

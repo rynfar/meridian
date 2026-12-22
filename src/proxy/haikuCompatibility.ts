@@ -16,3 +16,20 @@ export function haikuThinkingCompatibilityError(
   }
   return undefined
 }
+
+const ADAPTIVE_ONLY_56_MODEL = /^claude-(?:opus|sonnet)-5-6(?:-|$)/
+
+/** Reject thinking modes that the resolved model cannot honor before dispatch. */
+export function thinkingCompatibilityError(
+  resolvedModel: string | undefined,
+  thinking?: { type: string; display?: string },
+): string | undefined {
+  const normalized = resolvedModel?.trim().toLowerCase().replace(/\[1m\]$/, "")
+  if (normalized && ADAPTIVE_ONLY_56_MODEL.test(normalized)) {
+    if (thinking && thinking.type !== "adaptive") {
+      return `${normalized} requires adaptive thinking. Omit thinking or use thinking.type: adaptive with effort.`
+    }
+    return undefined
+  }
+  return haikuThinkingCompatibilityError(normalized, thinking)
+}
