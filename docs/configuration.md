@@ -114,6 +114,16 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 
 †These are Meridian context defaults, not a billing guarantee. Availability and extended-context charges depend on the model and account; consult [Anthropic model configuration](https://code.claude.com/docs/en/model-config#extended-context). Historical Max/Team tests do not establish entitlement for another account.
 
+### Opus and Sonnet 5.6
+
+Request `claude-opus-5-6` or `claude-sonnet-5-6` explicitly. Both have a native
+1M context window and require Claude Code 2.1.354 or newer. Select a compatible
+executable in Settings or via `MERIDIAN_CLAUDE_PATH` if the bundled one is older.
+The bare aliases still default to 5.5. Omit `thinking` or use `adaptive` and
+control depth with effort. Disable any per-adapter override that forces thinking
+off or sets a manual budget. See the [Opus](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)
+and [Sonnet](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide) migration guides.
+
 ### Haiku 5.5
 
 The bare `haiku` alias defaults to `claude-haiku-5-5`. Use Claude Code **2.1.293

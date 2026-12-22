@@ -162,7 +162,11 @@ describe("/v1/models profile auth context", () => {
       profileId: "pro",
       envOverrides: { CLAUDE_CONFIG_DIR: "/profiles/pro" },
     }])
+    expect(body.data.map(model => model.id)).toContain("claude-opus-5-6")
+    expect(body.data.map(model => model.id)).toContain("claude-sonnet-5-6")
     const native1m = new Set([
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-sonnet-5-5",
       "claude-sonnet-5",
       "claude-opus-5-5",

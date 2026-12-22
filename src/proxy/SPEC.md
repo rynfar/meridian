@@ -53,6 +53,11 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- Advertise Opus and Sonnet 5.6 as explicit native 1M models subject to the
+  existing context opt-out. Keep alias defaults unchanged. Reject disabled or
+  manual thinking before SDK dispatch for these adaptive-only models rather
+  than silently changing the requested behaviour.
+
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
   tool results. With a validated history prefix and one echo of the exact

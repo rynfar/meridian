@@ -132,6 +132,24 @@ describe("explicit model pins reach the subprocess env (#631)", () => {
     queryEnvs = []
   })
 
+  for (const family of ["opus", "sonnet"]) {
+    const model = `claude-${family}-5-6`
+    it(`pins ${model} and rejects non-adaptive thinking before dispatch`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+      for (const thinking of [{ type: "disabled" }, { type: "enabled", budget_tokens: 2048 }]) {
+        const res = await app.fetch(new Request("http://localhost/v1/messages", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, thinking, messages: [{ role: "user", content: "hi" }] }),
+        }))
+        expect(res.status).toBe(400)
+        expect(await res.text()).toContain("requires adaptive thinking")
+      }
+      expect(queryEnvs).toHaveLength(0)
+      expect((await post(app, model)).status).toBe(200)
+      expect(queryEnvs[0]![`ANTHROPIC_DEFAULT_${family.toUpperCase()}_MODEL`]).toBe(model)
+    })
+  }
+
   it("claude-sonnet-5-5 pins the sonnet tier for the request", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
     const res = await post(app, "claude-sonnet-5-5")

@@ -3770,7 +3770,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         // Thinking Passthrough forwards the blocks, so default them to readable.
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
-        const thinkingCompatibilityError = haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
+        const resolvedThinkingModel = model === "opus" || model === "opus[1m]"
+          ? envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
+          : model === "sonnet" || model === "sonnet[1m]" ? resolvedSonnetModel : undefined
+        const requiresAdaptive = resolvedThinkingModel === "claude-opus-5-6" || resolvedThinkingModel === "claude-sonnet-5-6"
+        const thinkingCompatibilityError = requiresAdaptive && thinking && thinking.type !== "adaptive"
+          ? `${resolvedThinkingModel} requires adaptive thinking. Omit thinking or use thinking.type: adaptive with effort.`
+          : haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
         if (thinkingCompatibilityError) {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
           return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingCompatibilityError } }, 400)
