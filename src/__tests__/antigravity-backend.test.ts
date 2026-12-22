@@ -214,6 +214,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   }
   it('selects an advertised Gemini variant from Chat Completions reasoning effort', async () => {
     const { runtime, server } = fixture()
+    runtime.childEnv.AGY_FIXTURE_XHIGH = '1'
     const model = 'gemini-fixture-medium'
     const post = (body: Record<string, unknown>) => server.app.fetch(new Request('http://local/v1/chat/completions', {
       method: 'POST', body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], ...body }),
