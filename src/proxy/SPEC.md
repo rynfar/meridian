@@ -70,6 +70,24 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   telemetry, idle-streak or wire behavior. See
   [exit audit and live log evidence](../../docs/maintenance/PASSTHROUGH_HANDOFF_LOGGING.md).
 
+- **CLI-rejected unparseable tool JSON under `maxTurns=1` surfaces a retryable
+  502 `api_error` without leaking the turn-cap string.** When a single-turn
+  passthrough query fails with `max_turns` and zero captured calls, and every
+  tool call was explicitly rejected by CLI dispatch (matched by exact ID and
+  resolved name, at least one with `InputValidationError: … could not be parsed
+  as JSON`), Meridian keeps the error path (preserving the #552 invariant that
+  an already-streamed broken `tool_use` block is never authorized as `tool_use`
+  or masked behind `max_tokens`), keeps the `uncaptured_veto=incomplete_json`
+  diagnostic on streaming turns (refusing `unclosed`/`unforwarded` blocks), and
+  abandons any unpublished fork so the prior session mapping stays intact.
+  When the error would otherwise fall through to the default 500 `api_error`,
+  both streaming and non-streaming replace the raw `Reached maximum number of
+  turns (1)` error and subprocess stderr with a retryable 502 `api_error`
+  naming the rejected tool(s). Global auth, billing, rate-limit,
+  context-overflow, and CLI-version classifications retain precedence, and
+  `MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY=0` keeps the kill-switch
+  behavior unchanged.
+
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by
   signal SIGTERM/SIGKILL` form, return 503 `api_error` with “Service temporarily
