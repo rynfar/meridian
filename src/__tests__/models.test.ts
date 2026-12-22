@@ -742,6 +742,35 @@ describe("rate-limit bench is scoped to the session that earned it (#901)", () =
       else process.env.MERIDIAN_SONNET_MODEL = previous
     }
   })
+
+  it("lets a side call read its parent session's active bench without widening scope (#1450)", () => {
+    recordExtendedContextRateLimited("work", Date.now() + 60_000, "parent-1")
+    expect(isExtendedContextKnownUnavailable("work", "side-1", "parent-1")).toBe(true)
+    expect(isExtendedContextKnownUnavailable("work", undefined, "parent-1")).toBe(true)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-1", "parent-1")).toBe("opus")
+    expect(mapModelToClaudeModel("fable", "max", undefined, "work", "side-1", "parent-1")).toBe("fable")
+    // Negative controls: unrelated parent or different profile stay on [1m].
+    expect(isExtendedContextKnownUnavailable("work", "side-2", "parent-2")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-2", "parent-2")).toBe("opus[1m]")
+    expect(isExtendedContextKnownUnavailable("personal", "side-1", "parent-1")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "personal", "side-1", "parent-1")).toBe("opus[1m]")
+    // Expired parent bench lifts for the side call too.
+    resetExtendedContextUnavailable("work")
+    recordExtendedContextRateLimited("work", Date.now() - 1_000, "parent-1")
+    expect(isExtendedContextKnownUnavailable("work", "side-1", "parent-1")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-1", "parent-1")).toBe("opus[1m]")
+
+    const previous = process.env.MERIDIAN_SONNET_MODEL
+    process.env.MERIDIAN_SONNET_MODEL = "sonnet[1m]"
+    try {
+      recordExtendedContextRateLimited("work", Date.now() + 60_000, "parent-1")
+      expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "side-1", "parent-1")).toBe("sonnet")
+      expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "side-2", "parent-2")).toBe("sonnet[1m]")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_SONNET_MODEL
+      else process.env.MERIDIAN_SONNET_MODEL = previous
+    }
+  })
 })
 
 describe("bundledClaudeCodeVersion", () => {

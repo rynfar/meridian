@@ -65,6 +65,13 @@ Management*; per-client setup is in `docs/agents.md`.
   Claude request using the Pi adapter warns once per process when the current
   plugin list has no active `pi-scrub`. Disabled and failed loads qualify.
   Other adapters stay silent.
+- **Pi `fork-side-call` parent bench lookup is read-only.**
+  `getExtendedContextBenchParentSessionId` reads `x-parent-session-id` only
+  when `x-meridian-source` is `fork-side-call`, letting side calls honor the
+  parent conversation's active `[1m]` rate-limit pause on the same profile
+  without wiring them into `getParentSessionId` (subtree cancellation) or
+  `getRootSessionId` (account routing), and without recording side-call limits
+  against the parent (#1450).
 - **`<thinking>` stripping is opt-in** (`MERIDIAN_STRIP_THINKING=1`, global, not
   per adapter): silently deleting user-authored prompt text is worse than
   echoing a stray tag. `thinking` is no longer an orchestration tag; scoping

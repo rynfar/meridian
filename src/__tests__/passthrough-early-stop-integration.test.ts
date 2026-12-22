@@ -3694,21 +3694,411 @@ describe("Integration: passthrough early stop", () => {
   it("stream: a CLI-rejected call with truncated arguments stays an error and names the veto", async () => {
     delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
     diagnosticLog.clear()
+    telemetryStore.clear()
+    const requestId = `raw-tab-truncated-${TEST_RUN_ID}`
     mockMessages = [
       ...rawTabEditTurn("toolu_truncated", ['{"path": "/repo/lib/render.ts", "edits": [{"oldText":"\tlet']),
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error(
+      "Claude Code returned an error result: Reached maximum number of turns (1)\n" +
+      "Subprocess stderr: Warning: Custom betas are only available for API key users. Ignoring provided betas.",
+    )
+    const res = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: true, tools: [EDIT_TOOL],
+      messages: [{ role: "user", content: "fix the tab-indented file" }],
+    }, "es-raw-tab-truncated", { "x-meridian-agent": "pi", "user-agent": "pi/1.1.0", "x-request-id": requestId })
+    const events = parseSSE(await res.text())
+    const errors = events.filter(e => e.event === "error")
+    expect(errors).toHaveLength(1)
+    const errPayload = errors[0]!.data as { error: { type: string; message: string } }
+    expect(errPayload.error.type).toBe("api_error")
+    expect(errPayload.error.message).toContain('"edit"')
+    expect(errPayload.error.message).not.toContain("Reached maximum number of turns")
+    expect(errPayload.error.message).not.toContain("Custom betas")
+    expect(stopReasons(events)).not.toContain("tool_use")
+    const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
+      .map(entry => entry.message).find(line => line.includes("reason=max_turns"))
+    expect(failure).toContain("uncaptured_veto=incomplete_json cli_rejected=1")
+    const row = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+    expect(row?.status).toBe(502)
+    expect(row?.error).toBe("api_error")
+  })
+
+  it("stream: resumed unbuffered CLI-rejected unparseable JSON preserves prior session lineage", async () => {
+    delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+    const sessionHeader = "es-unparseable-stream-resume"
+    usedSessionKeys.add(sessionHeader)
+    const writeTool = {
+      name: "write",
+      input_schema: {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" } },
+        required: ["path", "content"],
+      },
+    }
+    const pi = { "x-meridian-agent": "pi", "x-session-affinity": sessionHeader, "user-agent": "pi/1.1.0" }
+    mockMessages = [assistantMessage([{ type: "text", text: "seed" }])]
+    const seed = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false,
+      tools: [writeTool], messages: [{ role: "user", content: "seed" }],
+    }, sessionHeader, pi)
+    expect(seed.status).toBe(200)
+    await seed.text()
+    const sourceSessionId = lookupSharedSession(sessionHeader)?.claudeSessionId
+    expect(sourceSessionId).toBeDefined()
+    diagnosticLog.clear()
+
+    const raw = '{"path":"C:\\Users\\new","content":"x"}'
+    mockMessages = [
+      messageStart("msg_unparseable_write"),
+      textBlockStart(0),
+      textDelta(0, "I should add the gem spec."),
+      blockStop(0),
+      toolUseBlockStart(1, "mcp__oc__write", "toolu_unparseable_write"),
+      inputJsonDelta(1, raw),
+      blockStop(1),
+      messageDelta("tool_use"),
+      messageStop(),
+      { ...assistantMessage([
+        { type: "text", text: "I should add the gem spec." },
+        { type: "tool_use", id: "toolu_unparseable_write", name: "mcp__oc__write", input: { __unparsedToolInput: { raw, len: raw.length } } },
+      ]), test_skip_pre_tool_hook: true },
+      {
+        ...unparsedInputMessage("toolu_unparseable_write", raw),
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_unparseable_write", is_error: true,
+          content: "<tool_use_error>InputValidationError: mcp__oc__write was called with input that could not be parsed as JSON.\n" +
+            `You sent (first ${raw.length} of ${raw.length} bytes): ${raw}\nCommon causes: unescaped backslashes. Retry with valid JSON.</tool_use_error>` }] },
+      },
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error(
+      "Claude Code returned an error result: Reached maximum number of turns (1)\nSubprocess stderr: Warning: Custom betas",
+    )
+    const res = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: true, tools: [writeTool],
+      messages: [
+        { role: "user", content: "seed" },
+        { role: "assistant", content: "seed" },
+        { role: "user", content: "write the file" },
+      ],
+    }, sessionHeader, pi)
+    const events = parseSSE(await res.text())
+    const errors = events.filter(e => e.event === "error")
+    expect(errors).toHaveLength(1)
+    const errPayload = errors[0]!.data as { error: { type: string; message: string } }
+    expect(errPayload.error.type).toBe("api_error")
+    expect(errPayload.error.message).toContain('"write"')
+    expect(errPayload.error.message).not.toContain("Reached maximum number of turns")
+    expect(errPayload.error.message).not.toContain("Custom betas")
+    expect(stopReasons(events)).not.toContain("tool_use")
+    expect(capturedQueryParamsAll[1]?.options.resume).toBe(sourceSessionId)
+    expect(capturedQueryParamsAll[1]?.options.maxTurns).toBe(1)
+    const rejectedForkId = capturedQueryParamsAll[1]?.options.sessionId
+    expect(rejectedForkId).not.toBe(sourceSessionId)
+    await waitForLifecycleState(rejectedForkId, "retired")
+    // Source mapping stays intact so the client's retry resumes the clean turn.
+    expect(lookupSharedSession(sessionHeader)?.claudeSessionId).toBe(sourceSessionId)
+    const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
+      .map(entry => entry.message).find(line => line.includes("reason=max_turns"))
+    expect(failure).toContain("uncaptured_veto=incomplete_json cli_rejected=1")
+
+    mockTerminalError = undefined
+    mockMessages = [
+      messageStart("msg_write_retry"),
+      textBlockStart(0),
+      textDelta(0, "retrying cleanly"),
+      blockStop(0),
+      messageDelta("end_turn"),
+      messageStop(),
+      assistantMessage([{ type: "text", text: "retrying cleanly" }]),
+    ]
+    const retry = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: true, tools: [writeTool],
+      messages: [
+        { role: "user", content: "seed" },
+        { role: "assistant", content: "seed" },
+        { role: "user", content: "write the file" },
+      ],
+    }, sessionHeader, pi)
+    expect(retry.status).toBe(200)
+    const retryEvents = parseSSE(await retry.text())
+    expect(retryEvents.filter(e => e.event === "error")).toHaveLength(0)
+    expect(capturedQueryParamsAll[2]?.options.resume).toBe(sourceSessionId)
+  })
+
+  it("stream: parallel turn with one unrejected call does not rewrite max_turns error", async () => {
+    delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+    const raw = '{"path":"/repo/a.ts","edits":[{"oldText":"a'
+    mockMessages = [
+      messageStart("msg_partial_reject"),
+      toolUseBlockStart(0, "mcp__oc__edit", "toolu_bad_edit"),
+      inputJsonDelta(0, raw),
+      blockStop(0),
+      toolUseBlockStart(1, "mcp__oc__edit", "toolu_other_edit"),
+      inputJsonDelta(1, '{"path":"/repo/b.ts","edits":[]}'),
+      blockStop(1),
+      messageDelta("tool_use"),
+      messageStop(),
+      { ...assistantMessage([
+        { type: "tool_use", id: "toolu_bad_edit", name: "mcp__oc__edit", input: { __unparsedToolInput: { raw, len: raw.length } } },
+        { type: "tool_use", id: "toolu_other_edit", name: "mcp__oc__edit", input: { path: "/repo/b.ts", edits: [] } },
+      ]), test_skip_pre_tool_hook: true },
+      unparsedInputMessage("toolu_bad_edit", raw),
       { type: "result", subtype: "error_max_turns", is_error: true },
     ]
     mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
     const res = await post(app, {
       model: "claude-opus-4-5", max_tokens: 400, stream: true, tools: [EDIT_TOOL],
-      messages: [{ role: "user", content: "fix the tab-indented file" }],
-    }, "es-raw-tab-truncated", { "x-meridian-agent": "pi", "user-agent": "pi/1.1.0" })
-    const events = parseSSE(await res.text())
-    expect(events.filter(e => e.event === "error")).toHaveLength(1)
-    const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
-      .map(entry => entry.message).find(line => line.includes("reason=max_turns"))
-    expect(failure).toContain("uncaptured_veto=incomplete_json")
+      messages: [{ role: "user", content: "edit two files" }],
+    }, "es-partial-cli-reject", { "x-meridian-agent": "pi", "user-agent": "pi/1.1.0" })
+    const errors = parseSSE(await res.text()).filter(e => e.event === "error")
+    expect(errors).toHaveLength(1)
+    const errPayload = errors[0]!.data as { error: { type: string; message: string } }
+    expect(errPayload.error.message).toContain("Reached maximum number of turns (1)")
   })
+
+  it("non-stream: resumed CLI-rejected unparseable JSON returns 502 without leaking max_turns and preserves session lineage", async () => {
+    delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+    const sessionHeader = "es-unparseable-nonstream-resume"
+    const sessionKey = `${sessionHeader}-${TEST_RUN_ID}`
+    const requestId = `unparseable-nonstream-${TEST_RUN_ID}`
+    mockMessages = [assistantMessage([{ type: "text", text: "seed" }])]
+    const seed = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false,
+      tools: [EDIT_TOOL], messages: [{ role: "user", content: "seed" }],
+    }, sessionHeader)
+    expect(seed.status).toBe(200)
+    const sourceSessionId = lookupSharedSession(sessionKey)?.claudeSessionId
+    expect(sourceSessionId).toBeDefined()
+    diagnosticLog.clear()
+
+    mockMessages = [
+      ...rawTabEditTurn("toolu_ns_truncated", ['{"path": "/repo/lib/render.ts", "edits": [{"oldText":"\tlet']),
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error(
+      "Claude Code returned an error result: Reached maximum number of turns (1)\nSubprocess stderr: Warning: Custom betas",
+    )
+    const res = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+      messages: [
+        { role: "user", content: "seed" },
+        { role: "assistant", content: "seed" },
+        { role: "user", content: "edit the file" },
+      ],
+    }, sessionHeader, { "x-request-id": requestId })
+    expect(res.status).toBe(502)
+    const body = await res.json() as { type: string; error: { type: string; message: string } }
+    expect(body.type).toBe("error")
+    expect(body.error.type).toBe("api_error")
+    expect(body.error.message).toContain('"edit"')
+    expect(body.error.message).not.toContain("Reached maximum number of turns")
+    expect(body.error.message).not.toContain("Custom betas")
+    const rejectedForkId = capturedQueryParamsAll[1]?.options.sessionId
+    expect(capturedQueryParamsAll[1]?.options.resume).toBe(sourceSessionId)
+    expect(rejectedForkId).not.toBe(sourceSessionId)
+    await waitForLifecycleState(rejectedForkId, "retired")
+    expect(lookupSharedSession(sessionKey)?.claudeSessionId).toBe(sourceSessionId)
+    const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
+      .map(entry => entry.message).find(line => line.includes(requestId))
+    expect(failure).toContain("reason=max_turns")
+    expect(failure).toContain("uncaptured_veto=incomplete_json cli_rejected=1")
+  })
+
+  it("non-stream: CLI-rejected unparseable JSON without stream_event deltas returns 502", async () => {
+    delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+    const raw = '{"path":"/repo/a.ts","edits":[{"oldText":"a'
+    mockMessages = [
+      { ...assistantMessage([
+        { type: "tool_use", id: "toolu_ns_no_stream", name: "mcp__oc__edit", input: { __unparsedToolInput: { raw, len: raw.length } } },
+      ]), test_skip_pre_tool_hook: true },
+      unparsedInputMessage("toolu_ns_no_stream", raw),
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
+    const res = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+      messages: [{ role: "user", content: "edit the file" }],
+    }, "es-unparseable-nonstream-nodelta")
+    expect(res.status).toBe(502)
+    const body = await res.json() as { error: { type: string; message: string } }
+    expect(body.error.type).toBe("api_error")
+    expect(body.error.message).toContain('"edit"')
+    expect(body.error.message).not.toContain("Reached maximum number of turns")
+  })
+
+  it("non-stream: kill switch and mismatched rejection id keep the original 500 error", async () => {
+    const raw = '{"path":"/repo/a.ts","edits":[{"oldText":"a'
+    process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY = "0"
+    mockMessages = [
+      ...rawTabEditTurn("toolu_ns_off", [raw]),
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
+    const off = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+      messages: [{ role: "user", content: "edit the file" }],
+    }, "es-unparseable-nonstream-off")
+    expect(off.status).toBe(500)
+    expect(await off.text()).toContain("Reached maximum number of turns (1)")
+
+    delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+    mockMessages = [
+      ...rawTabEditTurn("toolu_ns_mismatch", [raw]).slice(0, -1),
+      unparsedInputMessage("toolu_ns_other", raw),
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    const mismatch = await post(app, {
+      model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+      messages: [{ role: "user", content: "edit the file" }],
+    }, "es-unparseable-nonstream-mismatch")
+    expect(mismatch.status).toBe(500)
+    expect(await mismatch.text()).toContain("Reached maximum number of turns (1)")
+  })
+
+  for (const fallback of [
+    {
+      name: "resume replay",
+      error: "No message found with message.uuid",
+      keySuffix: "resume-replay",
+    },
+    {
+      name: "model fallback",
+      error: "You're out of extra usage",
+      keySuffix: "model-fallback",
+    },
+  ] as const) {
+    it(`stream: ${fallback.name} after lifting maxTurns resets maxTurns and CLI rejection state for unparseable tool JSON`, async () => {
+      delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+      const sessionHeader = `es-unparseable-stream-${fallback.keySuffix}-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionHeader)
+      const requestId = `unparseable-stream-${fallback.keySuffix}-${TEST_RUN_ID}`
+      const pi = { "x-meridian-agent": "pi", "x-session-affinity": sessionHeader, "user-agent": "pi/1.1.0" }
+      mockMessages = [assistantMessage([{ type: "text", text: "seed" }])]
+      const seed = await post(app, {
+        model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+        messages: [{ role: "user", content: "seed" }],
+      }, sessionHeader, pi)
+      expect(seed.status).toBe(200)
+      const sourceSessionId = lookupSharedSession(sessionHeader)?.claudeSessionId
+      expect(sourceSessionId).toBeDefined()
+
+      diagnosticLog.clear()
+      telemetryStore.clear()
+      const raw = '{"path": "/repo/lib/render.ts", "edits": [{"oldText":"\\tlet'
+      mockAttemptScripts = [
+        {
+          messages: [{ type: "result", subtype: "error_max_turns", is_error: true }],
+          terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+        },
+        {
+          messages: [unparsedInputMessage("toolu_stale_stream_rejection", raw)],
+          terminalError: new Error(fallback.error),
+        },
+        {
+          messages: [
+            ...rawTabEditTurn(`toolu_stream_${fallback.keySuffix}`, [raw]),
+            { type: "result", subtype: "error_max_turns", is_error: true },
+          ],
+          terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+        },
+      ]
+
+      const res = await post(app, {
+        model: "claude-opus-4-5", max_tokens: 400, stream: true, tools: [EDIT_TOOL],
+        messages: [
+          { role: "user", content: "seed" },
+          { role: "assistant", content: "seed" },
+          { role: "user", content: "edit the file" },
+        ],
+      }, sessionHeader, { ...pi, "x-request-id": requestId })
+      const events = parseSSE(await res.text())
+      const errors = events.filter(e => e.event === "error")
+      expect(errors).toHaveLength(1)
+      const errPayload = errors[0]!.data as { error: { type: string; message: string } }
+      expect(errPayload.error.type).toBe("api_error")
+      expect(errPayload.error.message).toContain('"edit"')
+      expect(errPayload.error.message).not.toContain("Reached maximum number of turns")
+      expect(stopReasons(events)).not.toContain("tool_use")
+      expect(capturedQueryParamsAll).toHaveLength(4)
+      expect(capturedQueryParamsAll[1]?.options.resume).toBe(sourceSessionId)
+      expect(capturedQueryParamsAll[1]?.options.maxTurns).toBe(1)
+      expect(capturedQueryParamsAll[2]?.options.resume).toBe(sourceSessionId)
+      expect(capturedQueryParamsAll[2]?.options.maxTurns).toBe(3)
+      expect(capturedQueryParamsAll[3]?.options.resume).toBeUndefined()
+      expect(capturedQueryParamsAll[3]?.options.maxTurns).toBe(1)
+      const row = telemetryStore.getRecent({ limit: 50 }).find(entry => entry.requestId === requestId)
+      expect(row?.status).toBe(502)
+      expect(row?.error).toBe("api_error")
+      const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
+        .map(entry => entry.message).find(line => line.includes(requestId))
+      expect(failure).toContain("reason=max_turns")
+      expect(failure).toContain("uncaptured_veto=incomplete_json cli_rejected=1")
+    })
+
+    it(`non-stream: ${fallback.name} after lifting maxTurns resets maxTurns and CLI rejection state for unparseable tool JSON`, async () => {
+      delete process.env.MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY
+      const sessionHeader = `es-unparseable-nonstream-${fallback.keySuffix}`
+      const sessionKey = `${sessionHeader}-${TEST_RUN_ID}`
+      usedSessionKeys.add(sessionKey)
+      const requestId = `unparseable-ns-${fallback.keySuffix}-${TEST_RUN_ID}`
+      mockMessages = [assistantMessage([{ type: "text", text: "seed" }])]
+      const seed = await post(app, {
+        model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+        messages: [{ role: "user", content: "seed" }],
+      }, sessionHeader)
+      expect(seed.status).toBe(200)
+      const sourceSessionId = lookupSharedSession(sessionKey)?.claudeSessionId
+      expect(sourceSessionId).toBeDefined()
+
+      diagnosticLog.clear()
+      const raw = '{"path": "/repo/lib/render.ts", "edits": [{"oldText":"\\tlet'
+      mockAttemptScripts = [
+        {
+          messages: [{ type: "result", subtype: "error_max_turns", is_error: true }],
+          terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+        },
+        {
+          messages: [unparsedInputMessage("toolu_stale_ns_rejection", raw)],
+          terminalError: new Error(fallback.error),
+        },
+        {
+          messages: [
+            ...rawTabEditTurn(`toolu_ns_${fallback.keySuffix}`, [raw]),
+            { type: "result", subtype: "error_max_turns", is_error: true },
+          ],
+          terminalError: new Error("Claude Code returned an error result: Reached maximum number of turns (1)"),
+        },
+      ]
+
+      const res = await post(app, {
+        model: "claude-opus-4-5", max_tokens: 400, stream: false, tools: [EDIT_TOOL],
+        messages: [
+          { role: "user", content: "seed" },
+          { role: "assistant", content: "seed" },
+          { role: "user", content: "edit the file" },
+        ],
+      }, sessionHeader, { "x-request-id": requestId })
+      expect(res.status).toBe(502)
+      const body = await res.json() as { type: string; error: { type: string; message: string } }
+      expect(body.type).toBe("error")
+      expect(body.error.type).toBe("api_error")
+      expect(body.error.message).toContain('"edit"')
+      expect(body.error.message).not.toContain("Reached maximum number of turns")
+      expect(capturedQueryParamsAll).toHaveLength(4)
+      expect(capturedQueryParamsAll[1]?.options.resume).toBe(sourceSessionId)
+      expect(capturedQueryParamsAll[1]?.options.maxTurns).toBe(1)
+      expect(capturedQueryParamsAll[2]?.options.resume).toBe(sourceSessionId)
+      expect(capturedQueryParamsAll[2]?.options.maxTurns).toBe(3)
+      expect(capturedQueryParamsAll[3]?.options.resume).toBeUndefined()
+      expect(capturedQueryParamsAll[3]?.options.maxTurns).toBe(1)
+      const failure = diagnosticLog.getRecent({ limit: 50, category: "error" })
+        .map(entry => entry.message).find(line => line.includes(requestId))
+      expect(failure).toContain("reason=max_turns")
+      expect(failure).toContain("uncaptured_veto=incomplete_json cli_rejected=1")
+    })
+  }
 
   // Deferred tools lift the cap to 4. After the rejection the model retries
   // with valid JSON under the registered name; the hook drops that retry as
