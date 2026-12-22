@@ -27,8 +27,8 @@ function build(identity?: BuildManifest["build"]): void {
 export function canCertifyBuild(directory: string): boolean {
   if (!existsSync(resolve(directory, ".git"))) return false
   try {
-    buildStore(directory)
-    snapshotSource(directory)
+    buildStore(directory, "build")
+    snapshotSource(directory, "build")
     return true
   } catch (error) {
     if (error instanceof BuildProvenanceError && error.reason === "git") return false

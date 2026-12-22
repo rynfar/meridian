@@ -7,16 +7,21 @@ import { compareVersions } from "./buildInfo"
 import { repositoryLinks } from "./localBuildInfo"
 
 import { BuildProvenanceError } from "./buildProvenanceError"
-import { fingerprintBudget, hashFileInto, readProvenanceText } from "./buildFingerprint"
+import { fingerprintBudget, hashFileInto, readProvenanceText, RUNTIME_PROVENANCE_TIMEOUT_MS, type ProvenanceRead } from "./buildFingerprint"
 export { BuildProvenanceError } from "./buildProvenanceError"
 
-export function gitOutput(root: string, args: readonly string[], timeout = 2000): string {
+const BUILD_GIT_TIMEOUT_MS = 30_000
+
+export function gitOutput(root: string, args: readonly string[], limit: number | "build" = RUNTIME_PROVENANCE_TIMEOUT_MS): string {
+  const timeout = limit === "build" ? BUILD_GIT_TIMEOUT_MS : limit
   if (!Number.isFinite(timeout) || timeout <= 0) throw new BuildProvenanceError("git")
   // spawnSync joins the direct child and captured pipes before returning. Use
   // KILL rather than its default TERM: a TERM-resistant Git must not extend the
   // deadline and its eventual clean exit must not turn ETIMEDOUT into success.
   // This is not a process-tree or real-time scheduling guarantee.
   const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
+  const code = result.error && "code" in result.error ? result.error.code : undefined
+  if (limit === "build" && (result.signal || code === "ETIMEDOUT")) throw new BuildProvenanceError("git-interrupted")
   if (result.error || result.status !== 0) throw new BuildProvenanceError("git")
   return result.stdout.trimEnd()
 }
@@ -54,11 +59,11 @@ export function sourceIdentity(root: string) {
   }
 }
 
-export function snapshotSource(root: string) {
-  const budget = fingerprintBudget()
-  const git = (args: readonly string[]) => gitOutput(root, args, Math.min(2000, budget.remainingMs()))
+export function snapshotSource(root: string, read: ProvenanceRead = "runtime") {
+  const budget = fingerprintBudget(read)
+  const git = (args: readonly string[]) => gitOutput(root, args, read === "build" ? "build" : Math.min(RUNTIME_PROVENANCE_TIMEOUT_MS, budget.remainingMs()))
   if (realpathSync(git(["rev-parse", "--show-toplevel"])) !== realpathSync(root)) throw new BuildProvenanceError("invalid")
-  const version = z.object({ version: z.string() }).parse(JSON.parse(readProvenanceText(join(root, "package.json"), 1024 * 1024))).version
+  const version = z.object({ version: z.string() }).parse(JSON.parse(readProvenanceText(join(root, "package.json"), 1024 * 1024, read))).version
   const sha = git(["rev-parse", "HEAD"])
   const branch = git(["rev-parse", "--abbrev-ref", "HEAD"])
   const status = git(["status", "--porcelain=v1", "--untracked-files=all"])
@@ -80,15 +85,16 @@ export function snapshotSource(root: string) {
   }
   let remote = ""
   let releaseVersion: string | undefined
+  const optionalGitFailure = (error: unknown) => error instanceof BuildProvenanceError && (read === "runtime" || error.reason === "git")
   try { remote = git(["config", "--get", "remote.origin.url"]) }
-  catch (error) { if (!(error instanceof BuildProvenanceError)) throw error }
+  catch (error) { if (!optionalGitFailure(error)) throw error }
   try {
     const tag = git(["describe", "--tags", "--abbrev=0", "--match", "meridian-v[0-9]*", "--match", "v[0-9]*"])
     const tagVersion = /^(?:meridian-)?v(\d+\.\d+\.\d+(?:-[\w.-]+)?)$/.exec(tag)?.[1]
     // The release commit bumps package.json, so a reachable tag older than it
     // means newer tags were never fetched, not that the tree descends from it.
     if (tagVersion && compareVersions(tagVersion, version) >= 0) releaseVersion = tagVersion
-  } catch (error) { if (!(error instanceof BuildProvenanceError)) throw error }
+  } catch (error) { if (!optionalGitFailure(error)) throw error }
   return {
     version, sha, ...(branch !== "HEAD" ? { branch } : {}), dirty: status.length > 0,
     sourceHash: hash.digest("hex"), ...(releaseVersion ? { releaseVersion } : {}),
