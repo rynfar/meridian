@@ -190,8 +190,11 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   paste form automatically; a spent paste login offers a fresh sign-in instead
   of a dead panel. A paste that loses the single-use completion race to the
   loopback callback rechecks login status before showing failure, so a
-  completed or still-exchanging callback is followed to success. PKCE verifier
-  custody, single-use `state` checks and the 10-minute TTL are unchanged.
+  completed or still-exchanging callback is followed to success. A status
+  check that throws, is non-OK, or reports an unrecognized status retains the
+  uncertain panel state and keeps polling; only a definitive failed (or
+  expired 410) status answer ends it. PKCE verifier custody, single-use
+  `state` checks and the 10-minute TTL are unchanged.
 - **Only a record read for the current token is trusted.** The shown email
   comes from that account read in preference to `claude auth status`, whose
   cached email still names the previous account after a Meridian sign-in; a

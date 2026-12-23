@@ -333,7 +333,7 @@ test("a paste that loses to a callback still exchanging waits for its outcome", 
     fetch: async () => ({ ok: true, json: async () => ({ status: "waiting", profileId: "socials" }) }),
   }
   await runInNewContext([
-    pageFunction("reconcileFailedCompletion"),
+    pageFunction("retainUncertainLogin"), pageFunction("reconcileFailedCompletion"),
     "reconcileFailedCompletion('shared', 'This login is no longer open.');",
   ].join("\n"), context)
   expect(context.activeLogin.spent).toBe(false)
@@ -341,3 +341,63 @@ test("a paste that loses to a callback still exchanging waits for its outcome", 
   expect(calls.some(call => call.startsWith("busy:Completing"))).toBe(true)
   expect(calls).not.toContain("finishLogin")
 })
+
+
+// Runs the real reconcile + poll functions when the immediate paste completion
+// failed, the status check is unavailable, and a later poll sees success.
+async function reconcileThenComplete(firstStatus: () => Promise<unknown>) {
+  const observed = { calls: [] as string[], finished: false, phase: 0 }
+  const context = {
+    activeLogin: null,
+    fetch: async () => {
+      if (observed.phase === 0) {
+        observed.phase = 1
+        return await firstStatus()
+      }
+      return { ok: true, status: 200, json: async () => ({ status: "completed", profileId: "socials" }) }
+    },
+    setLoginMsg: (text: string, kind: string) => observed.calls.push(kind + ":" + text),
+    scheduleLoginPoll: () => observed.calls.push("schedulePoll"),
+    stopLoginPoll: () => observed.calls.push("stopPoll"),
+    finishLogin: () => { observed.calls.push("finishLogin"); observed.finished = true },
+    applyTerminalLoginFailure: (text: string) => observed.calls.push("terminal:" + text),
+    renderLoginRetryPanel: () => observed.calls.push("retryPanel"),
+  }
+  const result = await runInNewContext([
+    pageFunction("reconcileFailedCompletion"), pageFunction("retainUncertainLogin"),
+    pageFunction("applyTerminalLoginFailure"), pageFunction("checkLoginStatus"),
+    "var activeLogin = { profile: 'socials', loginId: 'shared', mode: 'paste', spent: true };",
+    "reconcileFailedCompletion('shared', 'This login is no longer open.').then(async () => {",
+    "  var uncertain = { spent: activeLogin.spent, calls: observed.calls.slice() };",
+    "  await checkLoginStatus();",
+    "  return { uncertain, finished: observed.finished, activeLogin, calls: observed.calls.slice() };",
+    "});",
+  ].join("\n"), { ...context, observed })
+  return result as { uncertain: { spent: boolean; calls: string[] }; finished: boolean; calls: string[] }
+}
+
+test("an unavailable status check after a lost paste race keeps polling and finishes when the callback completes", async () => {
+  const result = await reconcileThenComplete(async () => { throw new Error("network down") })
+  expect(result.uncertain.spent).toBe(false)
+  expect(result.uncertain.calls.some(call => call.startsWith("terminal:"))).toBe(false)
+  expect(result.uncertain.calls.some(call => call === "schedulePoll")).toBe(true)
+  expect(result.uncertain.calls.some(call => call.startsWith("busy:"))).toBe(true)
+  expect(result.finished).toBe(true)
+  expect(result.calls).toContain("finishLogin")
+})
+
+for (const [label, firstStatus] of [
+  ["non-OK", async () => ({ ok: false, status: 502, json: async () => ({ error: "Bad gateway" }) })],
+  ["non-OK 410", async () => ({ ok: false, status: 410, json: async () => ({ error: "Login is no longer open" }) })],
+  ["malformed", async () => ({ ok: true, status: 200, json: async () => null })],
+  ["unknown status", async () => ({ ok: true, status: 200, json: async () => ({ status: "something-new" }) })],
+] as const) {
+  test(`a ${label} status response after a lost paste race keeps polling and finishes when the callback completes`, async () => {
+    const result = await reconcileThenComplete(firstStatus)
+    expect(result.uncertain.spent).toBe(false)
+    expect(result.uncertain.calls.some(call => call.startsWith("terminal:"))).toBe(false)
+    expect(result.uncertain.calls.some(call => call === "schedulePoll")).toBe(true)
+    expect(result.finished).toBe(true)
+    expect(result.calls).toContain("finishLogin")
+  })
+}

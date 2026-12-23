@@ -1876,10 +1876,28 @@ async function checkLoginStatus() {
   // The login may have been cancelled or replaced while this was in flight.
   if (!activeLogin || activeLogin.loginId !== loginId) return;
 
-  if (res.ok && data.status === 'waiting') { scheduleLoginPoll(); return; }
-  if (res.ok && data.status === 'completed') { finishLogin(); return; }
+  var status = data && data.status;
+  if (res.ok && status === 'waiting') { scheduleLoginPoll(); return; }
+  if (res.ok && status === 'completed') { finishLogin(); return; }
+  if (res.ok && status === 'failed') {
+    applyTerminalLoginFailure(data.error || 'Login failed.');
+    return;
+  }
+  // Only the status route's definitive expired/unknown answer (410) is proof
+  // this login is over. A transient outage or an unrecognized 2xx body leaves
+  // the outcome uncertain, so keep polling instead of declaring failure.
+  if (!res.ok && res.status === 410) {
+    applyTerminalLoginFailure(data && data.error ? data.error : 'Login failed.');
+    return;
+  }
+  retainUncertainLogin('Waiting for the sign-in result\\u2026');
+}
 
-  applyTerminalLoginFailure(data.error || 'Login failed.');
+function retainUncertainLogin(messageText) {
+  if (!activeLogin) return;
+  activeLogin.spent = false;
+  setLoginMsg(messageText, 'busy');
+  scheduleLoginPoll();
 }
 
 function applyTerminalLoginFailure(errorText) {
@@ -1910,18 +1928,28 @@ async function reconcileFailedCompletion(loginId, fallbackError) {
     res = await fetch('/profiles/login/status?loginId=' + encodeURIComponent(loginId));
     data = await res.json();
   } catch (err) {
-    if (activeLogin && activeLogin.loginId === loginId) applyTerminalLoginFailure(fallbackError);
+    // The status check itself being unavailable proves nothing about the
+    // exchange: keep the panel in its uncertain state and retry the status.
+    if (activeLogin && activeLogin.loginId === loginId) {
+      retainUncertainLogin('Could not check the sign-in outcome yet \\u2014 retrying\\u2026');
+    }
     return;
   }
   if (!activeLogin || activeLogin.loginId !== loginId) return;
-  if (res.ok && data.status === 'completed') { finishLogin(); return; }
-  if (res.ok && data.status === 'waiting') {
-    activeLogin.spent = false;
-    setLoginMsg('Completing this sign-in in another tab\\u2026', 'busy');
-    scheduleLoginPoll();
+  var status = data && data.status;
+  if (res.ok && status === 'completed') { finishLogin(); return; }
+  if (res.ok && status === 'waiting') {
+    retainUncertainLogin('Completing this sign-in in another tab\\u2026');
     return;
   }
-  applyTerminalLoginFailure(res.ok && data.status === 'failed' && data.error ? data.error : fallbackError);
+  if (res.ok && status === 'failed') {
+    applyTerminalLoginFailure(data.error || fallbackError);
+    return;
+  }
+  // Any other non-OK or unknown answer is uncertainty, not proof of failure.
+  // The scheduled status poll will retry and only a definitive failed/410
+  // answer there ends the panel.
+  retainUncertainLogin('Could not check the sign-in outcome yet \\u2014 retrying\\u2026');
 }
 
 function finishLogin() {
