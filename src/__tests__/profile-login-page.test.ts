@@ -192,3 +192,99 @@ test("an older /profiles/list answer landing after a newer one is not drawn", as
   expect(drawn).toEqual(["newer"])
   expect(page.last()?.tag).toBe("newer")
 })
+
+
+// The real page's login panel and fallback functions, run against fixtures so
+// the waiting panel, click freshness check and fresh-paste fallback cannot
+// regress without the rendered page breaking.
+test("the automatic sign-in waiting panel keeps a paste box and a fresh code-page link", () => {
+  const value = runInNewContext(
+    [pageFunction("renderWaitingPanel"),
+      "renderWaitingPanel('socials', 'https://claude.example/loopback', 'https://claude.example/code')"].join("\n"),
+    { esc: (text: unknown) => String(text), PROFILE_INPUT_ATTRS: 'autocomplete="off"' },
+  )
+  expect(value).toContain('aria-label="Authorization code or callback URL"')
+  expect(value).toContain('onclick="submitLogin()"')
+  expect(value).toContain("Waiting for you to finish signing in")
+  expect(value).toContain('href="https://claude.example/code"')
+  expect(value).toContain('onclick="switchToPaste();return true;"')
+})
+
+test("a stale pre-minted link is refreshed on click instead of opening a dead state", () => {
+  const result = runInNewContext(
+    [pageDictionary("loginLinks"),
+      "var LOGIN_LINK_MIN_REMAINING_MS = 240000; var loginBlocked = null; var calls = [];",
+      pageFunction("loginLinkNeedsRefresh"),
+      "var refreshStaleLoginLink = () => calls.push('fresh');",
+      "loginLinks.socials = { loginId: 'stale', expiresAt: Date.now() - 1 };",
+      pageFunction("onLoginLinkClick"),
+      `var handled = onLoginLinkClick({ preventDefault: () => calls.push('prevented') }, 'socials');
+       ({ handled, calls });`].join("\n"),
+    { Date },
+  )
+  expect(result).toEqual({ handled: false, calls: ["prevented", "fresh"] })
+})
+
+test("a fresh link lets the browser follow its href and opens the waiting panel", () => {
+  const slot = { innerHTML: "" }
+  const context: Record<string, unknown> = {
+    loginSlot: () => slot,
+    cancelLogin() {},
+    bindPasteInput() {},
+    scheduleLoginPoll() {},
+    showLoginMessage() {},
+    refreshStaleLoginLink() { throw new Error("must not refresh a fresh link") },
+    esc: (text: unknown) => String(text),
+    PROFILE_INPUT_ATTRS: "",
+    Date,
+  }
+  const result = runInNewContext(
+    [pageDictionary("loginLinks"),
+      "var loopbackOk = true; var loginBlocked = null; var activeLogin = null;",
+      "var LOGIN_LINK_MIN_REMAINING_MS = 240000;",
+      "loginLinks.socials = { loginId: 'live', expiresAt: Date.now() + 600000, hosted: 'https://claude.example/code', loopback: 'https://claude.example/loopback' };",
+      pageFunction("loginLinkNeedsRefresh"), pageFunction("renderWaitingPanel"),
+      pageFunction("renderPastePanel"), pageFunction("renderOauthPanel"),
+      pageFunction("openLoginPanel"), pageFunction("onLoginLinkClick"),
+      "var handled = onLoginLinkClick({ preventDefault() { throw new Error('prevented'); } }, 'socials'); ({ handled, activeLogin });"].join("\n"),
+    context,
+  )
+  expect(result).toMatchObject({ handled: true, activeLogin: { profile: "socials", loginId: "live", mode: "redirect" } })
+  expect(slot.innerHTML).toContain('onclick="submitLogin()"')
+  expect(slot.innerHTML).toContain("https://claude.example/loopback")
+})
+
+test("a failed automatic sign-in falls back to a fresh code login with an explanatory note", async () => {
+  const slot = { innerHTML: "" }
+  const context: Record<string, unknown> = {
+    loginSlot: () => slot,
+    bindPasteInput() {},
+    applyLoginHrefs() {},
+    scheduleLoginPoll() {},
+    esc: (text: unknown) => String(text),
+    PROFILE_INPUT_ATTRS: "",
+    Date,
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        mode: "paste",
+        loginId: "fresh-login",
+        pasteAuthorizeUrl: "https://claude.example/new-code-page",
+        expiresAt: Date.now() + 600000,
+      }),
+    }),
+  }
+  const result = await runInNewContext(
+    [pageDictionary("loginLinks"), pageDictionary("mintingLinks"),
+      "var loginBlocked = null; var loopbackOk = null; var activeLogin = null;",
+      "activeLogin = { profile: 'socials', loginId: 'old', pasteUrl: 'https://old', mode: 'redirect', spent: true };",
+      pageFunction("renderOauthPanel"), pageFunction("renderPastePanel"),
+      pageFunction("mintLoginLink"), pageFunction("startFreshPasteLogin"),
+      "startFreshPasteLogin('socials', 'That sign-in is for the wrong account.').then(() => activeLogin);"].join("\n"),
+    context,
+  )
+  expect(result).toMatchObject({ profile: "socials", loginId: "fresh-login", mode: "paste", spent: false })
+  expect(slot.innerHTML).toContain("That sign-in is for the wrong account.")
+  expect(slot.innerHTML).toContain("https://claude.example/new-code-page")
+  expect(slot.innerHTML).toContain('onclick="submitLogin()"')
+})

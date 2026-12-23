@@ -33,10 +33,12 @@ import {
   buildAuthorizeUrl,
   createOAuthPkce,
   exchangeAuthorizationCodeForCredentials,
+  expectedAccountForProfile,
   parseAuthorizationCodeInput,
   OAUTH_LOOPBACK_CALLBACK_PATH,
   OAUTH_REDIRECT_URI,
 } from "./profileCli"
+import type { OAuthAccountIdentity } from "./oauthPlan"
 import { getEffectiveProfiles, resolveProfile, type ProfileConfig } from "./profiles"
 
 /**
@@ -74,6 +76,8 @@ interface PendingLogin {
   expiresAt: number
   /** Present only when this login was started with a usable loopback origin. */
   loopbackRedirectUri?: string
+  /** Account this profile was last signed in to, captured before sign-in. */
+  expectedAccount?: Partial<OAuthAccountIdentity>
 }
 
 interface FinishedLogin {
@@ -118,6 +122,7 @@ export type LoginErrorCode =
   | "no_code"
   | "state_mismatch"
   | "login_denied"
+  | "account_mismatch"
   | "exchange_failed"
   | "write_failed"
 
@@ -524,6 +529,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
     state: pkce.state,
     expiresAt,
     loopbackRedirectUri,
+    expectedAccount: expectedAccountForProfile(profileId, claudeConfigDir),
   })
 
   return {
@@ -596,6 +602,7 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     codeVerifier: pending.codeVerifier,
     claudeConfigDir: pending.claudeConfigDir,
     redirectUri,
+    expectedAccount: pending.expectedAccount,
     fetchFn: params.fetchFn,
   })
 
@@ -683,6 +690,7 @@ export async function completeProfileLoginFromCallback(
     codeVerifier: pending.codeVerifier,
     claudeConfigDir: pending.claudeConfigDir,
     redirectUri: pending.loopbackRedirectUri,
+    expectedAccount: pending.expectedAccount,
     fetchFn: params.fetchFn,
   })
 
@@ -706,6 +714,18 @@ function exchangeFailure(
       code: "state_mismatch",
       status: 400,
       message: "OAuth state did not match this login. Start the login again.",
+    }
+  }
+  if (result.reason === "account_mismatch") {
+    const actual = result.actualAccount?.email
+    const expected = result.expectedAccount?.email
+    return {
+      ok: false,
+      code: "account_mismatch",
+      status: 409,
+      message: `That Claude sign-in is for ${actual ? `"${actual}"` : "a different account"}, `
+        + (expected ? `but profile "${profileId}" is signed in as "${expected}". ` : `not for profile "${profileId}". `)
+        + "Nothing was changed. Sign out of Claude (or use a private window), sign in to the account for this profile, and try again.",
     }
   }
   if (result.reason === "write_failed") {

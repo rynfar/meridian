@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { networkInterfaces, tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -62,6 +62,35 @@ function okTokenFetch() {
 
 function credentialsAt(dir: string): { accessToken: string; refreshToken: string; scopes: string[] } {
   return JSON.parse(readFileSync(join(dir, ".credentials.json"), "utf-8")).claudeAiOauth
+}
+
+function expectProfileAccount(dir: string, account: { email: string; accountUuid: string; organizationUuid: string }) {
+  writeFileSync(join(dir, ".claude.json"), JSON.stringify({
+    oauthAccount: {
+      emailAddress: account.email,
+      accountUuid: account.accountUuid,
+      organizationUuid: account.organizationUuid,
+    },
+  }))
+}
+
+function accountTokenFetch(profile: Record<string, unknown>) {
+  const requests: TokenRequest[] = []
+  const fetchFn: typeof fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+        return Response.json(profile)
+      }
+      expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+      requests.push(JSON.parse(String(init?.body ?? "{}")) as TokenRequest)
+      return new Response(JSON.stringify(TOKEN_RESPONSE), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    },
+    { preconnect: globalThis.fetch.preconnect },
+  )
+  return { fetchFn, requests }
 }
 
 // Credential writes go to the Keychain on darwin, so the assertions that read a
@@ -902,5 +931,97 @@ describe("profileLogin", () => {
       expect(getProfileLoginStatus(started.loginId)).toMatchObject({ status: "completed" })
       expect(getProfileLoginStatus(started.loginId, Date.now() + LOGIN_RESULT_TTL_MS + 1)).toBeNull()
     })
+  })
+})
+
+
+describe("profile account guard", () => {
+  let tempDir: string
+  let profiles: ProfileConfig[]
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "meridian-login-account-"))
+    mkdirSync(join(tempDir, "personal"), { recursive: true })
+    mkdirSync(join(tempDir, "work"), { recursive: true })
+    profiles = [
+      { id: "personal", claudeConfigDir: join(tempDir, "personal") },
+      { id: "work", claudeConfigDir: join(tempDir, "work") },
+    ]
+    resetPendingLogins()
+    resetDiskProfileDiscovery()
+  })
+
+  afterEach(() => {
+    resetPendingLogins()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  it.skipIf(skipOnDarwin)("refuses a pasted or redirected login for a different account without touching credentials", async () => {
+    const dir = join(tempDir, "personal")
+    expectProfileAccount(dir, { email: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1" })
+    writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 },
+    }))
+    const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
+    if (!started.ok) throw new Error("expected success")
+    const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""
+
+    const wrongAccount = {
+      account: { uuid: "acct-wrong", email: "wrong@example.com" },
+      organization: { uuid: "org-1", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+    }
+    const callback = accountTokenFetch(wrongAccount)
+    const redirected = await completeProfileLoginFromCallback({ state, code: "wrong-code", fetchFn: callback.fetchFn })
+    expect(redirected).toMatchObject({ ok: false, code: "account_mismatch", status: 409 })
+    if (redirected.ok) throw new Error("expected refusal")
+    expect(redirected.message).toContain("wrong@example.com")
+    expect(redirected.message).toContain("right@example.com")
+    expect(redirected.message).toContain("Nothing was changed")
+    // The profile still holds its previous credential, byte for byte.
+    expect(credentialsAt(dir).accessToken).toBe("old-access")
+    expect(getProfileLoginStatus(started.loginId)).toMatchObject({ status: "failed", code: "account_mismatch" })
+
+    const pasteStarted = startProfileLogin({ profiles, profileId: "personal" })
+    if (!pasteStarted.ok) throw new Error("expected success")
+    const paste = accountTokenFetch(wrongAccount)
+    expect(await completeProfileLogin({ loginId: pasteStarted.loginId, input: "wrong-code", fetchFn: paste.fetchFn }))
+      .toMatchObject({ ok: false, code: "account_mismatch", status: 409 })
+    expect(credentialsAt(dir).accessToken).toBe("old-access")
+  })
+
+  it.skipIf(skipOnDarwin)("accepts the same account, comparing UUIDs even when the email differs", async () => {
+    const dir = join(tempDir, "work")
+    expectProfileAccount(dir, { email: "old-address@example.com", accountUuid: "acct-right", organizationUuid: "org-1" })
+    const started = startProfileLogin({ profiles, profileId: "work" })
+    if (!started.ok) throw new Error("expected success")
+    const same = accountTokenFetch({
+      account: { uuid: "acct-right", email: "new-address@example.com" },
+      organization: { uuid: "org-1", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+    })
+    expect(await completeProfileLogin({ loginId: started.loginId, input: "right-code", fetchFn: same.fetchFn }))
+      .toMatchObject({ ok: true, profileId: "work" })
+    expect(credentialsAt(dir).accessToken).toBe("web-login-access-token")
+  })
+
+  it.skipIf(skipOnDarwin)("allows a login when the profile has no recorded account identity", async () => {
+    const started = startProfileLogin({ profiles, profileId: "personal" })
+    if (!started.ok) throw new Error("expected success")
+    const any = accountTokenFetch({
+      account: { uuid: "acct-any", email: "any@example.com" },
+      organization: { uuid: "org-1", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+    })
+    expect(await completeProfileLogin({ loginId: started.loginId, input: "first-code", fetchFn: any.fetchFn }))
+      .toMatchObject({ ok: true, profileId: "personal" })
+  })
+
+  it.skipIf(skipOnDarwin)("allows a login when the identity lookup carries no comparable fields", async () => {
+    expectProfileAccount(join(tempDir, "personal"), {
+      email: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1",
+    })
+    const started = startProfileLogin({ profiles, profileId: "personal" })
+    if (!started.ok) throw new Error("expected success")
+    const legacy = accountTokenFetch({ organization: { organization_type: "claude_max" } })
+    expect(await completeProfileLogin({ loginId: started.loginId, input: "legacy-code", fetchFn: legacy.fetchFn }))
+      .toMatchObject({ ok: true, profileId: "personal" })
   })
 })
