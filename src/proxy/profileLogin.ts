@@ -76,8 +76,8 @@ interface PendingLogin {
   expiresAt: number
   /** Present only when this login was started with a usable loopback origin. */
   loopbackRedirectUri?: string
-  /** Account this profile was last signed in to, captured before sign-in. */
-  expectedAccount?: Partial<OAuthAccountIdentity>
+  /** Account this profile was last signed in to, resolved when sign-in starts. */
+  expectedAccount?: Promise<Partial<OAuthAccountIdentity> | undefined>
 }
 
 interface FinishedLogin {
@@ -123,6 +123,7 @@ export type LoginErrorCode =
   | "state_mismatch"
   | "login_denied"
   | "account_mismatch"
+  | "account_unverified"
   | "exchange_failed"
   | "write_failed"
 
@@ -602,7 +603,7 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     codeVerifier: pending.codeVerifier,
     claudeConfigDir: pending.claudeConfigDir,
     redirectUri,
-    expectedAccount: pending.expectedAccount,
+    expectedAccount: await pending.expectedAccount,
     fetchFn: params.fetchFn,
   })
 
@@ -690,7 +691,7 @@ export async function completeProfileLoginFromCallback(
     codeVerifier: pending.codeVerifier,
     claudeConfigDir: pending.claudeConfigDir,
     redirectUri: pending.loopbackRedirectUri,
-    expectedAccount: pending.expectedAccount,
+    expectedAccount: await pending.expectedAccount,
     fetchFn: params.fetchFn,
   })
 
@@ -726,6 +727,15 @@ function exchangeFailure(
       message: `That Claude sign-in is for ${actual ? `"${actual}"` : "a different account"}, `
         + (expected ? `but profile "${profileId}" is signed in as "${expected}". ` : `not for profile "${profileId}". `)
         + "Nothing was changed. Sign out of Claude (or use a private window), sign in to the account for this profile, and try again.",
+    }
+  }
+  if (result.reason === "account_unverified") {
+    return {
+      ok: false,
+      code: "account_unverified",
+      status: 502,
+      message: "Signed in, but Meridian could not verify which Claude account that sign-in belongs to. "
+        + `Nothing was changed for profile "${profileId}". Try again when Anthropic's profile lookup is available.`,
     }
   }
   if (result.reason === "write_failed") {

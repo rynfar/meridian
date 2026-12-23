@@ -288,3 +288,56 @@ test("a failed automatic sign-in falls back to a fresh code login with an explan
   expect(slot.innerHTML).toContain("https://claude.example/new-code-page")
   expect(slot.innerHTML).toContain('onclick="submitLogin()"')
 })
+
+
+test("a paste losing the race to a completing callback follows the callback instead of stranding the panel", async () => {
+  const calls: string[] = []
+  const slot = {
+    querySelector(selector: string) {
+      return selector === ".login-input" ? { value: "pasted-code", focus() {} } : null
+    },
+    querySelectorAll() { return [] },
+  }
+  const context = {
+    activeLogin: { profile: "socials", loginId: "shared", mode: "paste", spent: false },
+    loginSlot: () => slot,
+    setLoginMsg: (text: string, kind: string) => calls.push(kind + ":" + text),
+    stopLoginPoll: () => calls.push("stopPoll"),
+    scheduleLoginPoll: () => calls.push("schedulePoll"),
+    finishLogin: () => calls.push("finishLogin"),
+    applyTerminalLoginFailure: (text: string) => calls.push("terminal:" + text),
+    fetch: async (url: string) => {
+      calls.push(String(url))
+      if (String(url).includes("/profiles/login/complete")) {
+        return { ok: false, json: async () => ({ code: "expired_login", error: "This login is no longer open." }) }
+      }
+      return { ok: true, json: async () => ({ status: "completed", profileId: "socials" }) }
+    },
+  }
+  await runInNewContext([
+    pageFunction("submitLogin"), pageFunction("reconcileFailedCompletion"), "submitLogin();",
+  ].join("\n"), context)
+  expect(calls).toContain("finishLogin")
+  expect(calls.some(call => call.startsWith("terminal:"))).toBe(false)
+  expect(calls.some(call => call.includes("/profiles/login/status"))).toBe(true)
+})
+
+test("a paste that loses to a callback still exchanging waits for its outcome", async () => {
+  const calls: string[] = []
+  const context = {
+    activeLogin: { profile: "socials", loginId: "shared", mode: "paste", spent: true },
+    setLoginMsg: (text: string, kind: string) => calls.push(kind + ":" + text),
+    scheduleLoginPoll: () => calls.push("schedulePoll"),
+    finishLogin: () => calls.push("finishLogin"),
+    applyTerminalLoginFailure: (text: string) => calls.push("terminal:" + text),
+    fetch: async () => ({ ok: true, json: async () => ({ status: "waiting", profileId: "socials" }) }),
+  }
+  await runInNewContext([
+    pageFunction("reconcileFailedCompletion"),
+    "reconcileFailedCompletion('shared', 'This login is no longer open.');",
+  ].join("\n"), context)
+  expect(context.activeLogin.spent).toBe(false)
+  expect(calls).toContain("schedulePoll")
+  expect(calls.some(call => call.startsWith("busy:Completing"))).toBe(true)
+  expect(calls).not.toContain("finishLogin")
+})

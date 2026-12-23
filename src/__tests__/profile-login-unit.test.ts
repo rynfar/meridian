@@ -19,6 +19,9 @@ import {
   startProfileLogin,
 } from "../proxy/profileLogin"
 import { resetDiskProfileDiscovery, type ProfileConfig } from "../proxy/profiles"
+import { expectedAccountForProfile } from "../proxy/profileCli"
+import { rememberOrganization } from "../proxy/organizationName"
+import type { CredentialStore } from "../proxy/tokenRefresh"
 
 const TOKEN_RESPONSE = {
   access_token: "web-login-access-token",
@@ -1014,14 +1017,104 @@ describe("profile account guard", () => {
       .toMatchObject({ ok: true, profileId: "personal" })
   })
 
-  it.skipIf(skipOnDarwin)("allows a login when the identity lookup carries no comparable fields", async () => {
-    expectProfileAccount(join(tempDir, "personal"), {
+  it.skipIf(skipOnDarwin)("refuses a login when the new identity has no comparable fields, leaving the old credential untouched", async () => {
+    const dir = join(tempDir, "personal")
+    expectProfileAccount(dir, {
       email: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1",
     })
+    writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 },
+    }))
     const started = startProfileLogin({ profiles, profileId: "personal" })
     if (!started.ok) throw new Error("expected success")
     const legacy = accountTokenFetch({ organization: { organization_type: "claude_max" } })
     expect(await completeProfileLogin({ loginId: started.loginId, input: "legacy-code", fetchFn: legacy.fetchFn }))
-      .toMatchObject({ ok: true, profileId: "personal" })
+      .toMatchObject({ ok: false, code: "account_unverified", status: 502 })
+    expect(credentialsAt(dir).accessToken).toBe("old-access")
+    expect(getProfileLoginStatus(started.loginId)).toMatchObject({ status: "failed", code: "account_unverified" })
+  })
+
+  it.skipIf(skipOnDarwin)("fails closed when the profile endpoint rejects or is unreachable for a known profile", async () => {
+    const dir = join(tempDir, "personal")
+    expectProfileAccount(dir, {
+      email: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1",
+    })
+    writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 },
+    }))
+    const failures: Array<() => Promise<Response>> = [
+      async () => new Response("upstream unavailable", { status: 503 }),
+      async () => { throw new Error("getaddrinfo ENOTFOUND api.anthropic.com") },
+      async () => new Response("not-json", { status: 200 }),
+    ]
+    for (const profileFailure of failures) {
+      const started = startProfileLogin({ profiles, profileId: "personal" })
+      if (!started.ok) throw new Error("expected success")
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") return profileFailure()
+          expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+          expect(init?.method).toBe("POST")
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+      const result = await completeProfileLogin({ loginId: started.loginId, input: "unverified-code", fetchFn })
+      expect(result).toMatchObject({ ok: false, code: "account_unverified", status: 502 })
+      expect(credentialsAt(dir).accessToken).toBe("old-access")
+    }
+  })
+})
+
+describe("expectedAccountForProfile", () => {
+  it("uses Meridian's record matching the platform credential store over a stale .claude.json", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "meridian-expected-account-"))
+    const dir = join(tempDir, "personal")
+    mkdirSync(dir, { recursive: true })
+    const previousConfigDir = process.env.MERIDIAN_CONFIG_DIR
+    process.env.MERIDIAN_CONFIG_DIR = join(tempDir, "config")
+    try {
+      expectProfileAccount(dir, { email: "stale@example.com", accountUuid: "acct-stale", organizationUuid: "org-1" })
+      rememberOrganization("personal", {
+        name: "Meridian Org",
+        email: "current@example.com",
+        accountUuid: "acct-current",
+        organizationUuid: "org-1",
+      }, 5555)
+
+      // Simulates the Darwin Keychain store: there is no .credentials.json on
+      // disk; the platform store read supplies the credential mark.
+      const keychainStore: CredentialStore = {
+        read: async () => ({
+          claudeAiOauth: { accessToken: "keychain-access", refreshToken: "keychain-refresh", expiresAt: 5555 },
+        }),
+        write: async () => true,
+      }
+      expect(await expectedAccountForProfile("personal", dir, { store: keychainStore })).toEqual({
+        email: "current@example.com",
+        accountUuid: "acct-current",
+        organizationUuid: "org-1",
+      })
+
+      // A store holding a different credential mark cannot prove Meridian's
+      // record describes it, so the cached Claude Code identity is the fallback.
+      const rotatedStore: CredentialStore = {
+        read: async () => ({
+          claudeAiOauth: { accessToken: "other-access", refreshToken: "other-refresh", expiresAt: 9999 },
+        }),
+        write: async () => true,
+      }
+      expect(await expectedAccountForProfile("personal", dir, { store: rotatedStore })).toMatchObject({
+        email: "stale@example.com",
+        accountUuid: "acct-stale",
+      })
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.MERIDIAN_CONFIG_DIR
+      else process.env.MERIDIAN_CONFIG_DIR = previousConfigDir
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })

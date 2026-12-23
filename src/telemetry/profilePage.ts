@@ -1879,7 +1879,11 @@ async function checkLoginStatus() {
   if (res.ok && data.status === 'waiting') { scheduleLoginPoll(); return; }
   if (res.ok && data.status === 'completed') { finishLogin(); return; }
 
-  var error = data.error || 'Login failed.';
+  applyTerminalLoginFailure(data.error || 'Login failed.');
+}
+
+function applyTerminalLoginFailure(errorText) {
+  if (!activeLogin) return;
   stopLoginPoll();
   activeLogin.spent = true;
   // The automatic loopback path failed (expired state, callback error, wrong
@@ -1887,11 +1891,37 @@ async function checkLoginStatus() {
   // and show the code/paste box immediately. The server message explains why,
   // and nothing was changed if it was an account mismatch.
   if (activeLogin.mode === 'redirect') {
-    setLoginMsg(error + ' Preparing code sign-in\\u2026', 'err');
-    startFreshPasteLogin(activeLogin.profile, error);
+    setLoginMsg(errorText + ' Preparing code sign-in\\u2026', 'err');
+    startFreshPasteLogin(activeLogin.profile, errorText);
     return;
   }
-  renderLoginRetryPanel(activeLogin.profile, error);
+  renderLoginRetryPanel(activeLogin.profile, errorText);
+}
+
+// A competing completion — normally the loopback callback arriving just as the
+// user submits a paste — can consume the single-use login first, so the paste
+// sees 'expired_login' even though the callback may have succeeded or still be
+// exchanging. Before abandoning the panel on a non-retryable completion error,
+// ask the status route what really happened to this login.
+async function reconcileFailedCompletion(loginId, fallbackError) {
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
+  var res, data;
+  try {
+    res = await fetch('/profiles/login/status?loginId=' + encodeURIComponent(loginId));
+    data = await res.json();
+  } catch (err) {
+    if (activeLogin && activeLogin.loginId === loginId) applyTerminalLoginFailure(fallbackError);
+    return;
+  }
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
+  if (res.ok && data.status === 'completed') { finishLogin(); return; }
+  if (res.ok && data.status === 'waiting') {
+    activeLogin.spent = false;
+    setLoginMsg('Completing this sign-in in another tab\\u2026', 'busy');
+    scheduleLoginPoll();
+    return;
+  }
+  applyTerminalLoginFailure(res.ok && data.status === 'failed' && data.error ? data.error : fallbackError);
 }
 
 function finishLogin() {
@@ -1908,7 +1938,9 @@ function finishLogin() {
 
 async function submitLogin() {
   if (!activeLogin || activeLogin.spent) return;
-  var slot = loginSlot(activeLogin.profile);
+  var loginId = activeLogin.loginId;
+  var profileId = activeLogin.profile;
+  var slot = loginSlot(profileId);
   var input = slot ? slot.querySelector('.login-input') : null;
   var value = input ? input.value.trim() : '';
   if (!value) { setLoginMsg('Paste the code first.', 'err'); return; }
@@ -1922,14 +1954,18 @@ async function submitLogin() {
     res = await fetch('/profiles/login/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ loginId: activeLogin.loginId, code: value })
+      body: JSON.stringify({ loginId: loginId, code: value })
     });
     data = await res.json();
   } catch (err) {
+    if (!activeLogin || activeLogin.loginId !== loginId) return;
     setLoginMsg('Could not reach Meridian.', 'err');
     for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
     return;
   }
+
+  // The panel may have been cancelled or replaced while the exchange ran.
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
 
   if (!res.ok) {
     var errorText = data.error || 'Login failed.';
@@ -1944,10 +1980,12 @@ async function submitLogin() {
       if (submitBtn) submitBtn.disabled = false;
       if (input) input.focus();
     } else {
-      // Keep the explanation on screen and offer a fresh code sign-in instead
-      // of a permanently disabled box.
+      // A callback completing at the same moment can consume this login before
+      // the paste does. Check its actual status before showing a retry panel:
+      // the callback may have succeeded (or still be exchanging).
       activeLogin.spent = true;
-      renderLoginRetryPanel(activeLogin.profile, errorText);
+      stopLoginPoll();
+      await reconcileFailedCompletion(loginId, errorText);
     }
     return;
   }

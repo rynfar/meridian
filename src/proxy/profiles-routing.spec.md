@@ -169,22 +169,29 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   login credentials, the exchange compares the account behind the new token
   (from the `/api/oauth/profile` read already done for the plan) against the
   profile's last known account: Meridian's record when its credential mark
-  matches the stored credential, else `.claude.json`'s `oauthAccount`, else the
+  matches the credential read from the platform store (Keychain on macOS,
+  credential file elsewhere), else `.claude.json`'s `oauthAccount`, else the
   record alone. Account and organization UUIDs decide when both sides carry
-  them; email decides only when the UUIDs are not comparable. A mismatch
-  returns `account_mismatch` (409) with both emails named, leaves the stored
-  credential byte-for-byte untouched, and never writes the new tokens. Unknown
-  identity on either side never blocks a login; a new profile via `/profiles/add`
-  has no expected account.
+  them; email decides only when the UUIDs are not comparable. The check is
+  fail-closed when a prior account is known: a mismatch returns
+  `account_mismatch` (409) with both emails named, and an unavailable,
+  malformed or non-comparable profile response returns `account_unverified`
+  (502). Both leave the stored credential byte-for-byte untouched and never
+  write the new tokens. A profile with no recorded account identity (for
+  example one created by `/profiles/add`) has no expected account, so an
+  unknown identity cannot block that legitimate first login.
 - **A browser sign-in survives a dead callback link.** Card login links are
-  re-minted on click when 4 minutes or less of their 10-minute TTL remains, so
-  a link left on a backgrounded tab cannot fail at the callback after the user
-  authenticates. The automatic redirect panel always carries the code/callback
-  paste box, and accepts the localhost callback URL whose redirect failed. A
-  failed/expired/account-mismatched automatic login mints a fresh code-display
-  login and shows the paste form automatically; a spent paste login offers a
-  fresh sign-in instead of a dead panel. PKCE verifier custody, single-use
-  `state` checks and the 10-minute TTL are unchanged.
+  re-minted on click when 4 minutes or less of their 10-minute TTL remains;
+  more than that uses the existing link, and a link that still expires before
+  completion falls into the code-login fallback. The automatic redirect panel
+  always carries the code/callback paste box, and accepts the localhost
+  callback URL whose redirect failed. A failed/expired/account-mismatched/
+  unverified automatic login mints a fresh code-display login and shows the
+  paste form automatically; a spent paste login offers a fresh sign-in instead
+  of a dead panel. A paste that loses the single-use completion race to the
+  loopback callback rechecks login status before showing failure, so a
+  completed or still-exchanging callback is followed to success. PKCE verifier
+  custody, single-use `state` checks and the 10-minute TTL are unchanged.
 - **Only a record read for the current token is trusted.** The shown email
   comes from that account read in preference to `claude auth status`, whose
   cached email still names the previous account after a Meridian sign-in; a

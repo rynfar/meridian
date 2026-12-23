@@ -20,7 +20,7 @@ import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
 import {
-  accountIdentityMismatch,
+  checkOAuthAccountIdentity,
   fetchOAuthProfileFields,
   type OAuthAccountIdentity,
   type OAuthPlanFields,
@@ -41,7 +41,7 @@ import {
 } from "./profileRename"
 import { getSetting, setSetting } from "../settings"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock, withProfileConfigLockSync } from "./profileConfigStore"
-import { createPlatformCredentialStore, type CredentialsFile } from "./tokenRefresh"
+import { createPlatformCredentialStore, type CredentialStore, type CredentialsFile } from "./tokenRefresh"
 import { noteAuthLogin } from "./authLifecycle"
 
 const OAUTH_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
@@ -344,6 +344,7 @@ export type OAuthExchangeFailureReason =
   | "invalid_response"
   | "missing_tokens"
   | "account_mismatch"
+  | "account_unverified"
   | "write_failed"
 
 export type OAuthExchangeResult =
@@ -392,15 +393,18 @@ export interface OAuthExchangeParams {
  * Best-effort account identity the profile was last signed in to.
  *
  * Prefers Meridian's own record when it was read for the credential currently
- * on disk (the file-backed store exposes the same access-token expiry as its
- * credential mark); otherwise falls back to Claude Code's cached `oauthAccount`
- * in `.claude.json`, then to Meridian's record alone. Undefined means the
- * profile has never recorded an account and the guard cannot apply.
+ * held by the platform store (file on Linux/Windows, Keychain on macOS — the
+ * same store `createPlatformCredentialStore` uses for requests); otherwise
+ * falls back to Claude Code's cached `oauthAccount` in `.claude.json`, then to
+ * Meridian's record alone. Undefined means the profile has never recorded an
+ * account and the guard cannot apply. Never rejects; a store read failure just
+ * leaves the credential mark unknown.
  */
-export function expectedAccountForProfile(
+export async function expectedAccountForProfile(
   profileId: string,
   claudeConfigDir: string,
-): Partial<OAuthAccountIdentity> | undefined {
+  options: { store?: CredentialStore } = {},
+): Promise<Partial<OAuthAccountIdentity> | undefined> {
   const nonEmpty = (value: unknown): string | null =>
     typeof value === "string" && value.trim() ? value.trim() : null
   let fromClaudeJson: Partial<OAuthAccountIdentity> | undefined
@@ -430,10 +434,9 @@ export function expectedAccountForProfile(
 
   let credentialMark: number | undefined
   try {
-    const raw = JSON.parse(readFileSync(join(claudeConfigDir, ".credentials.json"), "utf-8")) as {
-      claudeAiOauth?: { expiresAt?: unknown }
-    }
-    const expiresAt = raw.claudeAiOauth?.expiresAt
+    const store = options.store ?? createPlatformCredentialStore({ claudeConfigDir })
+    const credentials = await store.read()
+    const expiresAt = credentials?.claudeAiOauth?.expiresAt
     if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) credentialMark = expiresAt
   } catch {}
 
@@ -504,17 +507,34 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
 
   const profileFields = await fetchOAuthProfileFields(tokenData.access_token, fetchFn)
   const plan = profileFields.plan
-  if (params.expectedAccount && accountIdentityMismatch(params.expectedAccount, profileFields.identity)) {
+  const identityCheck = checkOAuthAccountIdentity(params.expectedAccount, profileFields.identity)
+  if (identityCheck === "mismatch") {
     claudeLog("auth.account_mismatch", {
-      expectedKnown: Boolean(params.expectedAccount.accountUuid || params.expectedAccount.email),
-      actualKnown: Boolean(profileFields.identity.accountUuid || profileFields.identity.email),
+      expectedKnown: Boolean(params.expectedAccount?.accountUuid || params.expectedAccount?.email),
+      actualKnown: Boolean(profileFields.identity?.accountUuid || profileFields.identity?.email),
     })
     return {
       ok: false,
       reason: "account_mismatch",
       status: 409,
-      actualAccount: profileFields.identity,
-      expectedAccount: params.expectedAccount,
+      actualAccount: profileFields.identity ?? undefined,
+      expectedAccount: params.expectedAccount ?? undefined,
+    }
+  }
+  if (identityCheck === "unverified") {
+    // The token exchange succeeded, but the new account cannot be proven to
+    // match the profile's last account (profile endpoint outage, malformed
+    // response, or no comparable fields). Refuse before overwriting the
+    // stored credential rather than failing open.
+    claudeLog("auth.account_unverified", {
+      identityAvailable: Boolean(profileFields.identity),
+      expectedKnown: Boolean(params.expectedAccount?.accountUuid || params.expectedAccount?.email),
+    })
+    return {
+      ok: false,
+      reason: "account_unverified",
+      status: 502,
+      expectedAccount: params.expectedAccount ?? undefined,
     }
   }
   const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
@@ -599,6 +619,9 @@ async function completeManualOAuthLogin(
       )
       break
     }
+    case "account_unverified":
+      console.error("\x1b[31m✗ Could not verify which Claude account that sign-in belongs to. Nothing was changed. Try again.\x1b[0m")
+      break
     case "write_failed":
       console.error("\x1b[31m✗ Could not write credentials for this profile.\x1b[0m")
       break
@@ -1036,7 +1059,8 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
 
   if (options.headless) {
     const configDir = profile.claudeConfigDir ?? getProfileDir(id)
-    const success = await completeManualOAuthLogin(configDir, expectedAccountForProfile(id, configDir))
+    const expectedAccount = await expectedAccountForProfile(id, configDir)
+    const success = await completeManualOAuthLogin(configDir, expectedAccount)
     if (!success) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)
