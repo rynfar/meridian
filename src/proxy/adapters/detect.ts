@@ -245,20 +245,8 @@ export function detectAdapter(c: Context): AgentAdapter {
     return polytokenAdapter
   }
 
-  // Pi's own User-Agent (0.87+): `pi (<system>; <arch>)`, or `pi/<version>`
-  // in older shapes. Pi stopped mimicking claude-cli/ in 0.87, so its
-  // traffic no longer matches the claude-cli rule below and fell through to
-  // the OpenCode default, applying OpenCode's transforms to pi requests.
-  // Verified live (2026-09-23, Claude Max account without Extra Usage
-  // headroom): a real pi 0.87 request (system prompt with pi's <docs> block,
-  // thinking enabled, tools) routed through the OpenCode adapter is refused
-  // upstream with "You're out of extra usage" (HTTP 400) on both the
-  // opus[1m] attempt and the plain opus fallback — surfacing to the user as
-  // a misleading billing_error — while the identical request under the pi
-  // adapter succeeds. Token-boundary match ("/" or whitespace+paren right
-  // after "pi") so "pixie/…" or "ping (…)" cannot match. Placed ahead of the
-  // generic x-session-affinity fallback below so Pi requests carrying an
-  // affinity header still route to the Pi adapter.
+  // Pi 0.87+ own User-Agent (`pi (<system>; <arch>)` / `pi/<version>`).
+  // Precedes the generic x-session-affinity fallback; rationale in SPEC.md.
   if (/^pi(?:\/|\s*\()/.test(userAgent)) {
     return piAdapter
   }
