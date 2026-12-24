@@ -271,6 +271,48 @@ reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
 
+## Session turn fence recovery
+
+When a resumed or published turn fails mandatory durable cleanup — a failed
+priority rollback or `evictSession` return, an exception thrown by either, or a
+`BookkeepingCommitUncertainError` from transcript publication — `finishRequest`
+retains both the in-process `SessionTurnLease` and the cross-process turn lock
+so no later turn can resume a transcript whose durable mapping may have drifted.
+
+While fenced:
+
+- **Diagnostic logging.** Each retained fence records its cause
+  (`priority_rollback_failed`, `evict_session_failed`,
+  `priority_rollback_exception`, `evict_session_exception`, or
+  `publication_commit_uncertain`), a sanitized single-line detail (including
+  expected vs. actual generation mismatch when available, never secrets or raw
+  prompts), truncated session key, and expected generation. The server emits
+  both `session.turn_fenced_after_cleanup_failure` and the `plog` line naming
+  that cause and detail.
+- **Fail-fast waiters.** `SessionTurnLease.fence(reason)` keeps the key active
+  (so profile-copy pruning also skips it), rejects any already-queued waiters
+  synchronously with `SessionTurnFencedError`, and causes new arrivals on that
+  session key to return HTTP `409` (`conflict_error`) with `Retry-After` in the
+  endpoint's error envelope (`/v1/messages`, `/messages`, `/v1/chat/completions`,
+  and `/v1/responses` via `relayInnerError`). Other sessions are unaffected.
+- **Bounded exponential-backoff recovery.** `TurnFenceRecoveryRegistry`
+  (`turnFenceRecovery.ts`) retries every recorded mandatory durable cleanup on
+  exponential backoff (`SESSION_TURN_FENCE_RETRY_MS`, default 1 s, doubling to
+  `SESSION_TURN_FENCE_RETRY_MAX_MS`, default 60 s, repeating the cap). An
+  in-process and cross-process lease remain held until every cleanup succeeds
+  or an authoritative store lookup proves the mapping is absent (with no legacy
+  row) or superseded by a different generation. Matching rows, read errors, and
+  thrown errors keep the fence held. For `publication_commit_uncertain`, pins on
+  the uncertain transcript locator remain retained; if the commit actually
+  landed in SQLite, recovery evicts the uncertain mapping by its observed
+  generation (still respecting rollback protection). Once all cleanups settle,
+  both leases are released and the next turn proceeds without stale resume.
+- **Shutdown.** `beginDrain()` / `closeBackend()` stops future retry timers,
+  stops cross-process lock heartbeats without releasing locks or dropping live
+  tokens, and joins any retry attempt currently in flight before closing
+  bookkeeping so shutdown leaks no timers or unhandled rejections and never
+  releases a fence whose cleanup did not succeed.
+
 ## Abandoned lifecycle and store locks
 
 The same failure wedges the session-lifecycle lock (`session-gc.json.lock`,

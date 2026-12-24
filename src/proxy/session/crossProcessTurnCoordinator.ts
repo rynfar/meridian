@@ -72,6 +72,8 @@ export interface CrossProcessTurnLease {
   readonly waitedMs: number
   /** Stop the heartbeat and release the lock if this lease still owns it. */
   release(): Promise<void>
+  /** Stop the heartbeat timer without releasing ownership (used when shutting down a fenced lease). */
+  stopHeartbeat?(): void
 }
 
 interface OwnerRecord {
@@ -626,6 +628,9 @@ export class CrossProcessTurnCoordinator {
 
     return {
       waitedMs,
+      stopHeartbeat: () => {
+        clearInterval(timer)
+      },
       release: () => {
         if (releasePromise) return releasePromise
         released = true
