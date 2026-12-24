@@ -225,6 +225,56 @@ describe("Telemetry routes", () => {
     expect(month.costEstimate.byProfile.acct!.requests).toBe(2)
   })
 
+  it("GET /telemetry/summary includes truncated and supports view=cost with safe window fallback", async () => {
+    telemetryStore.record(makeMetric({ timestamp: Date.now(), profileId: "acct", requestModel: "claude-opus-4-8", inputTokens: 1_000_000, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }))
+    telemetryStore.record(makeMetric({ timestamp: Date.now(), profileId: "acct", requestSource: "cache-keepalive", inputTokens: 500_000 }))
+
+    const full = await (await app.fetch(new Request("http://localhost/telemetry/summary?window=bad"))).json() as {
+      windowMs: number; truncated: boolean; totalRequests: number
+    }
+    expect(full.windowMs).toBe(3_600_000)
+    expect(full.truncated).toBe(false)
+    expect(full.totalRequests).toBe(1)
+
+    const costRes = await app.fetch(new Request("http://localhost/telemetry/summary?window=2592000000&view=cost"))
+    expect(costRes.status).toBe(200)
+    const cost = await costRes.json() as import("../telemetry").TelemetryCostSummary
+    expect(cost).toEqual({
+      windowMs: 2_592_000_000,
+      truncated: false,
+      costEstimate: {
+        totalUsd: 5,
+        unpricedRequestCount: 0,
+        byModel: {
+          "claude-opus-4-8": {
+            requests: 1,
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            estimatedUsd: 5,
+          },
+        },
+        byProfile: { acct: { requests: 1, estimatedUsd: 5 } },
+      },
+    })
+
+    const neg = await (await app.fetch(new Request("http://localhost/telemetry/summary?window=-5&view=cost"))).json() as { windowMs: number }
+    expect(neg.windowMs).toBe(3_600_000)
+  })
+
+  it("GET /telemetry/summary?view=cost returns 503 when the store throws", async () => {
+    const original = telemetryStore.summarizeCost
+    telemetryStore.summarizeCost = () => { throw new Error("sqlite boom") }
+    try {
+      const res = await app.fetch(new Request("http://localhost/telemetry/summary?window=2592000000&view=cost"))
+      expect(res.status).toBe(503)
+      expect(await res.json()).toEqual({ error: "telemetry summary unavailable" })
+    } finally {
+      telemetryStore.summarizeCost = original
+    }
+  })
+
   it("caps limit at 500", async () => {
     const res = await app.fetch(new Request("http://localhost/telemetry/requests?limit=9999"))
     expect(res.status).toBe(200)

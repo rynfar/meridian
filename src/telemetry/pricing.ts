@@ -112,6 +112,7 @@ const SONNET_5_INTRO = rates(2, 10)
 // (uncached input + cache reads + cache writes), not input + output tokens.
 // Keep the public table/override schema flat; built-in tier selection is internal.
 const HAIKU_55: ModelPricing = { ...rates(0.1, 0.5), cacheReadPerMTok: 0.01 }
+export const HAIKU_55_LONG_PROMPT_THRESHOLD = 100_000
 const HAIKU_55_LONG = rates(0.5, 2.5) // strictly more than 100,000 prompt tokens
 const HAIKU = rates(1, 5) // Haiku 4.5 and conservative unknown-family fallback
 const HAIKU_35 = rates(0.8, 4)
@@ -266,13 +267,67 @@ export function ratesForPrompt(pricing: ModelPricing, promptTokens: number): Fla
 
 type RequestTokens = Pick<RequestMetric, "inputTokens" | "outputTokens" | "cacheReadInputTokens" | "cacheCreationInputTokens">
 
-function pricingForRequest(metric: RequestTokens, pricing: ModelPricing): ModelPricing {
+/**
+ * Sorted unique ascending prompt-token tier thresholds across built-in pricing
+ * and any user overrides. SQL aggregation uses these boundaries so every row in
+ * a bucket selects the exact same rate tier as per-row valuation.
+ */
+export function costPromptTierThresholds(overrides?: Record<string, ModelPricing>): number[] {
+  const thresholds = new Set<number>([HAIKU_55_LONG_PROMPT_THRESHOLD])
+  const collect = (table: Record<string, ModelPricing> | undefined) => {
+    if (!table) return
+    for (const pricing of Object.values(table)) {
+      for (const tier of pricing.contextTiers ?? []) {
+        if (typeof tier.aboveInputTokens === "number" && Number.isFinite(tier.aboveInputTokens) && tier.aboveInputTokens > 0) {
+          thresholds.add(tier.aboveInputTokens)
+        }
+      }
+    }
+  }
+  collect(BUILTIN_MODEL_PRICING)
+  collect(overrides)
+  return [...thresholds].sort((a, b) => a - b)
+}
+
+export interface CostAggregationGroup {
+  profileId: string | null
+  model: string
+  requestModel: string | null
+  resolvedModel: string | null
+  maxPromptTokens: number
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheCreationTokens: number
+}
+
+function pricingForPrompt(promptTokens: number, pricing: ModelPricing): ModelPricing {
   // Only resolved built-in Haiku 5.5 pricing carries the tier policy. Custom
   // flat rates (even equal-valued ones) must not acquire it from the model ID.
   if (pricing !== HAIKU_55) return pricing
+  return promptTokens > HAIKU_55_LONG_PROMPT_THRESHOLD ? HAIKU_55_LONG : pricing
+}
+
+function pricingForRequest(metric: RequestTokens, pricing: ModelPricing): ModelPricing {
   const promptTokens = (metric.inputTokens ?? 0) +
     (metric.cacheReadInputTokens ?? 0) + (metric.cacheCreationInputTokens ?? 0)
-  return promptTokens > 100_000 ? HAIKU_55_LONG : pricing
+  return pricingForPrompt(promptTokens, pricing)
+}
+
+function tokenCostUsd(
+  input: number,
+  output: number,
+  cacheRead: number,
+  cacheWrite: number,
+  rates: FlatModelPricing,
+): number {
+  return (
+    (input / 1e6) * rates.inputPerMTok +
+    (output / 1e6) * rates.outputPerMTok +
+    (cacheRead / 1e6) * rates.cacheReadPerMTok +
+    (cacheWrite / 1e6) * rates.cacheWritePerMTok
+  )
 }
 
 /**
@@ -285,12 +340,74 @@ export function estimateRequestCostUsd(metric: RequestTokens, pricing: ModelPric
   const cacheRead = metric.cacheReadInputTokens ?? 0
   const cacheWrite = metric.cacheCreationInputTokens ?? 0
   const rates = ratesForPrompt(pricingForRequest(metric, pricing), input + cacheRead + cacheWrite)
-  return (
-    (input / 1e6) * rates.inputPerMTok +
-    ((metric.outputTokens ?? 0) / 1e6) * rates.outputPerMTok +
-    (cacheRead / 1e6) * rates.cacheReadPerMTok +
-    (cacheWrite / 1e6) * rates.cacheWritePerMTok
-  )
+  return tokenCostUsd(input, metric.outputTokens ?? 0, cacheRead, cacheWrite, rates)
+}
+
+/**
+ * Aggregate estimated cost from SQL-grouped rows. Each group must already be
+ * bucketed by `costPromptTierThresholds(overrides)` so `maxPromptTokens`
+ * selects the same rate tier for every request in the group.
+ */
+export function computeCostEstimateFromGroups(
+  groups: CostAggregationGroup[],
+  overrides?: Record<string, ModelPricing>,
+): CostEstimate {
+  const byModel: Record<string, ModelCostBreakdown> = {}
+  const byProfile: Record<string, { requests: number; estimatedUsd: number }> = {}
+  let totalUsd = 0
+  let unpricedRequestCount = 0
+
+  for (const group of groups) {
+    if (group.requests <= 0) continue
+    const modelKey = group.requestModel || group.model
+    const pricing = resolveRequestPricing({
+      model: group.model,
+      requestModel: group.requestModel ?? undefined,
+      resolvedModel: group.resolvedModel ?? undefined,
+    }, overrides)
+    const profileEntry = byProfile[group.profileId ?? "default"] ??= { requests: 0, estimatedUsd: 0 }
+    profileEntry.requests += group.requests
+    const entry = byModel[modelKey] ??= {
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedUsd: pricing === null ? null : 0,
+    }
+
+    entry.requests += group.requests
+    entry.inputTokens += group.inputTokens
+    entry.outputTokens += group.outputTokens
+    entry.cacheReadTokens += group.cacheReadTokens
+    entry.cacheCreationTokens += group.cacheCreationTokens
+
+    if (pricing === null) {
+      unpricedRequestCount += group.requests
+      continue
+    }
+    const rates = ratesForPrompt(pricingForPrompt(group.maxPromptTokens, pricing), group.maxPromptTokens)
+    const cost = tokenCostUsd(
+      group.inputTokens,
+      group.outputTokens,
+      group.cacheReadTokens,
+      group.cacheCreationTokens,
+      rates,
+    )
+    entry.estimatedUsd = (entry.estimatedUsd ?? 0) + cost
+    profileEntry.estimatedUsd += cost
+    totalUsd += cost
+  }
+
+  for (const entry of Object.values(byProfile)) {
+    entry.estimatedUsd = roundUsd(entry.estimatedUsd)
+  }
+
+  for (const entry of Object.values(byModel)) {
+    if (entry.estimatedUsd !== null) entry.estimatedUsd = roundUsd(entry.estimatedUsd)
+  }
+
+  return { totalUsd: roundUsd(totalUsd), byModel, unpricedRequestCount, byProfile }
 }
 
 /** Round to micro-dollars to keep JSON output free of float noise. */

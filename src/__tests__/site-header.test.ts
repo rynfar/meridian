@@ -218,9 +218,11 @@ describe("landing page layout", () => {
 
   test("account cards show last-30-day estimated cost, and the strip stays 24h", () => {
     expect(landingHtml).toContain("/telemetry/summary?window=86400000")
-    expect(landingHtml).toContain("/telemetry/summary?window='+MONTH_MS")
+    expect(landingHtml).toContain("/telemetry/summary?window='+MONTH_MS+'&view=cost'")
     expect(landingHtml).toContain("var MONTH_MS=30*86400000")
-    expect(landingHtml).toContain("est. API value · '+costWindowLabel()")
+    expect(landingHtml).toContain("describeMonthCostWindow(lastRetention,lastMonthStats,Date.now(),monthLoadError)")
+    expect(landingHtml).toContain("est. API value · '+costState.label")
+    expect(landingHtml).toContain("30d cost unavailable")
     expect(landingHtml).toContain("Last 24 Hours")
     expect(landingHtml).not.toContain("est. API value · 24h")
     expect(landingHtml).toContain("/telemetry/retention")

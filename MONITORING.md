@@ -184,7 +184,7 @@ curl -s 'http://127.0.0.1:3456/telemetry/summary?window=3600000' | python3 -m js
 curl -s 'http://127.0.0.1:3456/telemetry/timeseries?window=86400000&bucket=3600000' | python3 -m json.tool
 ```
 
-Request queries support `limit` (up to 500), `since` (epoch milliseconds), and `model`. Logs support `limit` (up to 500), `since`, and `category`. Summary `window` is milliseconds and defaults to one hour.
+Request queries support `limit` (up to 500), `since` (epoch milliseconds), and `model`. Logs support `limit` (up to 500), `since`, and `category`. Summary `window` is milliseconds and defaults to one hour; default summaries report `truncated: boolean` (true if SQLite's 100,000-row bound is exceeded or retention may have dropped rows in the window). Passing `view=cost` returns `{ windowMs, truncated, costEstimate }`, aggregating all non-keepalive SQLite rows in SQL without a row cap (returning HTTP 503 if the store query fails).
 
 Timeseries covers `start` (inclusive) to `end` (exclusive, default now) in buckets of `bucket` milliseconds (default one hour, at least one minute) aligned to `start`, so passing local midnight yields local-hour buckets. `window` (default 24 hours) can replace `start`. A range over 31 days or 1,000 buckets, or with `start` not before `end`, answers 400 with `{error}`. Every bucket is returned, empty ones included, with `requests`, `errors`, the four token totals, `cacheHitRate`, `p50TotalMs`, `p50TtfbMs`, `costUsd` and `unpricedRequests`; the rates and latencies are `null` where a bucket has nothing to measure, and `costUsd` is `null` when every request in the bucket is unpriced. Buckets count what summary counts, so they sum to its totals for the same range. `truncated: true` means the store no longer holds the whole range (the in-memory ring has evicted older rows, or the range reaches past SQLite retention) or the read hit its 100,000-row bound.
 
@@ -202,7 +202,7 @@ By default, request metrics and diagnostic logs live in bounded memory stores an
 MERIDIAN_TELEMETRY_PERSIST=1 meridian
 ```
 
-The default database is `~/.config/meridian/telemetry.db`, with 30-day retention. Override these with `MERIDIAN_TELEMETRY_DB` and `MERIDIAN_TELEMETRY_RETENTION_DAYS`. Check startup output: initialization failure falls back to memory. Containers must persist the database directory to retain history across recreation. The home page labels a 30-day account total as partial when the store holds less than 30 days.
+The default database is `~/.config/meridian/telemetry.db`, with 30-day retention. Override these with `MERIDIAN_TELEMETRY_DB` and `MERIDIAN_TELEMETRY_RETENTION_DAYS`. Check startup output: initialization failure falls back to memory. Containers must persist the database directory to retain history across recreation. The home page labels a 30-day account total as `30d` only when SQLite retention is at least 30 days, the oldest held row is at least 30 full days old, and the summary is not truncated; otherwise it shows `30d · partial` (`· stale` if a refresh fails over cached data, or `—` / `30d cost unavailable` when no summary loaded).
 
 ## Prometheus Scope
 

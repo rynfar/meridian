@@ -161,6 +161,7 @@ export type {
   RouteSummary,
   ResolvedTelemetryConfig,
   TelemetryRetention,
+  TelemetryCostSummary,
   TelemetrySummary,
   PhaseTiming,
   ITelemetryStore,

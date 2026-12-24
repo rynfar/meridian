@@ -1,8 +1,10 @@
 import Database from "libsql"
 import { statSync } from "node:fs"
-import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention } from "./types"
+import type { RequestMetric, TelemetryCostSummary, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention } from "./types"
 import { CACHE_KEEPALIVE_REQUEST_SOURCE, computeSummary } from "./percentiles"
+import { computeCostEstimateFromGroups, costPromptTierThresholds, type CostAggregationGroup } from "./pricing"
 import { getPricingOverrides } from "./pricingStore"
+import { retentionTruncates } from "./timeseries"
 
 const METRICS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -90,6 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_cat ON diagnostic_logs(category);
 `
 
 const CLEANUP_INTERVAL = 1000
+const SUMMARY_MAX_ROWS = 100_000
 
 /**
  * How long a write waits for another connection's write lock. libsql's own
@@ -302,9 +305,78 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   summarize(windowMs: number = 60 * 60 * 1000): TelemetrySummary {
-    const since = Date.now() - windowMs
-    const metrics = this.getRecent({ limit: 250_000, since })
-    return computeSummary(metrics, windowMs, getPricingOverrides())
+    const now = Date.now()
+    const since = now - windowMs
+    const rows = this.getRecent({ limit: SUMMARY_MAX_ROWS + 1, since })
+    const limitReached = rows.length > SUMMARY_MAX_ROWS
+    const metrics = limitReached ? rows.slice(0, SUMMARY_MAX_ROWS) : rows
+    const truncated = limitReached || retentionTruncates(this.describe(), since, now)
+    return computeSummary(metrics, windowMs, getPricingOverrides(), truncated)
+  }
+
+  summarizeCost(windowMs: number = 60 * 60 * 1000): TelemetryCostSummary {
+    const now = Date.now()
+    const since = now - windowMs
+    const overrides = getPricingOverrides()
+    const thresholds = costPromptTierThresholds(overrides)
+    const promptExpr = "(COALESCE(input_tokens, 0) + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0))"
+    const caseWhens = thresholds.map((_, i) => `WHEN ${promptExpr} <= @t${i} THEN ${i}`).join(" ")
+    const tierExpr = thresholds.length > 0 ? `CASE ${caseWhens} ELSE ${thresholds.length} END` : "0"
+    const params: Record<string, number | string> = {
+      since,
+      keepalive: CACHE_KEEPALIVE_REQUEST_SOURCE,
+    }
+    for (let i = 0; i < thresholds.length; i++) {
+      params[`t${i}`] = thresholds[i]!
+    }
+    const sql = `
+      SELECT
+        profile_id,
+        model,
+        request_model,
+        resolved_model,
+        ${tierExpr} AS tier_bucket,
+        MAX(${promptExpr}) AS max_prompt_tokens,
+        COUNT(*) AS requests,
+        SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+        SUM(COALESCE(cache_read_input_tokens, 0)) AS cache_read_tokens,
+        SUM(COALESCE(cache_creation_input_tokens, 0)) AS cache_creation_tokens
+      FROM metrics
+      WHERE timestamp >= @since
+        AND (request_source IS NULL OR request_source != @keepalive)
+      GROUP BY profile_id, model, request_model, resolved_model, tier_bucket
+    `
+    // Do not swallow query errors into an empty $0 estimate; let the route report 503.
+    const rows = this.db.prepare(sql).all(params) as Array<{
+      profile_id: string | null
+      model: string
+      request_model: string | null
+      resolved_model: string | null
+      max_prompt_tokens: number
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cache_read_tokens: number
+      cache_creation_tokens: number
+    }>
+    const groups: CostAggregationGroup[] = rows.map(row => ({
+      profileId: row.profile_id,
+      model: row.model,
+      requestModel: row.request_model,
+      resolvedModel: row.resolved_model,
+      maxPromptTokens: row.max_prompt_tokens,
+      requests: row.requests,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      cacheReadTokens: row.cache_read_tokens,
+      cacheCreationTokens: row.cache_creation_tokens,
+    }))
+    return {
+      windowMs,
+      truncated: retentionTruncates(this.describe(), since, now),
+      costEstimate: computeCostEstimateFromGroups(groups, overrides),
+    }
   }
 
   clear(): void {
