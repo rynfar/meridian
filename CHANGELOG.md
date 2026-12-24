@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.100.0](https://github.com/rynfar/meridian/compare/meridian-v1.99.0...meridian-v1.100.0) (2026-12-22)
+
+
+### Features
+
+* advertise Claude Opus and Sonnet 5.6 and validate adaptive thinking ([#1697](https://github.com/rynfar/meridian/issues/1697)) ([5d51f20](https://github.com/rynfar/meridian/commit/5d51f2044f7b2fb2502f01809567ad32852ad480))
+
+
+### Bug Fixes
+
+* **pi:** honor parent conversation's [1m] rate-limit pause on side calls ([#1691](https://github.com/rynfar/meridian/issues/1691)) ([fc5f567](https://github.com/rynfar/meridian/commit/fc5f56743c24f0543f688c061c397352dfa0a531))
+* **proxy:** classify CLI-rejected unparseable tool JSON under maxTurns=1 ([#1693](https://github.com/rynfar/meridian/issues/1693)) ([250fa7c](https://github.com/rynfar/meridian/commit/250fa7c3851ce59ea1b20f07572943403f6c85b5))
+
 ## [1.99.0](https://github.com/rynfar/meridian/compare/meridian-v1.98.0...meridian-v1.99.0) (2026-12-21)
 
 
