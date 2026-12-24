@@ -35,11 +35,10 @@ export function agMaxRequestMiB(): number {
   const value = Number(raw)
   return Number.isSafeInteger(value) && value >= 1 ? Math.min(value, 256) : 8
 }
-async function readBody(request: Request): Promise<unknown> {
+async function readBody(request: Request, limitMiB = agMaxRequestMiB()): Promise<unknown> {
   if (!request.body) throw new AntigravityError("Missing request body")
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []; let length = 0
-  const limitMiB = agMaxRequestMiB()
   try {
     while (true) {
       const { done, value } = await reader.read(); if (done) break
@@ -135,11 +134,11 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     return recoverResults(body, signal, continuationResults)
   }
 
-  async function messages(request: Request, saveCompletedAnswers = true): Promise<Response> {
+  async function messages(request: Request, saveCompletedAnswers = true, limitMiB?: number): Promise<Response> {
     if (runtime.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
     if (request.headers.has("x-meridian-profile")) throw new AntigravityError("Antigravity uses the current agy account; Claude profile routing is unavailable")
     const { request: body, droppedTools, budgetAdapted, effortAdapted } = await resolveAgRequest(
-      await runtime.plugins.request(await readBody(request), request.signal),
+      await runtime.plugins.request(await readBody(request, limitMiB), request.signal),
       !!runtime.options.adaptThinkingBudgets,
       () => runtime.availableModels(),
     )
@@ -450,7 +449,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           },
         })
       }
-      if (request.method === "POST" && path === "/v1/responses/input_tokens") return await agOpenai(request, await readBody(request), true, request => messages(request, false), responses, responseJobs, { countTokens: true })
+      if (request.method === "POST" && path === "/v1/responses/input_tokens") {
+        const limitMiB = agMaxRequestMiB()
+        return await agOpenai(request, await readBody(request, limitMiB), true, request => messages(request, false, limitMiB), responses, responseJobs, { countTokens: true, maxRequestMiB: limitMiB })
+      }
       const storedResponse = /^\/v1\/responses\/(resp_agy_[a-f0-9]{32})(?:\/(input_items|cancel))?$/.exec(path)
       if (storedResponse) {
         const id = storedResponse[1]!, operation = storedResponse[2]
@@ -486,7 +488,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           return Response.json(current.response, { headers: { 'cache-control': 'no-store' } })
         }
       }
-      if (request.method === "POST" && ["/v1/chat/completions", "/v1/responses"].includes(path)) return await agOpenai(request, await readBody(request), path === "/v1/responses", request => messages(request, false), responses, responseJobs)
+      if (request.method === "POST" && ["/v1/chat/completions", "/v1/responses"].includes(path)) {
+        const limitMiB = agMaxRequestMiB()
+        return await agOpenai(request, await readBody(request, limitMiB), path === "/v1/responses", request => messages(request, false, limitMiB), responses, responseJobs, { maxRequestMiB: limitMiB })
+      }
       if (request.method === "POST" && ["/v1/messages", "/messages"].includes(path)) return await messages(request)
       return errorResponse(new AntigravityError("Endpoint unavailable on the Antigravity backend", 404, "not_found_error"))
     } catch (error) { return errorResponse(error) }

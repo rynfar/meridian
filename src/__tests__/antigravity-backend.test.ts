@@ -8,6 +8,8 @@ import { agMaxRequestMiB, agStreamHoldMs, createAntigravityServer } from "../pro
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
+import { agResponseScope } from "../proxy/backends/antigravityResponses"
+import { AgState } from "../proxy/backends/antigravityState"
 
 interface TestReply {
   id: string
@@ -1249,6 +1251,74 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     } finally {
       if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
       else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
+  })
+  it("applies MERIDIAN_AGY_MAX_REQUEST_MIB consistently across Responses HTTP boundaries", async () => {
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    const dir = await mkdtemp(join(tmpdir(), "meridian-ag-limit-"))
+    const statePath = join(dir, "state.sqlite")
+    const prevId = "resp_agy_" + "a".repeat(32)
+    const seeded = new AgState(statePath)
+    try {
+      seeded.put(
+        "responses",
+        prevId,
+        agResponseScope(new Headers()),
+        JSON.stringify({
+          input: [{ role: "user", content: "x".repeat(2 * 1024 * 1024 + 1024) }],
+          response: { id: prevId, output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] },
+        }),
+        Date.now() + 60_000,
+        256,
+        64 * 1024 * 1024,
+      )
+    } finally {
+      seeded.close()
+    }
+    const { server } = fixture({ statePath })
+    const post = (path: string, body: unknown) => server.app.fetch(new Request(`http://local${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }))
+    try {
+      process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "16"
+      const nineMiB = { model: "fixture-model", input: "x".repeat(9 * 1024 * 1024) }
+      const counted = await post("/v1/responses/input_tokens", nineMiB)
+      expect(counted.status).toBe(200)
+      const countBody = await counted.json() as { object: string; input_tokens: number }
+      expect(countBody.object).toBe("response.input_tokens")
+      expect(countBody.input_tokens).toBeGreaterThan(0)
+
+      const freshLarge = await post("/v1/responses", nineMiB)
+      expect(freshLarge.status).not.toBe(413)
+      expect(freshLarge.status).toBe(400)
+      const freshLargeBody = JSON.stringify(await freshLarge.json())
+      expect(freshLargeBody).not.toContain("Expanded Responses history")
+
+      process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "2"
+      const expanded = await post("/v1/responses", { model: "fixture-model", input: "next", previous_response_id: prevId })
+      expect(expanded.status).toBe(413)
+      const expandedMsg = (await expanded.json() as { error: { message: string } }).error.message
+      expect(expandedMsg).toContain("Expanded Responses history exceeds 2 MiB")
+      expect(expandedMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+
+      const expandedCount = await post("/v1/responses/input_tokens", { model: "fixture-model", input: "next", previous_response_id: prevId })
+      expect(expandedCount.status).toBe(413)
+      const expandedCountMsg = (await expandedCount.json() as { error: { message: string } }).error.message
+      expect(expandedCountMsg).toContain("Expanded Responses history exceeds 2 MiB")
+      expect(expandedCountMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+
+      const oversizedFresh = await post("/v1/responses", { model: "fixture-model", input: "x".repeat(2 * 1024 * 1024 + 1) })
+      expect(oversizedFresh.status).toBe(413)
+      const oversizedFreshMsg = (await oversizedFresh.json() as { error: { message: string } }).error.message
+      expect(oversizedFreshMsg).toContain("Request exceeds 2 MiB")
+      expect(oversizedFreshMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+      expect(oversizedFreshMsg).not.toContain("previous_response_id")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+      await rm(dir, { recursive: true, force: true })
     }
   })
   it("parses MERIDIAN_AGY_STREAM_HOLD_MS strictly and caps it at 90 seconds", () => {

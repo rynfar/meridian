@@ -219,7 +219,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_STREAM_HOLD_MS` | `45000` | Milliseconds to hold SSE HTTP `200` before first validated output (max `90000`, `0` disables) |
-| `MERIDIAN_AGY_MAX_REQUEST_MIB` | `8` | Maximum request body in MiB, including base64 attachments. Positive safe integers above 256 are capped at 256. Invalid values use 8. Raising this increases potential memory use per request, not the conversation attachment budget. |
+| `MERIDIAN_AGY_MAX_REQUEST_MIB` | `8` | Maximum request body in MiB, including base64 attachments, and maximum Responses expanded-history size when resolving `previous_response_id`. Positive safe integers above 256 are capped at 256. Invalid values use 8. Raising this increases potential memory use per request, not the conversation attachment budget or the separate 16 MiB per-entry / 64 MiB total local Responses storage budget (requests exceeding 16 MiB should use `store: false`). |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. It does not apply to tool results for a live call, which reach agy as MCP replies (see [Warm context and cold replay](#warm-context-and-cold-replay)). `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
@@ -849,7 +849,10 @@ snapshots survive restart. Limits measure serialized records, not physical SQLit
 file size. The SQLite file is private (0600), and an OS-backed exclusive guard
 prevents concurrent services from owning the same state. Missing, expired, deleted, evicted and unstored
 IDs return 404; clients can recover by resending their complete history. Expanded
-input is limited to 8 MiB before any model call. A response exceeding its storage
+input is bounded by `MERIDIAN_AGY_MAX_REQUEST_MIB` (default 8 MiB) before any
+model call; `AgResponseStore` (`store: true`) retains its separate 16 MiB
+per-entry and 64 MiB total local storage budget, so requests exceeding 16 MiB
+should use `store: false`. A response exceeding its storage
 budget fails rather than advertising a retrievable ID. Keep a client-side history
 for longer sessions and reliable recovery.
 

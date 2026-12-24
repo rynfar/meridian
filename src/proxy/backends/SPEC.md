@@ -125,6 +125,10 @@ Count incoming HTTP body bytes before JSON parsing, including base64 data.
 Reject over-limit requests with 413. `MERIDIAN_AGY_MAX_REQUEST_MIB` defaults
 to 8 MiB and caps positive safe integers at 256 MiB. This lets operators
 allow larger encoded requests without relaxing attachment or token budgets.
+It also governs the Responses expanded-history bound when resolving
+`previous_response_id`; `AgResponseStore` (`store: true`) retains its separate
+16 MiB per-entry and 64 MiB total local storage budget, so requests exceeding
+16 MiB should use `store: false`.
 
 Keep the existing byte guard and apply a separate estimated token guard to
 submitted inputs. The count endpoint and the guard use a conservative estimate
