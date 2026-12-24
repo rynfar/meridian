@@ -54,6 +54,7 @@ Record what Meridian did and show it to the operator:
   removed nodes are touched, so find-in-page, a selection, focus and scroll
   survive a refresh. A node marked `data-patch-own` (an open sign-in panel)
   keeps its script-owned children.
+- **The header status pill says why it is not Operational** (`statusPill.ts`): a plain Offline or Degraded pill takes the `/health` top-level `error`, when it is a non-blank string, as its details text (`Offline: Not logged in. Run: claude login`), so the reader learns the fix instead of facing a disabled pill. Precedence: draining detail, then Native-Claude transport detail (outage/recheck), then this reason; an Operational pill never shows one. The reason is rendered as text, never markup. A non-string `error` (the Antigravity backend's failure body nests a raw exception object there) is ignored, so no exception text reaches the header.
 - **Card status is shared between both pages** (`profileCardStatus.ts`): the
   informational duplicate badge and the post-sign-in *updating* / *failed*
   line. The page remembers a sign-in it finished, so an answer requested
