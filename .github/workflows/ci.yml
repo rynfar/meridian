@@ -78,7 +78,12 @@ jobs:
       # Run only the resolver tests on Windows. Useful even though they use
       # mocked deps, because the test runner itself exercises path joining,
       # file URL parsing, etc., on the real Windows runtime.
-      - run: bun test src/__tests__/antigravity-expansion.test.ts src/__tests__/antigravity-gaps.test.ts
+      # antigravity-gaps.test.ts's win32 afterEach cleanup budgets bounded GC
+      # retries plus a 10s Node removal assertion (up to ~12.3s total), which
+      # exceeds Bun's 5s default hook timeout under Windows runner contention,
+      # so use the main suite's 30s bound without weakening the removal
+      # assertion.
+      - run: bun test --timeout 30000 src/__tests__/antigravity-expansion.test.ts src/__tests__/antigravity-gaps.test.ts
       - run: bun test src/__tests__/claude-executable-resolver.test.ts
         shell: bash
 
