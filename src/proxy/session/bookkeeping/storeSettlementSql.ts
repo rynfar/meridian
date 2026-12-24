@@ -4,10 +4,12 @@ import { getMaxStoredSessionsLimit } from "../../sessionStore"
 import { readMappingGeneration, writeMappingRow } from "./mappings"
 import { persistedCanonicalLocator } from "./locator"
 import { readPriorityAssignment } from "./storePrioritySql"
+import { writeAttempt } from "./storeAttemptsSql"
 import { writeAssignment } from "./storePublicationSql"
 import { advanceStoreSlot, prepareStoreLocator, pruneMappings } from "./storeMutationSupport"
 import { withStoreWrite } from "./storeScope"
 import type { FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
+  RecoverPriorityPublicationRollbackOptions,
   RollbackSharedSessionAndPriorityAssignmentResult } from "./storeTypes"
 import type { CanonicalStoredSession } from "./types"
 import type { DurablePriorityAssignment } from "./legacyCodec"
@@ -35,8 +37,11 @@ export function finalizeSharedSessionAndPriorityAssignment(directory: string,
   })
 }
 
-export function rollbackSharedSessionAndPriorityAssignment(directory: string,
-  options: RollbackSharedSessionAndPriorityAssignmentOptions): RollbackSharedSessionAndPriorityAssignmentResult | false {
+function performRollback(
+  directory: string,
+  options: RollbackSharedSessionAndPriorityAssignmentOptions,
+  recoveryOptions?: { allowSettledAttempt: boolean; blockMatchingAttempt: boolean },
+): RollbackSharedSessionAndPriorityAssignmentResult | false {
   checkParameters([options.key, options.routeKey, options.expectedMappingGeneration,
     options.expectedAssignmentGeneration, options.attemptOwnerToken ?? null])
   // Preparation occurs outside our own SQL transaction; a joined caller supplies canonical locators.
@@ -49,8 +54,14 @@ export function rollbackSharedSessionAndPriorityAssignment(directory: string,
     const lookup = readPriorityAssignment(tx, options.routeKey)
     if (lookup.status === "error") throw lookup.error
     if (lookup.generation !== options.expectedAssignmentGeneration) return false
-    if (options.attemptOwnerToken !== undefined
-      ? lookup.attempt?.ownerToken !== options.attemptOwnerToken : !!lookup.attempt) return false
+    const attempt = lookup.attempt
+    if (recoveryOptions?.allowSettledAttempt) {
+      if (options.attemptOwnerToken !== undefined) {
+        if (attempt?.ownerToken !== null && attempt?.ownerToken !== undefined
+          && attempt.ownerToken !== options.attemptOwnerToken) return false
+      } else if (attempt) return false
+    } else if (options.attemptOwnerToken !== undefined
+      ? attempt?.ownerToken !== options.attemptOwnerToken : !!attempt) return false
     const expected = options.previousAssignment && options.previousAssignment.mappingKey !== options.key
       ? options.previousAssignment : undefined
     const actual = tx.get("SELECT * FROM priority_rollbacks WHERE route_key=?", options.routeKey)
@@ -75,9 +86,44 @@ export function rollbackSharedSessionAndPriorityAssignment(directory: string,
       writeAssignment(tx, options.routeKey, restoredAssignment)
     } else tx.run("DELETE FROM priority_assignments WHERE route_key=?", options.routeKey)
     tx.run("DELETE FROM priority_rollbacks WHERE route_key=?", options.routeKey)
+    if (recoveryOptions?.blockMatchingAttempt && options.attemptOwnerToken !== undefined
+      && attempt?.ownerToken === options.attemptOwnerToken) {
+      const blockedTurnIssuedAt = attempt.pendingTurnIssuedAt !== null
+        && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)
+        ? attempt.pendingTurnIssuedAt
+        : attempt.blockedTurnIssuedAt
+      const blockedTurnDigest = attempt.pendingTurnIssuedAt !== null
+        && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)
+        ? attempt.pendingTurnDigest
+        : attempt.blockedTurnDigest
+      writeAttempt(tx, options.routeKey, {
+        blocked: true,
+        blockedTurnDigest,
+        blockedTurnIssuedAt,
+        pendingTurnDigest: null,
+        pendingTurnIssuedAt: null,
+        ownerToken: null,
+        generationId: randomUUID(),
+        updatedAt: Date.now(),
+      })
+      advanceStoreSlot(tx, `priority-attempt:${options.routeKey}`)
+    }
     advanceStoreSlot(tx, `priority:${options.routeKey}`)
     const restored = readPriorityAssignment(tx, options.routeKey)
     if (restored.status === "error") throw restored.error
     return { mappingGeneration, assignmentGeneration: restored.generation, restoredMapping, restoredAssignment }
+  })
+}
+
+export function rollbackSharedSessionAndPriorityAssignment(directory: string,
+  options: RollbackSharedSessionAndPriorityAssignmentOptions): RollbackSharedSessionAndPriorityAssignmentResult | false {
+  return performRollback(directory, options)
+}
+
+export function recoverPriorityPublicationRollback(directory: string,
+  options: RecoverPriorityPublicationRollbackOptions): RollbackSharedSessionAndPriorityAssignmentResult | false {
+  return performRollback(directory, options, {
+    allowSettledAttempt: true,
+    blockMatchingAttempt: options.settlePendingAttempt === "block",
   })
 }

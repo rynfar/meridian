@@ -2,9 +2,11 @@ import type { StoredSession, TranscriptLocator } from "./types"
 import type { StoredSessionGeneration, PriorityAssignmentGeneration } from "./legacyCodec"
 import type { ProfileCopyPruneOptions } from "./profileCopies"
 import type {
-  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult,
+  PriorityAttemptTurn, PriorityAttemptClaim,
   SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
+  RecoverPriorityPublicationRollbackOptions,
   RollbackSharedSessionAndPriorityAssignmentResult, SessionRecoveryInfo, StoreSessionArguments,
 } from "./storeTypes"
 import { assertBookkeepingIdentityChangeAllowed, assertLegacyStoreAccessAllowed } from "./storeIdentity"
@@ -18,6 +20,8 @@ export interface SessionStoreBackend {
   lookupSharedSessionResult(directory: string, key: string): SharedSessionLookupResult
   lookupSharedSessionByClaudeIdResult(directory: string, id: string): SharedSessionLookupResult
   lookupPriorityAssignmentResult(directory: string, route: string): PriorityAssignmentLookupResult
+  lookupPriorityRecoveryState(directory: string, route: string, mappingKey: string,
+    rollbackMappingKey?: string): PriorityRecoveryStateLookupResult
   storeSharedSession(directory: string, ...args: StoreSessionArguments): StoredSessionGeneration | false
   claimPriorityAttempt(directory: string, options: {
     routeKey: string; expectedAssignmentGeneration: PriorityAssignmentGeneration; turn?: PriorityAttemptTurn
@@ -30,6 +34,8 @@ export interface SessionStoreBackend {
     options: FinalizeSharedSessionAndPriorityAssignmentOptions): boolean
   rollbackSharedSessionAndPriorityAssignment(directory: string,
     options: RollbackSharedSessionAndPriorityAssignmentOptions): RollbackSharedSessionAndPriorityAssignmentResult | false
+  recoverPriorityPublicationRollback(directory: string,
+    options: RecoverPriorityPublicationRollbackOptions): RollbackSharedSessionAndPriorityAssignmentResult | false
   attachSharedTranscriptLocator(directory: string, key: string, id: string, locator: TranscriptLocator,
     generation?: StoredSessionGeneration): StoredSessionGeneration | false
   evictSharedSession(directory: string, key: string, generation?: StoredSessionGeneration): boolean

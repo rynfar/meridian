@@ -84,15 +84,19 @@ import { assertBookkeepingIdentityChangeAllowed } from "./session/bookkeeping/st
 import { retainedBookkeepingRuntimeDirectory } from "./session/bookkeeping/runtimeIdentity"
 export { setSessionStoreBackendForTest } from "./session/bookkeeping/storeBackend"
 import type {
-  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult,
+  PriorityAttemptTurn, PriorityAttemptClaim,
   SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
+  RecoverPriorityPublicationRollbackOptions,
   RollbackSharedSessionAndPriorityAssignmentResult,
 } from "./session/bookkeeping/storeTypes"
 export type {
-  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityAttemptTurn, PriorityAttemptClaim,
+  SharedSessionLookupResult, PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult,
+  PriorityRollbackMarker, PriorityAttemptTurn, PriorityAttemptClaim,
   SharedSessionPriorityPublication, SharedSessionAndPriorityAssignmentOptions, SharedSessionAndPriorityAssignmentResult,
   FinalizeSharedSessionAndPriorityAssignmentOptions, RollbackSharedSessionAndPriorityAssignmentOptions,
+  RecoverPriorityPublicationRollbackOptions,
   RollbackSharedSessionAndPriorityAssignmentResult,
 } from "./session/bookkeeping/storeTypes"
 
@@ -1151,6 +1155,59 @@ export function lookupPriorityAssignmentResult(routeKey: string): PriorityAssign
   }
 }
 
+function readSharedSessionFromDocument(document: SessionStoreDocument, key: string): SharedSessionLookupResult {
+  const session = document.sessions[key]
+  const generation = keyGeneration(key, session, document.meta)
+  if (!session) return { status: "missing", generation }
+  freezeSessionForRead(session)
+  if (hasLegacyUserDenialBoundary(session)) return { status: "missing", existing: session, generation }
+  return { status: "found", session, generation }
+}
+
+/** Atomically inspect mapping, assignment, attempt, and rollback protection for fence recovery. */
+export function lookupPriorityRecoveryState(
+  routeKey: string,
+  mappingKey: string,
+  rollbackMappingKey?: string,
+): PriorityRecoveryStateLookupResult {
+  const backend = activeStoreBackend()
+  if (backend) return backend.lookupPriorityRecoveryState(getSessionStoreDir(), routeKey, mappingKey, rollbackMappingKey)
+  try {
+    const document = readStoreDocumentCached(getStorePath())
+    const mapping = readSharedSessionFromDocument(document, mappingKey)
+    const rollbackMapping = rollbackMappingKey && rollbackMappingKey !== mappingKey
+      ? readSharedSessionFromDocument(document, rollbackMappingKey)
+      : undefined
+    const assignmentRecord = document.meta.version === PRIORITY_STORE_META_VERSION
+      ? document.meta.priorityAssignments[routeKey]
+      : undefined
+    const generation = priorityAssignmentGeneration(routeKey, assignmentRecord, document.meta)
+    const attempt = document.meta.version === PRIORITY_STORE_META_VERSION
+      ? document.meta.priorityAttempts[routeKey]
+      : undefined
+    const assignment: PriorityAssignmentLookupResult = assignmentRecord
+      ? { status: "found", assignment: assignmentRecord, generation, attempt }
+      : { status: "missing", generation, attempt }
+    const marker = document.meta.version === PRIORITY_STORE_META_VERSION
+      ? document.meta.priorityRollbackMappings[routeKey]
+      : undefined
+    const rollbackMarker = marker
+      ? { mappingKey: marker.mappingKey, mappingGeneration: marker.mappingGeneration }
+      : null
+    return {
+      status: "ok",
+      mapping,
+      ...(rollbackMapping !== undefined ? { rollbackMapping } : {}),
+      assignment,
+      rollbackMarker,
+      mappingRollbackProtected: isPriorityRollbackMapping(document.meta, mappingKey),
+    }
+  } catch (error) {
+    const normalized = error instanceof Error ? error : new Error(String(error))
+    return { status: "error", error: normalized }
+  }
+}
+
 export function lookupSharedSessionByClaudeIdResult(claudeSessionId: string): SharedSessionLookupResult {
   const backend = activeStoreBackend()
   if (backend) return backend.lookupSharedSessionByClaudeIdResult(getSessionStoreDir(), claudeSessionId)
@@ -1775,12 +1832,10 @@ export function finalizeSharedSessionAndPriorityAssignment(
   })()
 }
 
-/** Restore the exact pre-request authorities after a canceled late publication. */
-export function rollbackSharedSessionAndPriorityAssignment(
+function performSharedPriorityRollback(
   options: RollbackSharedSessionAndPriorityAssignmentOptions,
-): RollbackSharedSessionAndPriorityAssignmentResult | false | Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
-  const backend = activeStoreBackend()
-  if (backend) return backend.rollbackSharedSessionAndPriorityAssignment(getSessionStoreDir(), options)
+  recoveryOptions?: { allowSettledAttempt: boolean; blockMatchingAttempt: boolean },
+): Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
   return (async () => {
     options = structuredClone(options)
     let result: RollbackSharedSessionAndPriorityAssignmentResult | false = false
@@ -1794,7 +1849,12 @@ export function rollbackSharedSessionAndPriorityAssignment(
         !== options.expectedAssignmentGeneration
       ) return false
       const attempt = document.meta.priorityAttempts[options.routeKey]
-      if (options.attemptOwnerToken !== undefined) {
+      if (recoveryOptions?.allowSettledAttempt) {
+        if (options.attemptOwnerToken !== undefined) {
+          if (attempt?.ownerToken !== null && attempt?.ownerToken !== undefined
+            && attempt.ownerToken !== options.attemptOwnerToken) return false
+        } else if (attempt) return false
+      } else if (options.attemptOwnerToken !== undefined) {
         if (attempt?.ownerToken !== options.attemptOwnerToken) return false
       } else if (attempt) return false
       const expectedRollback = options.previousAssignment
@@ -1839,6 +1899,28 @@ export function rollbackSharedSessionAndPriorityAssignment(
         delete document.meta.priorityAssignments[options.routeKey]
       }
       delete document.meta.priorityRollbackMappings[options.routeKey]
+      if (recoveryOptions?.blockMatchingAttempt && options.attemptOwnerToken !== undefined
+        && attempt?.ownerToken === options.attemptOwnerToken) {
+        const blockedTurnIssuedAt = attempt.pendingTurnIssuedAt !== null
+          && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)
+          ? attempt.pendingTurnIssuedAt
+          : attempt.blockedTurnIssuedAt
+        const blockedTurnDigest = attempt.pendingTurnIssuedAt !== null
+          && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)
+          ? attempt.pendingTurnDigest
+          : attempt.blockedTurnDigest
+        document.meta.priorityAttempts[options.routeKey] = {
+          blocked: true,
+          blockedTurnDigest,
+          blockedTurnIssuedAt,
+          pendingTurnDigest: null,
+          pendingTurnIssuedAt: null,
+          ownerToken: null,
+          generationId: randomUUID(),
+          updatedAt: Date.now(),
+        }
+        advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)
+      }
       advanceKeySlot(priorityGenerationKey(options.routeKey), document.meta)
       const assignmentGeneration = priorityAssignmentGeneration(
         options.routeKey,
@@ -1854,6 +1936,27 @@ export function rollbackSharedSessionAndPriorityAssignment(
       return true
     }).then(() => result)
   })()
+}
+
+/** Restore the exact pre-request authorities after a canceled late publication. */
+export function rollbackSharedSessionAndPriorityAssignment(
+  options: RollbackSharedSessionAndPriorityAssignmentOptions,
+): RollbackSharedSessionAndPriorityAssignmentResult | false | Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
+  const backend = activeStoreBackend()
+  if (backend) return backend.rollbackSharedSessionAndPriorityAssignment(getSessionStoreDir(), options)
+  return performSharedPriorityRollback(options)
+}
+
+/** Atomically roll back a priority publication during fence recovery, blocking a still-pending owned attempt. */
+export function recoverPriorityPublicationRollback(
+  options: RecoverPriorityPublicationRollbackOptions,
+): RollbackSharedSessionAndPriorityAssignmentResult | false | Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
+  const backend = activeStoreBackend()
+  if (backend) return backend.recoverPriorityPublicationRollback(getSessionStoreDir(), options)
+  return performSharedPriorityRollback(options, {
+    allowSettledAttempt: true,
+    blockMatchingAttempt: options.settlePendingAttempt === "block",
+  })
 }
 
 function sameTranscriptLocator(left: TranscriptLocator | undefined, right: TranscriptLocator): boolean {

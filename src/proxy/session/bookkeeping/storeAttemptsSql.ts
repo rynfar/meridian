@@ -9,7 +9,7 @@ import { UUID_PATTERN } from "./legacyCodec"
 import type { BookkeepingTransaction } from "./types"
 import type { PriorityAttemptClaim, PriorityAttemptTurn } from "./storeTypes"
 
-function writeAttempt(tx: BookkeepingTransaction, route: string, attempt: DurablePriorityAttempt): void {
+export function writeAttempt(tx: BookkeepingTransaction, route: string, attempt: DurablePriorityAttempt): void {
   tx.run(`INSERT INTO priority_attempts VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(route_key) DO UPDATE SET
     blocked=excluded.blocked,blocked_turn_digest=excluded.blocked_turn_digest,
     blocked_turn_issued_at=excluded.blocked_turn_issued_at,pending_turn_digest=excluded.pending_turn_digest,
