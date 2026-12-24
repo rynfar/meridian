@@ -201,10 +201,23 @@ describe("mapModelToClaudeModel", () => {
       expect(claudeModelFamily("fable[1m]")).toBe("fable")
       expect(claudeModelFamily("claude-mythos-5-1")).toBe("fable")
       expect(claudeModelFamily("claude-opus-4-1")).toBe("opus")
+      expect(claudeModelFamily("claude-opus-5-6")).toBe("opus")
       expect(claudeModelFamily("opus[1m]")).toBe("opus")
       expect(claudeModelFamily("claude-sonnet-4-5-20250929")).toBe("sonnet")
+      expect(claudeModelFamily("claude-sonnet-5-6")).toBe("sonnet")
       expect(claudeModelFamily("claude-haiku-4-5")).toBe("haiku")
       expect(claudeModelFamily("unknown-model")).toBe("sonnet")
+    })
+  })
+
+  describe("opus and sonnet 5.6", () => {
+    it("routes claude-opus-5-6 through the opus tier and claude-sonnet-5-6 through sonnet", () => {
+      expect(mapModelToClaudeModel("claude-opus-5-6")).toBe("opus[1m]")
+      expect(mapModelToClaudeModel("claude-opus-5-6", "max", "primary")).toBe("opus[1m]")
+      expect(mapModelToClaudeModel("claude-opus-5-6", "max", "subagent")).toBe("opus")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6")).toBe("sonnet")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6", "max", "primary")).toBe("sonnet")
+      expect(mapModelToClaudeModel("claude-sonnet-5-6", "max", "subagent")).toBe("sonnet")
     })
   })
 
@@ -737,6 +750,35 @@ describe("rate-limit bench is scoped to the session that earned it (#901)", () =
     try {
       expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "child-1")).toBe("sonnet")
       expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "child-2")).toBe("sonnet[1m]")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_SONNET_MODEL
+      else process.env.MERIDIAN_SONNET_MODEL = previous
+    }
+  })
+
+  it("lets a side call read its parent session's active bench without widening scope (#1450)", () => {
+    recordExtendedContextRateLimited("work", Date.now() + 60_000, "parent-1")
+    expect(isExtendedContextKnownUnavailable("work", "side-1", "parent-1")).toBe(true)
+    expect(isExtendedContextKnownUnavailable("work", undefined, "parent-1")).toBe(true)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-1", "parent-1")).toBe("opus")
+    expect(mapModelToClaudeModel("fable", "max", undefined, "work", "side-1", "parent-1")).toBe("fable")
+    // Negative controls: unrelated parent or different profile stay on [1m].
+    expect(isExtendedContextKnownUnavailable("work", "side-2", "parent-2")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-2", "parent-2")).toBe("opus[1m]")
+    expect(isExtendedContextKnownUnavailable("personal", "side-1", "parent-1")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "personal", "side-1", "parent-1")).toBe("opus[1m]")
+    // Expired parent bench lifts for the side call too.
+    resetExtendedContextUnavailable("work")
+    recordExtendedContextRateLimited("work", Date.now() - 1_000, "parent-1")
+    expect(isExtendedContextKnownUnavailable("work", "side-1", "parent-1")).toBe(false)
+    expect(mapModelToClaudeModel("opus", "max", undefined, "work", "side-1", "parent-1")).toBe("opus[1m]")
+
+    const previous = process.env.MERIDIAN_SONNET_MODEL
+    process.env.MERIDIAN_SONNET_MODEL = "sonnet[1m]"
+    try {
+      recordExtendedContextRateLimited("work", Date.now() + 60_000, "parent-1")
+      expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "side-1", "parent-1")).toBe("sonnet")
+      expect(mapModelToClaudeModel("sonnet", "max", undefined, "work", "side-2", "parent-2")).toBe("sonnet[1m]")
     } finally {
       if (previous === undefined) delete process.env.MERIDIAN_SONNET_MODEL
       else process.env.MERIDIAN_SONNET_MODEL = previous

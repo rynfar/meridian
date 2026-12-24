@@ -114,6 +114,23 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 
 †These are Meridian context defaults, not a billing guarantee. Availability and extended-context charges depend on the model and account; consult [Anthropic model configuration](https://code.claude.com/docs/en/model-config#extended-context). Historical Max/Team tests do not establish entitlement for another account.
 
+### Opus and Sonnet 5.6
+
+Request `claude-opus-5-6` or `claude-sonnet-5-6` explicitly. Both have a native
+1M context window, support up to 128K output tokens, and require Claude Code
+**2.1.354 or newer** (the bundled floor). Select a compatible executable in
+Settings or via `MERIDIAN_CLAUDE_PATH` if using an older system binary. The bare
+`opus` and `sonnet` aliases remain on 5.5. Thinking is always-on adaptive with
+a default effort of `medium` (`low`, `medium`, `high`, `xhigh`, or `max`);
+Meridian refuses `disabled` and manual `enabled` thinking with HTTP 400 before
+SDK dispatch. Disable any per-adapter override that forces thinking off or sets
+a manual budget. API list pricing is $4/$20 per million tokens with $0.20 cache
+reads (0.05× input) for Opus 5.6 and $2/$10 with $0.10 cache reads (0.05×
+input) for Sonnet 5.6. See the
+[Opus](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)
+and [Sonnet](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide)
+migration guides.
+
 ### Haiku 5.5
 
 The bare `haiku` alias defaults to `claude-haiku-5-5`. Use Claude Code **2.1.293

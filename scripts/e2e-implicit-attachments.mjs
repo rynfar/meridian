@@ -25,7 +25,7 @@ const requests = []
 const image = {
   type: "image",
   source: { type: "base64", media_type: "image/png",
-    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=" },
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" },
 }
 const document = { type: "document", source: { type: "text", media_type: "text/plain", data: "explicit-document-canary" } }
 const claudeExecutable = new URL("../node_modules/@anthropic-ai/claude-code/bin/claude.exe", import.meta.url).pathname

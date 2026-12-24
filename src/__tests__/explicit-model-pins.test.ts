@@ -26,6 +26,8 @@ describe("explicitModelPin (#631)", () => {
   })
 
   it("pins fully-versioned opus and date-suffixed haiku ids", () => {
+    expect(explicitModelPin("claude-opus-5-6")).toEqual({ ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
+    expect(explicitModelPin("claude-opus-5-6[1m]")).toEqual({ ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
     expect(explicitModelPin("claude-opus-5-5[1m]")).toEqual({ ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-5", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
     expect(explicitModelPin("claude-opus-5")).toEqual({ ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
     expect(explicitModelPin("claude-opus-4-7")).toEqual({ ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-4-7", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
@@ -41,6 +43,7 @@ describe("explicitModelPin (#631)", () => {
   })
 
   it("strips the [1m] context suffix before pinning", () => {
+    expect(explicitModelPin("claude-sonnet-5-6[1m]")).toEqual({ ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
     expect(explicitModelPin("claude-sonnet-5-5[1m]")).toEqual({ ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-5", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
     expect(explicitModelPin("claude-sonnet-5[1m]")).toEqual({ ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5", CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1" })
   })
@@ -115,6 +118,8 @@ installMcpToolsMock(() => ({
 }))
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+const { buildQueryOptions } = await import("../proxy/query")
+import type { QueryContext } from "../proxy/query"
 
 function post(app: any, model: string) {
   return app.fetch(
@@ -130,6 +135,117 @@ describe("explicit model pins reach the subprocess env (#631)", () => {
   beforeEach(async () => {
     await clearSessionCache()
     queryEnvs = []
+  })
+
+  for (const family of ["opus", "sonnet"]) {
+    const model = `claude-${family}-5-6`
+    it(`pins ${model} and rejects non-adaptive thinking before dispatch`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+      for (const thinking of [{ type: "disabled" }, { type: "enabled", budget_tokens: 2048 }]) {
+        const res = await app.fetch(new Request("http://localhost/v1/messages", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, thinking, messages: [{ role: "user", content: "hi" }] }),
+        }))
+        expect(res.status).toBe(400)
+        expect(await res.text()).toContain("requires adaptive thinking")
+      }
+      expect(queryEnvs).toHaveLength(0)
+      expect((await post(app, model)).status).toBe(200)
+      expect(queryEnvs[0]![`ANTHROPIC_DEFAULT_${family.toUpperCase()}_MODEL`]).toBe(model)
+    })
+
+    it(`pins ${model}[1m] and rejects non-adaptive thinking before dispatch`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+      for (const thinking of [{ type: "disabled" }, { type: "enabled", budget_tokens: 2048 }]) {
+        const res = await app.fetch(new Request("http://localhost/v1/messages", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: `${model}[1m]`, thinking, messages: [{ role: "user", content: "hi" }] }),
+        }))
+        expect(res.status).toBe(400)
+        expect(await res.text()).toContain("requires adaptive thinking")
+      }
+      expect(queryEnvs).toHaveLength(0)
+      expect((await post(app, `${model}[1m]`)).status).toBe(200)
+      expect(queryEnvs[0]![`ANTHROPIC_DEFAULT_${family.toUpperCase()}_MODEL`]).toBe(model)
+    })
+
+    it(`rejects non-adaptive thinking on bare ${family} aliases when MERIDIAN_DEFAULT_${family.toUpperCase()}_MODEL=${model}`, async () => {
+      const envKey = `MERIDIAN_DEFAULT_${family.toUpperCase()}_MODEL`
+      const saved = process.env[envKey]
+      process.env[envKey] = model
+      try {
+        const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+        for (const alias of [family, `${family}[1m]`]) {
+          for (const thinking of [{ type: "disabled" }, { type: "enabled", budget_tokens: 2048 }]) {
+            const res = await app.fetch(new Request("http://localhost/v1/messages", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ model: alias, thinking, messages: [{ role: "user", content: "hi" }] }),
+            }))
+            expect(res.status).toBe(400)
+            expect(await res.text()).toContain(`${model} requires adaptive thinking`)
+          }
+        }
+        expect(queryEnvs).toHaveLength(0)
+        expect((await post(app, family)).status).toBe(200)
+        expect(queryEnvs[0]![`ANTHROPIC_DEFAULT_${family.toUpperCase()}_MODEL`]).toBe(model)
+      } finally {
+        if (saved === undefined) delete process.env[envKey]
+        else process.env[envKey] = saved
+      }
+    })
+
+    it(`rejects non-adaptive thinking on /v1/chat/completions for ${model}`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+      const res = await app.fetch(new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-meridian-agent": "zed" },
+        body: JSON.stringify({
+          model,
+          reasoning_effort: "none",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }))
+      expect(res.status).toBe(400)
+      expect(await res.text()).toContain("requires adaptive thinking")
+      expect(queryEnvs).toHaveLength(0)
+    })
+  }
+
+  it("buildQueryOptions enforces the adaptive-only 5.6 guard for aliases and direct ids", () => {
+    const baseCtx: QueryContext = {
+      prompt: "hi",
+      model: "opus",
+      workingDirectory: process.cwd(),
+      systemContext: "",
+      claudeExecutable: "claude",
+      passthrough: true,
+      stream: false,
+      sdkAgents: {},
+      cleanEnv: {},
+      hasDeferredTools: false,
+      isUndo: false,
+      blockedTools: [],
+      incompatibleTools: [],
+      mcpServerName: "passthrough",
+      allowedMcpTools: [],
+      transcriptRetentionDays: 0,
+    }
+    const cases: Array<Partial<QueryContext> & { expected: string }> = [
+      { model: "opus", envOverrides: { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6" }, expected: "claude-opus-5-6" },
+      { model: "opus[1m]", cleanEnv: { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6" }, expected: "claude-opus-5-6" },
+      { model: "sonnet", envOverrides: { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6" }, expected: "claude-sonnet-5-6" },
+      { model: "sonnet[1m]", cleanEnv: { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6[1m]" }, expected: "claude-sonnet-5-6" },
+      { model: "claude-opus-5-6", expected: "claude-opus-5-6" },
+      { model: "claude-sonnet-5-6", expected: "claude-sonnet-5-6" },
+    ]
+    for (const { expected, ...overrides } of cases) {
+      expect(() => buildQueryOptions({ ...baseCtx, ...overrides, thinking: { type: "disabled" } }))
+        .toThrow(`${expected} requires adaptive thinking`)
+      expect(() => buildQueryOptions({ ...baseCtx, ...overrides, thinking: { type: "enabled", budgetTokens: 2048 } }))
+        .toThrow(`${expected} requires adaptive thinking`)
+      expect(() => buildQueryOptions({ ...baseCtx, ...overrides, thinking: { type: "adaptive" } })).not.toThrow()
+      expect(() => buildQueryOptions({ ...baseCtx, ...overrides, thinking: undefined })).not.toThrow()
+    }
   })
 
   it("claude-sonnet-5-5 pins the sonnet tier for the request", async () => {

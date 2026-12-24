@@ -29,7 +29,9 @@ let capturedOptions: any[] = []
 let modelOverrides: Array<{ mockRestore(): void }> = []
 beforeEach(() => {
   modelOverrides = [
-    spyOn(models, "mapModelToClaudeModel").mockImplementation(model => model.includes("opus") ? "opus[1m]" : "sonnet"),
+    spyOn(models, "mapModelToClaudeModel").mockImplementation((model, _subscriptionType, agentMode) =>
+      model.includes("opus") ? (agentMode === "subagent" ? "opus" : "opus[1m]") : "sonnet"
+    ),
     spyOn(models, "getClaudeAuthStatusAsync").mockResolvedValue({ loggedIn: true, subscriptionType: "max" }),
     spyOn(models, "resolveClaudeExecutableAsync").mockResolvedValue("claude"),
     spyOn(models, "hasExtendedContext").mockImplementation(model => model.endsWith("[1m]")),
@@ -103,7 +105,7 @@ function post(app: any, messages: any[], headers: Record<string, string> = {}, s
 }
 
 describe("bounded fresh replay", () => {
-  const envKeys = ["ANTHROPIC_DEFAULT_SONNET_MODEL", "MERIDIAN_DEFAULT_SONNET_MODEL", "MERIDIAN_REPLAY_BUDGET_TOKENS"]
+  const envKeys = ["ANTHROPIC_DEFAULT_SONNET_MODEL", "MERIDIAN_DEFAULT_SONNET_MODEL", "MERIDIAN_REPLAY_BUDGET_TOKENS", "CLAUDE_CODE_DISABLE_1M_CONTEXT"]
   let savedEnv: Array<string | undefined> = []
   beforeEach(async () => {
     savedEnv = envKeys.map(key => process.env[key])
@@ -150,6 +152,45 @@ describe("bounded fresh replay", () => {
     expect(res.status).toBe(200)
     expect(capturedOptions[0].model).toBe("sonnet")
     expect(capturedPrompts[0]).not.toContain("were omitted from this replay")
+  })
+
+  it("does not trim Opus 5.6 subagent replay at 200k", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const res = await post(app, history(), { "x-opencode-agent-mode": "subagent" }, false, "claude-opus-5-6")
+    expect(res.status).toBe(200)
+    expect(capturedOptions[0].model).toBe("opus")
+    expect(capturedOptions[0].env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
+    expect(capturedPrompts[0]).not.toContain("were omitted from this replay")
+  })
+
+  for (const model of ["claude-sonnet-5-6", "claude-opus-5-6"]) {
+    for (const role of ["primary", "subagent"] as const) {
+      it(`trims fresh ${model} ${role} replay to 200k when CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, async () => {
+        process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = "1"
+        const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+        const headers: Record<string, string> = role === "subagent" ? { "x-opencode-agent-mode": "subagent" } : {}
+        const res = await post(app, history(), headers, false, model)
+        expect(res.status).toBe(200)
+        expect(capturedPrompts).toHaveLength(1)
+        expect(capturedPrompts[0]).toContain("were omitted from this replay")
+        expect(estimateTokens(capturedPromptTexts[0])).toBeLessThanOrEqual(replayBudgetFor("sonnet"))
+      })
+    }
+  }
+
+  it("rebudgets claude-opus-5-6 to 200k when downgraded from opus[1m] after extra usage error", async () => {
+    overflowFailures = 1
+    overflowMessage = "extra usage required for 1m"
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const res = await post(app, history(), {}, false, "claude-opus-5-6")
+    expect(res.status).toBe(200)
+    expect(capturedPrompts).toHaveLength(2)
+    expect(capturedOptions[0].model).toBe("opus[1m]")
+    expect(capturedOptions[1].model).toBe("opus")
+    expect(capturedOptions[1].env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
+    expect(estimateTokens(capturedPromptTexts[0])).toBeGreaterThan(replayBudgetFor("opus"))
+    expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(replayBudgetFor("opus"))
+    expect(capturedPromptTexts[1]).toContain("were omitted from this replay")
   })
 
   for (const streaming of [false, true]) {

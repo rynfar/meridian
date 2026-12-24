@@ -122,7 +122,7 @@ import {
   isCompactionNoteEnabled,
   type Compaction,
 } from "./compactionNote"
-import { haikuThinkingCompatibilityError } from "./haikuCompatibility"
+import { thinkingCompatibilityError } from "./haikuCompatibility"
 import { PASSTHROUGH_DENY_REASON } from "./passthroughDenial"
 import { exec as execCallback } from "child_process"
 import { promisify } from "util"
@@ -143,7 +143,7 @@ import { LRUMap } from "../utils/lruMap"
 import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
-import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
+import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields } from "./tokenRefresh"
 import { authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -3431,7 +3431,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with no session identity — those fall back to the profile-wide bench,
         // exactly as before.
         const benchSessionKey = adapter.getSessionId(c, body) || undefined
-        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey)
+        const benchParentSessionKey = adapter.getExtendedContextBenchParentSessionId?.(c, body) || undefined
+        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey, benchParentSessionKey)
         // Error telemetry names the initially resolved model for this account
         // attempt. Later context fallbacks do not rewrite that identity.
         attemptedModel = model
@@ -3544,10 +3545,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // The Sonnet the SDK will actually serve (query.ts spreads the explicit
         // pin last). Plain `sonnet` on Sonnet 5+ has a native 1M window, so the
         // replay budget must not assume 200k from the alias alone (#1212).
+        const resolvedOpusModel = envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
         const resolvedSonnetModel = envOverrides?.ANTHROPIC_DEFAULT_SONNET_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_SONNET_MODEL
         const resolvedHaikuModel = () => model === "haiku"
           ? envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
           : undefined
+        const disable1mContext = (envOverrides?.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? profileEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT) === "1"
+        let extendedContextDowngraded = false
         const profileCredentialStore = credentialStoreForProfile(profile)
 
         // Drops transport metadata some clients pass through `system`.
@@ -3770,10 +3774,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         // Thinking Passthrough forwards the blocks, so default them to readable.
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
-        const thinkingCompatibilityError = haikuThinkingCompatibilityError(resolvedHaikuModel(), thinking)
-        if (thinkingCompatibilityError) {
+        const resolvedThinkingModel = model === "opus" || model === "opus[1m]"
+          ? resolvedOpusModel
+          : model === "sonnet" || model === "sonnet[1m]"
+            ? resolvedSonnetModel
+            : resolvedHaikuModel()
+        const thinkingError = thinkingCompatibilityError(resolvedThinkingModel, thinking)
+        if (thinkingError) {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingCompatibilityError } }, 400)
+          return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingError } }, 400)
         }
         const requestedDisplay = thinking && thinking.type !== "disabled" ? thinking.display : undefined
         if (requestedDisplay !== undefined && !isCliThinkingDisplay(requestedDisplay)) {
@@ -4709,11 +4718,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         messages: lineageMessages,
       })
 
+      const resolvedBudgetModel = () => model === "sonnet"
+        ? resolvedSonnetModel
+        : model === "opus"
+          ? resolvedOpusModel
+          : resolvedHaikuModel()
       // Opt-in client tool result bounds (disabled by default): applied before
       // replay budgeting or rendering so withheld results neither drop history
       // nor overflow the live turn, while fresh replays stay consistent per turn.
       const toolResultLimits = resolveToolResultLimits(
-        contextWindowFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel()),
+        contextWindowFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded),
       )
       const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
       const cappedToolResults = toolLimitsActive
@@ -4745,7 +4759,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const freshReplay = !isResume && !resumeSessionId
       // Client usage describes its resumed context, not the fresh transcript;
       // derive replay capacity from the actual SDK model's window instead.
-      const modelReplayBudget = () => replayBudgetFor(model, model === "sonnet" ? resolvedSonnetModel : resolvedHaikuModel())
+      const modelReplayBudget = () => replayBudgetFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded)
       let currentReplayBudget = modelReplayBudget()
       let replayTrimRetries = 0
       let replayOmittedMessages = 0
@@ -5658,6 +5672,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ) return true
             return invalidateNonStreamMapping()
           }
+          const trackUncapturedTools = env("PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY") !== "0"
+          const nonStreamToolBlockRecords = new Map<string, StreamedToolBlockRecord>()
+          const activeNonStreamToolBlocks = new Map<number, StreamedToolBlockRecord>()
+          const cliRejectedTools = new Map<string, { name: string; reason: CliToolRejectionReason }>()
+          let nonStreamLastAttemptMaxTurns: number | undefined
+          const resetNonStreamRejectionTracking = (): void => {
+            nonStreamToolBlockRecords.clear()
+            activeNonStreamToolBlocks.clear()
+            cliRejectedTools.clear()
+            nonStreamLastAttemptMaxTurns = undefined
+          }
 
           try {
             claudeExecutable = await executableProbeOwner.run(requestAbort.controller.signal, resolveClaudeExecutableAsync)
@@ -5703,6 +5728,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   managedCreationAttemptStarted = true
                 }
+                resetNonStreamRejectionTracking()
                 // Track whether response content was yielded.
                 // The SDK emits metadata (session_id etc.) before the API call;
                 // only "assistant" messages represent actual response content.
@@ -5741,6 +5767,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     advisorModel,
                   }, requestAbort.controller)
                   attemptMaxTurns = attemptQuery.options.maxTurns
+                  nonStreamLastAttemptMaxTurns = attemptMaxTurns
                   for await (const event of runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream", managedSdkAttemptLocators())) {
                     // Capture Claude Max subscription quota updates emitted by
                     // the SDK as rate_limit_event. We snapshot them in this
@@ -5826,7 +5853,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     resetToolUseCausalOrder()
-                    yield* runSdkQueryAttempt(buildQueryOptions({
+                    resetNonStreamRejectionTracking()
+                    const attemptQuery = buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -5842,7 +5870,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                         : undefined,
                       advisorModel,
-                    }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    }, requestAbort.controller)
+                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
                     return
                   }
 
@@ -5854,6 +5884,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (isExtraUsageRequiredError(errMsg) && hasExtendedContext(model)) {
                     const from = model
                     model = stripExtendedContext(model)
+                    extendedContextDowngraded = true
                     rebudgetReplay("extra_usage_required")
                     recordExtendedContextUnavailable(profile.id)
                     claudeLog("upstream.context_fallback", {
@@ -5886,7 +5917,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sawResultError = false
                     assistantRefusal = null
                     resetToolUseCausalOrder()
-                    yield* runSdkQueryAttempt(buildQueryOptions({
+                    resetNonStreamRejectionTracking()
+                    const attemptQuery = buildQueryOptions({
                       prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -5902,7 +5934,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                         : undefined,
                       advisorModel,
-                    }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    }, requestAbort.controller)
+                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
                     return
                   }
 
@@ -5925,6 +5959,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (hasExtendedContext(model)) {
                       const from = model
                       model = stripExtendedContext(model)
+                      extendedContextDowngraded = true
                       rebudgetReplay("rate_limit")
                       // Bench [1m] until the window resets. Without this the next
                       // request maps straight back to [1m], so one rate limit costs
@@ -6079,6 +6114,58 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     captured: capturedToolUses.length,
                     toolCallAssistantUuid: nextPassthroughToolCallAssistantUuid,
                   })
+                }
+              }
+              // Track CLI-rejected unparseable JSON tool calls on non-streaming
+              // passthrough turns so a max_turns (1) failure surfaces an
+              // actionable error instead of leaking the raw turn-cap string.
+              if (passthrough && trackUncapturedTools && message.type === "user") {
+                for (const { id, name, reason } of cliRejectedToolResultDetails(message.message.content)) {
+                  cliRejectedTools.set(id, {
+                    name: resolveClientToolName(name, passthroughMcp?.clientNameByAlias, passthroughMcpName),
+                    reason,
+                  })
+                }
+              }
+              if (passthrough && trackUncapturedTools && message.type === "stream_event") {
+                const rawEvent = message.event as {
+                  type?: unknown
+                  index?: unknown
+                  content_block?: { type?: unknown; id?: unknown; name?: unknown; input?: unknown }
+                  delta?: { type?: unknown; partial_json?: unknown }
+                } | undefined
+                const rawEventType = rawEvent?.type
+                const rawEventIndex = typeof rawEvent?.index === "number" ? rawEvent.index : undefined
+                if (rawEventType === "message_start") {
+                  activeNonStreamToolBlocks.clear()
+                } else if (
+                  rawEventType === "content_block_start" &&
+                  isClientForwardedToolUse(rawEvent?.content_block, clientToolPrefix, clientToolSearch, sdkOwnsPrefixedSearch)
+                ) {
+                  const rawBlock = rawEvent.content_block
+                  const startedInput = (rawBlock as { input?: unknown }).input
+                  const record: StreamedToolBlockRecord = {
+                    id: rawBlock.id,
+                    name: resolveClientToolName(rawBlock.name, passthroughMcp?.clientNameByAlias, passthroughMcpName),
+                    json: "",
+                    startedInputObject: startedInput !== undefined && startedInput !== null,
+                    forwardedStart: true,
+                    naturalStop: false,
+                  }
+                  nonStreamToolBlockRecords.set(rawBlock.id, record)
+                  if (rawEventIndex !== undefined) activeNonStreamToolBlocks.set(rawEventIndex, record)
+                } else if (
+                  rawEventType === "content_block_delta" &&
+                  rawEventIndex !== undefined &&
+                  rawEvent?.delta?.type === "input_json_delta" &&
+                  typeof rawEvent.delta.partial_json === "string"
+                ) {
+                  const record = activeNonStreamToolBlocks.get(rawEventIndex)
+                  if (record) record.json += rawEvent.delta.partial_json
+                } else if (rawEventType === "content_block_stop" && rawEventIndex !== undefined) {
+                  const record = activeNonStreamToolBlocks.get(rawEventIndex)
+                  if (record) record.naturalStop = true
+                  activeNonStreamToolBlocks.delete(rawEventIndex)
                 }
               }
               // #592/#625: the turn-generation boundary, observable here because
@@ -6369,11 +6456,49 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               plog(`[PROXY] ${requestMeta.requestId} capped turn produced no forwardable tool call — reporting as truncated`)
               if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
             } else {
+              const nonStreamRawErrMsg = error instanceof Error ? error.message : String(error)
+              const nonStreamToolBlocks = [...nonStreamToolBlockRecords.values()]
+              const nonStreamAssistantToolCalls = contentBlocks.flatMap((block) => {
+                if (block.type !== "tool_use") return []
+                return [{
+                  id: typeof block.id === "string" ? block.id : "",
+                  name: typeof block.name === "string" ? block.name : "",
+                }]
+              })
+              const nonStreamUnparseableError = trackUncapturedTools
+                ? unparseableToolJsonRejectionError({
+                    reason: sdkTerm.reason,
+                    passthrough,
+                    attemptedMaxTurns: nonStreamLastAttemptMaxTurns,
+                    capturedToolUses: capturedToolUses.length,
+                    toolCalls: [...nonStreamToolBlocks, ...nonStreamAssistantToolCalls],
+                    streamedBlocks: nonStreamToolBlocks.length > 0 ? nonStreamToolBlocks : undefined,
+                    cliRejections: cliRejectedTools,
+                    requireIncompleteJsonVeto: false,
+                    classifiedError: classifyBookkeepingFailure(error, nonStreamRawErrMsg, model),
+                  })
+                : undefined
+              if (nonStreamUnparseableError) {
+                const sawIncompleteJson = nonStreamToolBlocks.some(block => streamedToolBlockVeto(block) === "incomplete_json")
+                const diagnosticSuffix = sawIncompleteJson
+                  ? `uncaptured_veto=incomplete_json cli_rejected=${cliRejectedTools.size}`
+                  : `cli_rejected=${cliRejectedTools.size} cli_rejected_reason=unparseable_json`
+                claudeLog("upstream.failed", {
+                  mode: "non_stream",
+                  model,
+                  durationMs: Date.now() - upstreamStartAt,
+                  error: nonStreamRawErrMsg,
+                  ...(sawIncompleteJson ? { uncapturedVeto: "incomplete_json" } : {}),
+                  cliRejected: cliRejectedTools.size,
+                  ...(stderrOutput ? { stderr: stderrOutput } : {}),
+                })
+                throw new UnparseableToolJsonError(nonStreamUnparseableError, nonStreamRawErrMsg, diagnosticSuffix)
+              }
               claudeLog("upstream.failed", {
                 mode: "non_stream",
                 model,
                 durationMs: Date.now() - upstreamStartAt,
-                error: error instanceof Error ? error.message : String(error),
+                error: nonStreamRawErrMsg,
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               })
               throw idleVerdict ? new IdleStallCeilingError(idleVerdict) : error
@@ -6952,7 +7077,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const uncapturedToolRecoveryEnabled = uncapturedRecoverySetting === "1"
             const trackUncapturedTools = uncapturedRecoverySetting !== "0"
             const streamedToolBlockRecords = new Map<number, StreamedToolBlockRecord>()
-            const cliRejectedToolNames = new Map<string, string>()
+            const cliRejectedTools = new Map<string, { name: string; reason: CliToolRejectionReason }>()
             // Silent-turn recovery state (see turnOutcome.ts). Kill switch:
             // MERIDIAN_SILENT_TURN_RECOVERY=0 leaves the detection and the
             // telemetry in place and skips only the extra model turn — so an
@@ -6980,6 +7105,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // is attempt-local; the outer catch (recovery predicates) needs
             // the final value.
             let lastAttemptMaxTurns: number | undefined
+            const resetStreamRejectionTracking = (): void => {
+              streamedToolBlockRecords.clear()
+              cliRejectedTools.clear()
+              lastAttemptMaxTurns = undefined
+            }
             let pendingStructuredFrames: Array<{ payload: Uint8Array; source: string }> = []
             let pendingStructuredTextLength = 0
             let terminalDeltaSent = false
@@ -7303,6 +7433,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                     managedCreationAttemptStarted = true
                   }
+                  resetStreamRejectionTracking()
                   // Track whether client-visible SSE events were yielded.
                   // The SDK emits metadata events (session_id, internal routing)
                   // before the API call — those are NOT client-visible and must
@@ -7398,7 +7529,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                      yield* runSdkQueryAttempt(buildQueryOptions({
+                      resetStreamRejectionTracking()
+                      const attemptQuery = buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -7414,7 +7546,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                           : undefined,
                         advisorModel,
-                      }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      }, requestAbort.controller)
+                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
                       return
                     }
 
@@ -7422,6 +7556,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (isExtraUsageRequiredError(errMsg) && hasExtendedContext(model)) {
                       const from = model
                       model = stripExtendedContext(model)
+                      extendedContextDowngraded = true
                       rebudgetReplay("extra_usage_required")
                       recordExtendedContextUnavailable(profile.id)
                       claudeLog("upstream.context_fallback", {
@@ -7452,7 +7587,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       pendingCompactionNotes.length = 0
                       sawResultError = false
                       assistantRefusal = null
-                      yield* runSdkQueryAttempt(buildQueryOptions({
+                      resetStreamRejectionTracking()
+                      const attemptQuery = buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -7468,7 +7604,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
                           : undefined,
                         advisorModel,
-                      }, requestAbort.controller), requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      }, requestAbort.controller)
+                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
                       return
                     }
 
@@ -7491,6 +7629,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       if (hasExtendedContext(model)) {
                         const from = model
                         model = stripExtendedContext(model)
+                        extendedContextDowngraded = true
                         rebudgetReplay("rate_limit")
                         // Bench [1m] until the window resets. Without this the next
                         // request maps straight back to [1m], so one rate limit costs
@@ -7651,8 +7790,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     noteUserContent(earlyStop, (message as any).message?.content)
                   }
                   if (trackUncapturedTools && message.type === "user") {
-                    for (const { id, name } of cliRejectedToolResults(message.message.content)) {
-                      cliRejectedToolNames.set(id, resolveClientToolName(name, passthroughMcp?.clientNameByAlias, passthroughMcpName))
+                    for (const { id, name, reason } of cliRejectedToolResultDetails(message.message.content)) {
+                      cliRejectedTools.set(id, {
+                        name: resolveClientToolName(name, passthroughMcp?.clientNameByAlias, passthroughMcpName),
+                        reason,
+                      })
                     }
                   }
                   if (earlyStopEnabled && !earlyStopFired) {
@@ -9100,7 +9242,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // turn's response headers went out with `message_start`, long
               // before this failure existed, so the error frame is the only
               // place a hint can still reach the client (#901).
-              const streamRetryAfter = retryAfterSeconds({
+              let streamRetryAfter = retryAfterSeconds({
                 status: streamErr.status,
                 errorMessage: errMsg,
                 resetAtMs: observedResetAtMs(profile.id, Date.now()),
@@ -9177,7 +9319,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const confirmedToolUnavailable = trackUncapturedTools &&
                 streamedToolBlockRecords.size > 0 &&
                 [...streamedToolBlockRecords.values()].every(record =>
-                  cliRejectedToolNames.get(record.id) === record.name)
+                  cliRejectedTools.get(record.id)?.name === record.name)
               // The first condition that blocks uncaptured recovery, named in
               // the failure log so the next occurrence is diagnosable from
               // telemetry alone.
@@ -9669,6 +9811,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return
               }
 
+              const unparseableJsonErr = unparseableToolJsonRejectionError({
+                reason: sdkTerm.reason,
+                passthrough,
+                attemptedMaxTurns: lastAttemptMaxTurns,
+                capturedToolUses: capturedToolUses.length,
+                toolCalls: [...streamedToolBlockRecords.values()],
+                streamedBlocks: [...streamedToolBlockRecords.values()],
+                cliRejections: cliRejectedTools,
+                uncapturedVeto,
+                requireIncompleteJsonVeto: true,
+                classifiedError: streamErr,
+              })
+              if (unparseableJsonErr) {
+                streamErr = unparseableJsonErr
+                streamRetryAfter = null
+              }
+
               // What the client actually got is part of the failure, not a
               // detail: the recovery and truncation branches above key off it,
               // so a bare termination line leaves the operator unable to tell
@@ -9687,7 +9846,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // Streamed calls the hook never captured: say which veto kept
                 // them from the client, and how many the CLI explicitly refused.
                 (passthrough && capturedToolUses.length === 0 && streamedToolUseIds.size > 0 && uncapturedVeto
-                  ? ` uncaptured_veto=${uncapturedVeto} cli_rejected=${cliRejectedToolNames.size}`
+                  ? ` uncaptured_veto=${uncapturedVeto} cli_rejected=${cliRejectedTools.size}`
                   : ""),
                 requestMeta.requestId,
               )
@@ -9900,7 +10059,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? { status: 499, type: "request_cancelled", message: "The request was cancelled" }
           : error instanceof IdleStallCeilingError
             ? error.verdict
-            : classifyBookkeepingFailure(error, errMsg)
+            : error instanceof UnparseableToolJsonError
+              ? error.classified
+              : classifyBookkeepingFailure(error, errMsg)
 
         // Non-streaming failures still own their headers here, so the hint goes
         // out as a real `Retry-After` (#901). `resolvedProfileId` is undefined
@@ -9931,7 +10092,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           `${requestMeta.requestId} ${formatSdkTermination(sdkTerm, {
             requestSource: c.req.header("x-meridian-source")?.slice(0, 64) || undefined,
             abort: requestAbort.abortSnapshot(),
-          })}`,
+          })}${error instanceof UnparseableToolJsonError ? ` ${error.diagnosticSuffix}` : ""}`,
           requestMeta.requestId,
         )
 

@@ -146,6 +146,24 @@ export const piAdapter: AgentAdapter = {
   },
 
   /**
+   * NOTE: agent-specific (pi) — Pi 1.3+ sends side calls (compaction, branch
+   * summaries) with a fresh session ID and `x-meridian-source: fork-side-call`
+   * so they keep the conversation's model tier without sharing its session
+   * mapping. The Meridian Pi extension sends `x-parent-session-id` naming that
+   * conversation so the side call honors an active `[1m]` rate-limit pause
+   * instead of wasting a refused attempt (#1450). Read-only for the bench
+   * check: `getParentSessionId` stays unset so side calls are not wired into
+   * subtree cancellation, and non-`fork-side-call` requests ignore the header.
+   */
+  getExtendedContextBenchParentSessionId(c: Context, body?: unknown): string | undefined {
+    if (c.req.header("x-meridian-source") !== "fork-side-call") return undefined
+    const parentSessionId = c.req.header("x-parent-session-id")?.trim()
+    if (!parentSessionId) return undefined
+    const sessionKey = piSessionKey(c, body)
+    return parentSessionId === sessionKey ? undefined : parentSessionId
+  },
+
+  /**
    * NOTE: agent-specific (pi) — Oh My Pi's side calls share the conversation's
    * session key (see `isOhMyPiSideCall`). As turns they resumed the
    * conversation's SDK session and became its newest state, so the next side

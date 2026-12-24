@@ -225,6 +225,8 @@ Add a provider to `~/.config/crush/crush.json`:
       "base_url": "http://127.0.0.1:3456",
       "api_key": "dummy",
       "models": [
+        { "id": "claude-opus-5-6",   "name": "Claude Opus 5.6 (1M)",    "context_window": 1000000, "default_max_tokens": 32768, "can_reason": true, "supports_attachments": true },
+        { "id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6 (1M)",  "context_window": 1000000, "default_max_tokens": 32768, "can_reason": true, "supports_attachments": true },
         { "id": "claude-fable-5-2",  "name": "Claude Fable 5.2 (1M)",   "context_window": 1000000, "default_max_tokens": 32768, "can_reason": true, "supports_attachments": true },
         { "id": "claude-fable-5-1",  "name": "Claude Fable 5.1 (1M)",   "context_window": 1000000, "default_max_tokens": 32768, "can_reason": true, "supports_attachments": true },
         { "id": "claude-fable-5",    "name": "Claude Fable 5 (1M)",     "context_window": 1000000, "default_max_tokens": 32768, "can_reason": true, "supports_attachments": true },
@@ -254,6 +256,8 @@ Add Meridian as a custom model provider in `~/.factory/settings.json`:
 ```json
 {
   "customModels": [
+    { "model": "claude-opus-5-6",         "name": "Opus 5.6 (Meridian)",   "provider": "anthropic", "baseUrl": "http://127.0.0.1:3456", "apiKey": "x" },
+    { "model": "claude-sonnet-5-6",       "name": "Sonnet 5.6 (Meridian)", "provider": "anthropic", "baseUrl": "http://127.0.0.1:3456", "apiKey": "x" },
     { "model": "claude-fable-5-2",        "name": "Fable 5.2 (Meridian)",  "provider": "anthropic", "baseUrl": "http://127.0.0.1:3456", "apiKey": "x" },
     { "model": "claude-fable-5-1",        "name": "Fable 5.1 (Meridian)",  "provider": "anthropic", "baseUrl": "http://127.0.0.1:3456", "apiKey": "x" },
     { "model": "claude-fable-5",          "name": "Fable 5 (Meridian)",    "provider": "anthropic", "baseUrl": "http://127.0.0.1:3456", "apiKey": "x" },
@@ -508,10 +512,11 @@ The extension registers a `meridian` provider next to Pi's built-in
 - keys every request by Pi's own session ID (`x-session-affinity`), so a
   resumed Pi session finds its backing conversation and a fork gets its own;
 - marks compaction, branch summaries and other side calls with
-  `x-meridian-source: fork-side-call`, under their own session key, which keeps
-  them out of the primary conversation. They keep the conversation's model
-  tier: a compaction request carries the history it summarizes, so it needs
-  the same context window;
+  `x-meridian-source: fork-side-call` and `x-parent-session-id`, under their
+  own session key, which keeps them out of the primary conversation. They keep
+  the conversation's model tier (and honor its active `[1m]` rate-limit pause):
+  a compaction request carries the history it summarizes, so it needs the same
+  context window;
 - gives delegated children the base model tier: a child Pi process started with
   `MERIDIAN_SOURCE=subagent-<name>` in its environment, or with pi-subagents'
   `PI_SUBAGENT_CHILD=1`, sends that source on every request, and in-process

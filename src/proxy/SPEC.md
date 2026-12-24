@@ -53,6 +53,14 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **Advertise Opus and Sonnet 5.6 as explicit native 1M models.** Both are
+  subject to the existing context opt-out; bare `opus` and `sonnet` aliases
+  stay on 5.5. Both `server.ts` and `buildQueryOptions` share
+  `thinkingCompatibilityError` in `haikuCompatibility.ts`, rejecting disabled or
+  manual thinking before SDK dispatch for these adaptive-only models rather than
+  silently changing the requested behaviour. Sonnet 5.6 list pricing uses its
+  0.05× cache read rate ($0.10/MTok) instead of Sonnet 5.5's 0.10× rate.
+
 - **Checkpoint resumes retain a single trailing tool reminder.** Claude Code,
   Oh My Pi, OpenCode, and LiteLLM can send a final text `system` message after
   tool results. With a validated history prefix and one echo of the exact
@@ -69,6 +77,24 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   once with their original classification and stderr. This changes no recovery,
   telemetry, idle-streak or wire behavior. See
   [exit audit and live log evidence](../../docs/maintenance/PASSTHROUGH_HANDOFF_LOGGING.md).
+
+- **CLI-rejected unparseable tool JSON under `maxTurns=1` surfaces a retryable
+  502 `api_error` without leaking the turn-cap string.** When a single-turn
+  passthrough query fails with `max_turns` and zero captured calls, and every
+  tool call was explicitly rejected by CLI dispatch (matched by exact ID and
+  resolved name, at least one with `InputValidationError: … could not be parsed
+  as JSON`), Meridian keeps the error path (preserving the #552 invariant that
+  an already-streamed broken `tool_use` block is never authorized as `tool_use`
+  or masked behind `max_tokens`), keeps the `uncaptured_veto=incomplete_json`
+  diagnostic on streaming turns (refusing `unclosed`/`unforwarded` blocks), and
+  abandons any unpublished fork so the prior session mapping stays intact.
+  When the error would otherwise fall through to the default 500 `api_error`,
+  both streaming and non-streaming replace the raw `Reached maximum number of
+  turns (1)` error and subprocess stderr with a retryable 502 `api_error`
+  naming the rejected tool(s). Global auth, billing, rate-limit,
+  context-overflow, and CLI-version classifications retain precedence, and
+  `MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY=0` keeps the kill-switch
+  behavior unchanged.
 
 - **Externally stopped Claude Code processes are transient.** SDK exits 143
   (SIGTERM) and 137 (SIGKILL), including the SDK's null-code `terminated by

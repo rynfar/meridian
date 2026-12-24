@@ -1778,9 +1778,18 @@ describe("buildModelList", () => {
     }
     expect(buildModelList(true, 0, true).find(m => m.id === "claude-fable-5-2")!.context_window).toBe(200_000)
   })
-  it("returns 13 models", () => {
-    expect(buildModelList(true).length).toBe(13)
-    expect(buildModelList(false).length).toBe(13)
+  it("lists the same unique model IDs regardless of extended context entitlement", () => {
+    const ids = buildModelList(true).map(model => model.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(buildModelList(false).map(model => model.id)).toEqual(ids)
+  })
+
+  it("advertises only adaptive thinking on Sonnet and Opus 5.6", () => {
+    for (const id of ["claude-sonnet-5-6", "claude-opus-5-6"]) {
+      const model = buildModelList(true).find(m => m.id === id)
+      expect(model?.capabilities?.thinking.types).toEqual({ adaptive: { supported: true }, enabled: { supported: false } })
+      expect(buildModelList(true, 0, true).find(m => m.id === id)?.context_window).toBe(200_000)
+    }
   })
 
   it("includes current and legacy Fable plus the supported Sonnet and Opus models for UI pickers", () => {
@@ -1846,7 +1855,7 @@ describe("buildModelList", () => {
   })
 
   it("matches the Anthropic Models API capabilities shape", () => {
-    const caps = buildModelList(true)[0]!.capabilities!
+    const caps = buildModelList(true).find(m => m.id === "claude-sonnet-5-5")!.capabilities!
     // Top-level capability groups present per the /v1/models schema.
     expect(caps.batch.supported).toBe(true)
     expect(caps.citations.supported).toBe(true)

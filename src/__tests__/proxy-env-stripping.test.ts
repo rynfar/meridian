@@ -287,6 +287,18 @@ describe("SDK model pin injection (fixes #419)", () => {
   // collapsed to the generic "sonnet" alias and resolved to Meridian's
   // canonical pin (claude-sonnet-4-6) instead of the requested version,
   // because envOverrides only special-cased opus/fable requests.
+  it("explicit claude-opus-5-6 requests pin the SDK env to opus-5-6", async () => {
+    const app = createTestApp()
+    await post(app, { ...BASIC_REQUEST, model: "claude-opus-5-6" })
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
+  })
+
+  it("explicit claude-sonnet-5-6 requests pin the SDK env to sonnet-5-6", async () => {
+    const app = createTestApp()
+    await post(app, { ...BASIC_REQUEST, model: "claude-sonnet-5-6" })
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-6")
+  })
+
   it("explicit claude-sonnet-5-5 requests pin the SDK env to sonnet-5-5", async () => {
     const app = createTestApp()
     await post(app, { ...BASIC_REQUEST, model: "claude-sonnet-5-5" })

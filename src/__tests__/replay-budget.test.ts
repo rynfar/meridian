@@ -81,8 +81,11 @@ describe("replay budget", () => {
   })
 
   it("budgets plain sonnet at 1M when it resolves to Sonnet 5+ (#1212)", () => {
+    expect(contextWindowFor("sonnet", "claude-sonnet-5-6")).toBe(1_000_000)
     expect(contextWindowFor("sonnet", "claude-sonnet-5-5")).toBe(1_000_000)
     expect(contextWindowFor("sonnet", "claude-sonnet-5")).toBe(1_000_000)
+    expect(replayBudgetFor("sonnet", "claude-sonnet-5-6")).toBe(replayBudgetFor("opus[1m]"))
+    expect(replayReserveFor("sonnet", "claude-sonnet-5-6")).toBe(64_000)
     expect(replayBudgetFor("sonnet", "claude-sonnet-5-5")).toBe(replayBudgetFor("opus[1m]"))
     expect(replayReserveFor("sonnet", "claude-sonnet-5-5")).toBe(64_000)
     // Sonnet 4.x keeps 200k unless the [1m] tier was selected.
@@ -92,6 +95,34 @@ describe("replay budget", () => {
     // The resolved id only speaks for the sonnet tier.
     expect(contextWindowFor("opus", "claude-sonnet-5-5")).toBe(200_000)
     expect(contextWindowFor("haiku", "claude-sonnet-5-5")).toBe(200_000)
+  })
+
+  it("budgets plain opus at 1M when it resolves to Opus 5.6, keeping Opus 5.5 at 200k", () => {
+    expect(contextWindowFor("opus", "claude-opus-5-6")).toBe(1_000_000)
+    expect(replayBudgetFor("opus", "claude-opus-5-6")).toBe(836_000)
+    expect(replayReserveFor("opus", "claude-opus-5-6")).toBe(64_000)
+    expect(contextWindowFor("opus", "claude-opus-5-6-20261221")).toBe(1_000_000)
+    expect(replayBudgetFor("opus", "claude-opus-5-6-20261221")).toBe(836_000)
+    expect(replayReserveFor("opus", "claude-opus-5-6-20261221")).toBe(64_000)
+    expect(contextWindowFor("opus", "claude-opus-5-5")).toBe(200_000)
+    expect(replayBudgetFor("opus", "claude-opus-5-5")).toBe(160_000)
+    expect(replayReserveFor("opus", "claude-opus-5-5")).toBe(20_000)
+    // The resolved id only speaks for the opus tier.
+    expect(contextWindowFor("sonnet", "claude-opus-5-6")).toBe(200_000)
+    expect(contextWindowFor("haiku", "claude-opus-5-6")).toBe(200_000)
+  })
+
+  it("caps context window and replay budget at 200k when 1M context is disabled", () => {
+    for (const [model, resolved] of [
+      ["opus", "claude-opus-5-6"],
+      ["opus[1m]", "claude-opus-5-6"],
+      ["sonnet", "claude-sonnet-5-6"],
+      ["haiku", "claude-haiku-5-5"],
+    ] as const) {
+      expect(contextWindowFor(model, resolved, true)).toBe(200_000)
+      expect(replayBudgetFor(model, resolved, true)).toBe(160_000)
+      expect(replayReserveFor(model, resolved, true)).toBe(20_000)
+    }
   })
 
   it("budgets native Haiku 5.5 without an SDK haiku[1m] alias", () => {

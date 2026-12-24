@@ -210,9 +210,11 @@ function humanTurnAttestation(
  * is not the current session's (compaction, branch summaries, an extension's
  * one-shot call) is a side call: Pi already gives it a fresh session ID, and the
  * `fork-side-call` source marks it independent of the conversation while
- * keeping the conversation's model tier. A source another
- * extension declared from `before_provider_headers` wins; delegated children
- * are tiered through theirs.
+ * keeping the conversation's model tier. Side calls Meridian classifies as
+ * `fork-side-call` also carry `x-parent-session-id` naming the current session
+ * so Meridian can honor that conversation's active `[1m]` rate-limit pause
+ * (#1450). A source another extension declared from `before_provider_headers`
+ * wins; delegated children are tiered through theirs.
  */
 export function requestOptions(
   context: TranscriptContext,
@@ -229,11 +231,14 @@ export function requestOptions(
 
   const session = state.session
   const sideCall = session !== undefined && sessionId !== session.getSessionId()
-  const source = declaredSource
-    ?? state.childSource
-    ?? activeAgentSource(context)
-    ?? (sideCall ? SIDE_CALL_SOURCE : undefined)
+  const explicitSource = declaredSource ?? state.childSource ?? activeAgentSource(context)
+  const classifiedSideCall = explicitSource === undefined && sideCall
+  const source = explicitSource ?? (classifiedSideCall ? SIDE_CALL_SOURCE : undefined)
   if (source) setHeader(headers, "x-meridian-source", source)
+  if (classifiedSideCall && session) {
+    const parentSessionId = session.getSessionId()
+    if (parentSessionId) setHeader(headers, "x-parent-session-id", parentSessionId)
+  }
   if (!getHeader(headers, "x-request-id")) setHeader(headers, "x-request-id", randomUUID())
 
   const attestation = humanTurnAttestation(headers, sessionId, state, key)

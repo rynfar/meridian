@@ -267,8 +267,13 @@ export function claudeModelFamily(model: string): ClaudeModelFamily {
  * downgrade its concurrent siblings, while an Extra Usage refusal still does
  * (#901). Optional: clients without a session identity fall back to the
  * profile-wide bench.
+ *
+ * `parentSessionKey` is read-only: when supplied (e.g. a Pi `fork-side-call`
+ * carrying its conversation's ID, #1450), an active bench on that parent
+ * session on the same profile also applies here without widening bench
+ * recording.
  */
-export function mapModelToClaudeModel(model: string, subscriptionType?: string | null, agentMode?: string | null, profileId?: string, sessionKey?: string): ClaudeModel {
+export function mapModelToClaudeModel(model: string, subscriptionType?: string | null, agentMode?: string | null, profileId?: string, sessionKey?: string, parentSessionKey?: string): ClaudeModel {
   const family = claudeModelFamily(model)
   if (family === "haiku") return "haiku"
 
@@ -308,7 +313,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
     if (fableOverrideRaw && fableOverride !== "fable[1m]") {
       warnUnrecognizedTierOverride("FABLE_MODEL", fableOverrideRaw, "fable")
     }
-    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey)) return "fable[1m]"
+    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "fable[1m]"
     return "fable"
   }
 
@@ -331,7 +336,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
     if (opusOverrideRaw && opusOverride !== "opus[1m]") {
       warnUnrecognizedTierOverride("OPUS_MODEL", opusOverrideRaw, "opus")
     }
-    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey)) return "opus[1m]"
+    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "opus[1m]"
     return "opus"
   }
 
@@ -343,7 +348,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
   // tier is a no-op there; see sonnetHasNative1mContext (#1212).
   const sonnetOverride = process.env.MERIDIAN_SONNET_MODEL ?? process.env.CLAUDE_PROXY_SONNET_MODEL
   if (sonnetOverride === "sonnet[1m]") {
-    if (!use1m || isSubagent || isExtendedContextKnownUnavailable(profileId, sessionKey)) return "sonnet"
+    if (!use1m || isSubagent || isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "sonnet"
     return "sonnet[1m]"
   }
 
@@ -490,14 +495,17 @@ export function recordExtendedContextRateLimited(
 }
 
 /**
- * Returns true while [1m] is benched for this profile, or for this session on
- * it. Expired marks are dropped on read, so the next request probes [1m] once —
- * and if the window has genuinely reset, it simply succeeds.
+ * Returns true while [1m] is benched for this profile, for this session on it,
+ * or (when supplied) for `parentSessionKey` on the same profile. Expired marks
+ * are dropped on read, so the next request probes [1m] once — and if the
+ * window has genuinely reset, it simply succeeds.
  */
-export function isExtendedContextKnownUnavailable(profileId?: string, sessionKey?: string): boolean {
+export function isExtendedContextKnownUnavailable(profileId?: string, sessionKey?: string, parentSessionKey?: string): boolean {
   const now = Date.now()
   if (benchActive(profileBenchKey(profileId), now)) return true
-  return sessionKey ? benchActive(sessionBenchKey(profileId, sessionKey), now) : false
+  if (sessionKey && benchActive(sessionBenchKey(profileId, sessionKey), now)) return true
+  if (parentSessionKey && parentSessionKey !== sessionKey && benchActive(sessionBenchKey(profileId, parentSessionKey), now)) return true
+  return false
 }
 
 /** Clear extended-context benches — for testing only. Clearing a profile also
@@ -545,6 +553,16 @@ export function hasExtendedContext(model: ClaudeModel): boolean {
 export function sonnetHasNative1mContext(sonnetModel?: string): boolean {
   const match = /^claude-sonnet-(\d+)(?:[-.[]|$)/.exec(sonnetModel?.trim().toLowerCase() ?? "")
   return match !== null && Number(match[1]) >= 5
+}
+
+/**
+ * Whether the concrete Opus id behind the `opus` alias runs with a native 1M
+ * window without requiring the `[1m]` suffix. Scoped to Opus 5.6 so legacy
+ * Opus 5.5 and earlier pins keep existing 200K downgrade behavior.
+ */
+export function opusHasNative1mContext(opusModel?: string): boolean {
+  const normalized = opusModel?.trim().toLowerCase().replace(/\[1m\]$/, "") ?? ""
+  return /^claude-opus-5-6(?:-|$)/.test(normalized)
 }
 
 /**
