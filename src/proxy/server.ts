@@ -308,6 +308,7 @@ import {
   messagesHeld,
   storeSession,
   rollbackPrioritySessionPublication,
+  recoverPrioritySessionPublicationRollback,
   finalizePrioritySessionPublication,
   clearSessionCache,
   getMaxSessionsLimit,
@@ -330,8 +331,14 @@ import {
   DEFAULT_TURN_FENCE_RETRY_INITIAL_MS,
   DEFAULT_TURN_FENCE_RETRY_MAX_MS,
   TurnFenceRecoveryRegistry,
+  classifyFenceError,
   classifyMappingCleanupState,
+  classifyPriorityCleanupState,
   describeMappingCleanupMismatch,
+  formatFenceErrorDetail,
+  sanitizeFenceCause,
+  sanitizeFenceDetail,
+  type PriorityCleanupExpectation,
   type SessionTurnFenceCleanupOutcome,
   type SessionTurnFenceRecord,
 } from "./session/turnFenceRecovery"
@@ -347,6 +354,7 @@ import {
   lookupSharedSession,
   lookupSharedSessionResult,
   lookupPriorityAssignmentResult,
+  lookupPriorityRecoveryState,
   claimPriorityAttempt,
   releasePriorityAttempt,
   blockPriorityAttempt,
@@ -1066,27 +1074,38 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     initialDelayMs: turnFenceRetryInitialMs,
     maxDelayMs: turnFenceRetryMaxMs,
     onFenced: ({ requestId, diagnostic }) => {
+      const safeCause = sanitizeFenceCause(diagnostic.cause)
+      const safeCauses = diagnostic.causes.map(sanitizeFenceCause)
+      const safeDetail = sanitizeFenceDetail(diagnostic.detail)
       const keyField = diagnostic.key ? ` key=${truncateSessionKey(diagnostic.key)}` : ""
       const genField = diagnostic.expectedGeneration ? ` expectedGeneration=${diagnostic.expectedGeneration}` : ""
-      const causesField = diagnostic.causes.length > 1 ? ` causes=${diagnostic.causes.join(",")}` : ""
+      const causesField = safeCauses.length > 1 ? ` causes=${safeCauses.join(",")}` : ""
       claudeLog("session.turn_fenced_after_cleanup_failure", {
         requestId,
-        cause: diagnostic.cause,
-        causes: diagnostic.causes,
-        detail: diagnostic.detail,
+        cause: safeCause,
+        causes: safeCauses,
+        detail: safeDetail,
         ...(diagnostic.key ? { sessionKey: truncateSessionKey(diagnostic.key) } : {}),
         ...(diagnostic.expectedGeneration ? { expectedGeneration: diagnostic.expectedGeneration } : {}),
       })
       plog(
         `[PROXY] ${requestId} retaining session turn fence after mandatory durable cleanup failed`
-        + ` cause=${diagnostic.cause}${causesField}${keyField}${genField} detail=${diagnostic.detail}`,
+        + ` cause=${safeCause}${causesField}${keyField}${genField} detail=${safeDetail}`,
       )
     },
     onRetryFailed: ({ requestId, attempt, nextDelayMs, cause, detail }) => {
-      claudeLog("session.turn_fence_retry_failed", { requestId, attempt, nextDelayMs, cause, detail })
+      const safeCause = sanitizeFenceCause(cause)
+      const safeDetail = sanitizeFenceDetail(detail)
+      claudeLog("session.turn_fence_retry_failed", {
+        requestId,
+        attempt,
+        nextDelayMs,
+        cause: safeCause,
+        detail: safeDetail,
+      })
       plog(
         `[PROXY] ${requestId} session turn fence cleanup retry ${attempt} failed`
-        + ` cause=${cause} nextRetryMs=${nextDelayMs} detail=${detail}`,
+        + ` cause=${safeCause} nextRetryMs=${nextDelayMs} detail=${safeDetail}`,
       )
     },
     onRecovered: ({ requestId, attempts, outcomes }) => {
@@ -1097,8 +1116,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       )
     },
     onCrossProcessReleaseFailed: ({ requestId, error }) => {
-      claudeLog("session.cross_process_release_failed", { requestId, error })
-      plog(`[PROXY] ${requestId} cross-process session lease release failed: ${error}`)
+      const safeError = sanitizeFenceDetail(error)
+      claudeLog("session.cross_process_release_failed", { requestId, error: safeError })
+      plog(`[PROXY] ${requestId} cross-process session lease release failed: ${safeError}`)
     },
   })
   // The backlog follows the grace, so a longer turn hold cannot throttle
@@ -2770,6 +2790,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let priorityTerminalCommitted = false
       let recoveryPublishedTarget: TranscriptLocator | undefined
       let priorityRollbackRetirement: Promise<void> | undefined
+      const fencedCleanupErrors = new WeakSet<object>()
       // Session-store transactions wait on the disk. This attempt runs its own
       // one at a time, each together with the request state it reads and sets,
       // so a stream cancel that lands mid-write acts on the state that write
@@ -2785,12 +2806,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const describeMappingMismatchSafe = async (
         key: string | undefined,
         expectedGeneration: string | undefined,
+        poisonedClaudeSessionId?: string,
       ): Promise<string> => {
-        if (!key) return "missing session key and fingerprint"
+        if (!key) return "missing_session_key"
         try {
-          return describeMappingCleanupMismatch(await inspectMappingLookup(key), expectedGeneration)
+          return describeMappingCleanupMismatch(
+            await inspectMappingLookup(key),
+            expectedGeneration,
+            poisonedClaudeSessionId,
+          )
         } catch (lookupError) {
-          return `store lookup failed: ${lookupError instanceof Error ? lookupError.message : String(lookupError)}`
+          return formatFenceErrorDetail("store_lookup_failed", lookupError)
         }
       }
       const retirePublishedTargets = (forkReason: string, recoveryReason: string): Promise<void> | undefined => {
@@ -2813,51 +2839,110 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return Promise.all(retirements).then(() => undefined)
       }
       // Only for a caller already running inside inDurableOrder.
-      const evictSessionNow = async (...args: Parameters<typeof evictCachedSession>): Promise<boolean> => {
+      const evictSessionNow = async (
+        targetSessionId: Parameters<typeof evictCachedSession>[0],
+        targetCwd?: Parameters<typeof evictCachedSession>[1],
+        targetMessages?: Parameters<typeof evictCachedSession>[2],
+        targetExpectedGeneration?: Parameters<typeof evictCachedSession>[3],
+        explicitPoisonedClaudeSessionId?: string,
+      ): Promise<boolean> => {
         // An auxiliary request never owned the working mapping, so its
         // failure has nothing to invalidate (#1288). `true` reports exactly
         // that: the mapping is still in place, so this is not an eviction a
         // caller may follow with refreshGenerationAfterEviction.
         if (requestMeta.auxiliaryRequest) return true
         if (priorityTerminalCommitted && options.priorityPublication) return true
-        const [targetSessionId, targetCwd, targetMessages, targetExpectedGeneration] = args
         const rollbackSnapshot = options.priorityPublication?.rollback
         const rollbackPublication = rollbackSnapshot ? options.priorityPublication : undefined
         const rollbackMessages = targetMessages ?? options.body.messages ?? []
-        const retryPriorityRollback = async (): Promise<SessionTurnFenceCleanupOutcome> => {
-          if (!rollbackSnapshot || !rollbackPublication || priorityTerminalCommitted) {
-            return { state: "cleaned" }
+        const rollbackMappingKey = rollbackSnapshot?.previousAssignment
+          && rollbackSnapshot.previousAssignment.mappingKey !== rollbackSnapshot.key
+          ? rollbackSnapshot.previousAssignment.mappingKey
+          : undefined
+        const priorityExpectation: PriorityCleanupExpectation | undefined = rollbackSnapshot && rollbackPublication
+          ? {
+            key: rollbackSnapshot.key,
+            routeKey: rollbackPublication.routeKey,
+            attemptOwnerToken: rollbackPublication.attemptOwnerToken,
+            publishedMappingGeneration: rollbackSnapshot.publishedMappingGeneration,
+            poisonedClaudeSessionId: rollbackSnapshot.publishedClaudeSessionId,
+            publishedAssignmentGeneration: rollbackSnapshot.publishedAssignmentGeneration,
+            publishedTurnDigest: rollbackPublication.lastHumanTurnDigest,
+            publishedTurnIssuedAt: rollbackPublication.lastHumanTurnIssuedAt,
+            previousMapping: rollbackSnapshot.previousMapping,
+            previousAssignment: rollbackSnapshot.previousAssignment,
+            expectedRestoredRollbackMarker: null,
           }
-          if (rollbackPublication.rollback) {
-            const restored = await admitSessionStoreWrite(
-              () => rollbackPrioritySessionPublication(
-                targetSessionId,
-                rollbackMessages,
-                targetCwd,
-                rollbackPublication,
+          : undefined
+        const describePriorityMismatchSafe = async (): Promise<string> => {
+          if (!rollbackSnapshot || !rollbackPublication || !priorityExpectation) {
+            return "missing_priority_rollback_snapshot"
+          }
+          try {
+            const recoveryState = await admitSessionStoreWrite(
+              () => lookupPriorityRecoveryState(
+                rollbackPublication.routeKey,
+                rollbackSnapshot.key,
+                rollbackMappingKey,
               ),
               sessionGcOptions,
             )
-            if (restored) {
-              requestMeta.sessionTurnLease?.markRolledBack(rollbackSnapshot.key)
-              resumedMappingMayBeAdvanced = false
-              await retirePublishedTargets(
-                "priority_publication_rollback",
-                "priority_recovery_publication_rollback",
-              )
-              return { state: "cleaned" }
-            }
+            const outcome = classifyPriorityCleanupState(recoveryState, priorityExpectation)
+            return outcome.state === "still_blocked" ? outcome.detail : "expected_generation_mismatch"
+          } catch (lookupError) {
+            return formatFenceErrorDetail("store_lookup_failed", lookupError)
           }
-          const lookup = await inspectMappingLookup(rollbackSnapshot.key)
-          return classifyMappingCleanupState(lookup, rollbackSnapshot.publishedMappingGeneration)
+        }
+        const retryPriorityRollback = async (): Promise<SessionTurnFenceCleanupOutcome> => {
+          if (priorityTerminalCommitted) return { state: "cleaned" }
+          if (!rollbackSnapshot || !rollbackPublication || !priorityExpectation) {
+            return { state: "still_blocked", detail: "missing_priority_rollback_snapshot" }
+          }
+          const restored = await admitSessionStoreWrite(
+            () => recoverPrioritySessionPublicationRollback(
+              targetSessionId,
+              rollbackMessages,
+              targetCwd,
+              {
+                key: rollbackSnapshot.key,
+                routeKey: rollbackPublication.routeKey,
+                expectedMappingGeneration: rollbackSnapshot.publishedMappingGeneration,
+                expectedAssignmentGeneration: rollbackSnapshot.publishedAssignmentGeneration,
+                previousMapping: rollbackSnapshot.previousMapping,
+                previousAssignment: rollbackSnapshot.previousAssignment,
+                attemptOwnerToken: rollbackPublication.attemptOwnerToken,
+                publication: rollbackPublication,
+              },
+            ),
+            sessionGcOptions,
+          )
+          if (restored) {
+            requestMeta.sessionTurnLease?.markRolledBack(rollbackSnapshot.key)
+            resumedMappingMayBeAdvanced = false
+            await retirePublishedTargets(
+              "priority_publication_rollback",
+              "priority_recovery_publication_rollback",
+            )
+            return { state: "cleaned" }
+          }
+          const recoveryState = await admitSessionStoreWrite(
+            () => lookupPriorityRecoveryState(
+              rollbackPublication.routeKey,
+              rollbackSnapshot.key,
+              rollbackMappingKey,
+            ),
+            sessionGcOptions,
+          )
+          return classifyPriorityCleanupState(recoveryState, priorityExpectation)
         }
         const evictKey = targetSessionId
           ?? (targetMessages ? getConversationFingerprint(targetMessages, targetCwd) : undefined)
+        const poisonedClaudeSessionId = rollbackSnapshot?.publishedClaudeSessionId ?? explicitPoisonedClaudeSessionId
         const retryEvict = async (): Promise<SessionTurnFenceCleanupOutcome> => {
           if (!evictKey) {
             return {
               state: "still_blocked",
-              detail: "cannot verify eviction without session key or fingerprint",
+              detail: "missing_session_key",
             }
           }
           const evicted = await admitSessionStoreWrite(
@@ -2873,7 +2958,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             return { state: "cleaned" }
           }
           const lookup = await inspectMappingLookup(evictKey)
-          return classifyMappingCleanupState(lookup, targetExpectedGeneration)
+          const observed = lookup.status === "found"
+            ? lookup.session
+            : lookup.status === "missing"
+              ? lookup.existing
+              : undefined
+          const observedGeneration = lookup.status === "error" ? undefined : lookup.generation
+          if (
+            observed !== undefined
+            && poisonedClaudeSessionId !== undefined
+            && observed.claudeSessionId === poisonedClaudeSessionId
+            && observedGeneration !== undefined
+            && observedGeneration !== targetExpectedGeneration
+          ) {
+            const evictedObserved = await admitSessionStoreWrite(
+              () => evictCachedSession(targetSessionId, targetCwd, targetMessages, observedGeneration),
+              sessionGcOptions,
+            )
+            if (evictedObserved) {
+              resumedMappingMayBeAdvanced = false
+              await retirePublishedTargets(
+                "mapping_evicted_after_publication",
+                "recovery_mapping_evicted_after_publication",
+              )
+              return { state: "cleaned" }
+            }
+            return { state: "still_blocked", detail: "same_transcript_generation_changed" }
+          }
+          return classifyMappingCleanupState(lookup, targetExpectedGeneration, poisonedClaudeSessionId)
         }
         try {
           if (rollbackSnapshot && rollbackPublication) {
@@ -2885,10 +2997,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               rollbackPublication,
             ), sessionGcOptions)
             if (!restoredGeneration) {
-              const detail = await describeMappingMismatchSafe(
-                rollbackScopeKey,
-                rollbackSnapshot.publishedMappingGeneration,
-              )
+              const detail = await describePriorityMismatchSafe()
               requestMeta.retainSessionTurnFence?.({
                 cause: "priority_rollback_failed",
                 detail,
@@ -2920,9 +3029,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // not be deleted merely to authorize a noncanonical terminal.
             return false
           }
-          const evicted = await admitSessionStoreWrite(() => evictCachedSession(...args), sessionGcOptions)
+          const evicted = await admitSessionStoreWrite(
+            () => evictCachedSession(targetSessionId, targetCwd, targetMessages, targetExpectedGeneration),
+            sessionGcOptions,
+          )
           if (!evicted && resumedMappingMayBeAdvanced) {
-            const detail = await describeMappingMismatchSafe(evictKey, targetExpectedGeneration)
+            const detail = await describeMappingMismatchSafe(evictKey, targetExpectedGeneration, poisonedClaudeSessionId)
             requestMeta.retainSessionTurnFence?.({
               cause: "evict_session_failed",
               detail,
@@ -2945,19 +3057,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           return evicted
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
+          const detail = classifyFenceError(error)
           if (rollbackSnapshot && rollbackPublication) {
+            if (error !== null && typeof error === "object") fencedCleanupErrors.add(error)
             requestMeta.retainSessionTurnFence?.({
               cause: "priority_rollback_exception",
-              detail: message,
+              detail,
               key: rollbackSnapshot.key,
               expectedGeneration: rollbackSnapshot.publishedMappingGeneration,
               retryCleanup: retryPriorityRollback,
             })
           } else if (resumedMappingMayBeAdvanced) {
+            if (error !== null && typeof error === "object") fencedCleanupErrors.add(error)
             requestMeta.retainSessionTurnFence?.({
               cause: "evict_session_exception",
-              detail: message,
+              detail,
               key: evictKey,
               expectedGeneration: targetExpectedGeneration,
               retryCleanup: retryEvict,
@@ -2966,8 +3080,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           throw error
         }
       }
-      const evictSession = (...args: Parameters<typeof evictCachedSession>): Promise<boolean> =>
-        inDurableOrder(() => evictSessionNow(...args))
+      const evictSession = (
+        targetSessionId: Parameters<typeof evictCachedSession>[0],
+        targetCwd?: Parameters<typeof evictCachedSession>[1],
+        targetMessages?: Parameters<typeof evictCachedSession>[2],
+        targetExpectedGeneration?: Parameters<typeof evictCachedSession>[3],
+        poisonedClaudeSessionId?: string,
+      ): Promise<boolean> =>
+        inDurableOrder(() => evictSessionNow(
+          targetSessionId,
+          targetCwd,
+          targetMessages,
+          targetExpectedGeneration,
+          poisonedClaudeSessionId,
+        ))
 
       let managedForkTarget: TranscriptLocator | undefined
       let managedForkSource: TranscriptLocator | undefined
@@ -2983,24 +3109,167 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           readonly cwd: string | undefined
           readonly messages: Array<{ role: string; content: any }>
           readonly expectedGeneration: StoredSessionGeneration | undefined
+          readonly previousSessionId?: string
         },
       ): Promise<T> => inDurableOrder(async () => {
         const prePublicationGeneration = cleanupTarget?.expectedGeneration
+        const cleanupKey = cleanupTarget?.key
+          ?? (cleanupTarget?.messages
+            ? getConversationFingerprint(cleanupTarget.messages, cleanupTarget.cwd)
+            : undefined)
+        const priorityPub = options.priorityPublication
+        const preRollback = priorityPub?.rollback
+        const preAssignmentGen = priorityPub?.expectedAssignmentGeneration
+        const prePriorityState = priorityPub && cleanupKey
+          ? lookupPriorityRecoveryState(
+            priorityPub.routeKey,
+            cleanupKey,
+            preRollback?.previousAssignment?.mappingKey,
+          )
+          : undefined
+        const preSnapshotValid = prePriorityState?.status === "ok"
+          && prePriorityState.mapping.status !== "error"
+          && prePriorityState.assignment.status !== "error"
+          && prePriorityState.rollbackMapping?.status !== "error"
+        const preMapping = preRollback
+          ? preRollback.previousMapping
+          : prePriorityState?.status === "ok"
+            ? (prePriorityState.mapping.status === "found"
+              ? prePriorityState.mapping.session
+              : prePriorityState.mapping.status === "missing"
+                ? prePriorityState.mapping.existing ?? null
+                : null)
+            : null
+        const preAssignment = preRollback
+          ? preRollback.previousAssignment
+          : prePriorityState?.status === "ok" && prePriorityState.assignment.status === "found"
+            ? prePriorityState.assignment.assignment
+            : null
+        const preRollbackMarker = preRollback
+          ? null
+          : prePriorityState?.status === "ok"
+            ? prePriorityState.rollbackMarker
+            : null
+        const rollbackMappingKey = preAssignment && preAssignment.mappingKey !== cleanupKey
+          ? preAssignment.mappingKey
+          : undefined
         try {
           return await publishTranscript(locator, callback, publicationOptions)
         } catch (error) {
           if (error instanceof BookkeepingCommitUncertainError) {
+            fencedCleanupErrors.add(error)
             uncertainPublications.add(getTranscriptResourceKey(locator))
-            const cleanupKey = cleanupTarget?.key
-              ?? (cleanupTarget?.messages
-                ? getConversationFingerprint(cleanupTarget.messages, cleanupTarget.cwd)
-                : undefined)
             const retryUncertainPublication = async (): Promise<SessionTurnFenceCleanupOutcome> => {
               if (!cleanupKey) {
                 return {
                   state: "still_blocked",
-                  detail: "cannot verify uncertain publication without session key or fingerprint",
+                  detail: "missing_session_key",
                 }
+              }
+              if (priorityPub) {
+                if (!preSnapshotValid) {
+                  return { state: "still_blocked", detail: "priority_recovery_incomplete" }
+                }
+                const expectation: PriorityCleanupExpectation = {
+                  key: cleanupKey,
+                  routeKey: priorityPub.routeKey,
+                  attemptOwnerToken: priorityPub.attemptOwnerToken,
+                  publishedMappingGeneration: prePublicationGeneration,
+                  poisonedClaudeSessionId: locator.sessionId,
+                  publishedTurnDigest: priorityPub.lastHumanTurnDigest,
+                  publishedTurnIssuedAt: priorityPub.lastHumanTurnIssuedAt,
+                  previousMapping: preMapping,
+                  previousAssignment: preAssignment,
+                  expectedRestoredRollbackMarker: preRollbackMarker,
+                }
+                let current = await admitSessionStoreWrite(
+                  () => lookupPriorityRecoveryState(priorityPub.routeKey, cleanupKey, rollbackMappingKey),
+                  sessionGcOptions,
+                )
+                if (current.status !== "ok") {
+                  return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", current.error) }
+                }
+                if (current.mapping.status === "error") {
+                  return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", current.mapping.error) }
+                }
+                if (current.assignment.status === "error") {
+                  return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", current.assignment.error) }
+                }
+                if (current.rollbackMapping?.status === "error") {
+                  return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", current.rollbackMapping.error) }
+                }
+                const observedMapping = current.mapping.status === "found"
+                  ? current.mapping.session
+                  : current.mapping.existing
+                const mappingMatchesPublished = observedMapping !== undefined
+                  && observedMapping.claudeSessionId === locator.sessionId
+                  && (
+                    current.mapping.generation !== prePublicationGeneration
+                    || preMapping?.claudeSessionId !== locator.sessionId
+                  )
+                const assignmentMatchesPublished = current.assignment.status === "found"
+                  && current.assignment.generation !== preAssignmentGen
+                  && current.assignment.assignment.mappingKey === cleanupKey
+                  && current.assignment.assignment.lastHumanTurnDigest === priorityPub.lastHumanTurnDigest
+                  && current.assignment.assignment.lastHumanTurnIssuedAt === priorityPub.lastHumanTurnIssuedAt
+                const matchesPriorChainedPublication = preRollback !== undefined
+                  && current.mapping.generation === preRollback.publishedMappingGeneration
+                  && current.assignment.status === "found"
+                  && current.assignment.generation === preRollback.publishedAssignmentGeneration
+                if ((mappingMatchesPublished && assignmentMatchesPublished) || matchesPriorChainedPublication) {
+                  const mappingGen = current.mapping.generation
+                  const assignmentGen = current.assignment.status === "found"
+                    ? current.assignment.generation
+                    : undefined
+                  if (mappingGen !== undefined && assignmentGen !== undefined) {
+                    const restored = await admitSessionStoreWrite(
+                      () => recoverPrioritySessionPublicationRollback(
+                        cleanupTarget?.key,
+                        cleanupTarget?.messages ?? [],
+                        cleanupTarget?.cwd,
+                        {
+                          key: cleanupKey,
+                          routeKey: priorityPub.routeKey,
+                          expectedMappingGeneration: mappingGen,
+                          expectedAssignmentGeneration: assignmentGen,
+                          previousMapping: preMapping,
+                          previousAssignment: preAssignment,
+                          attemptOwnerToken: priorityPub.attemptOwnerToken,
+                          publication: priorityPub,
+                        },
+                      ),
+                      sessionGcOptions,
+                    )
+                    if (restored) {
+                      requestMeta.sessionTurnLease?.markRolledBack(cleanupKey)
+                      resumedMappingMayBeAdvanced = false
+                      return { state: "cleaned" }
+                    }
+                    const refreshed = await admitSessionStoreWrite(
+                      () => lookupPriorityRecoveryState(priorityPub.routeKey, cleanupKey, rollbackMappingKey),
+                      sessionGcOptions,
+                    )
+                    return classifyPriorityCleanupState(refreshed, {
+                      ...expectation,
+                      publishedMappingGeneration: mappingGen,
+                      publishedAssignmentGeneration: assignmentGen,
+                    })
+                  }
+                }
+                if (current.assignment.attempt?.ownerToken === priorityPub.attemptOwnerToken) {
+                  const blocked = await admitSessionStoreWrite(
+                    () => blockPriorityAttempt(priorityPub.routeKey, priorityPub.attemptOwnerToken),
+                    sessionGcOptions,
+                  )
+                  if (!blocked) {
+                    return { state: "still_blocked", detail: "priority_attempt_pending" }
+                  }
+                  current = await admitSessionStoreWrite(
+                    () => lookupPriorityRecoveryState(priorityPub.routeKey, cleanupKey, rollbackMappingKey),
+                    sessionGcOptions,
+                  )
+                }
+                return classifyPriorityCleanupState(current, expectation)
               }
               const evicted = await admitSessionStoreWrite(
                 () => evictCachedSession(
@@ -3016,30 +3285,44 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return { state: "cleaned" }
               }
               const lookup = await inspectMappingLookup(cleanupKey)
-              if (lookup.status === "found" && lookup.session.claudeSessionId === locator.sessionId) {
-                const evictedPublished = await admitSessionStoreWrite(
-                  () => evictCachedSession(
-                    cleanupTarget?.key,
-                    cleanupTarget?.cwd,
-                    cleanupTarget?.messages,
-                    lookup.generation,
-                  ),
-                  sessionGcOptions,
+              const observed = lookup.status === "found"
+                ? lookup.session
+                : lookup.status === "missing"
+                  ? lookup.existing
+                  : undefined
+              const observedGeneration = lookup.status === "error" ? undefined : lookup.generation
+              const matchesPoisonedTranscript = observed !== undefined
+                && (
+                  observed.claudeSessionId === locator.sessionId
+                  || (
+                    cleanupTarget?.previousSessionId !== undefined
+                    && observed.claudeSessionId === cleanupTarget.previousSessionId
+                  )
                 )
-                if (evictedPublished) {
-                  resumedMappingMayBeAdvanced = false
-                  return { state: "cleaned" }
+              if (matchesPoisonedTranscript && observedGeneration !== undefined) {
+                if (observedGeneration !== prePublicationGeneration) {
+                  const evictedPublished = await admitSessionStoreWrite(
+                    () => evictCachedSession(
+                      cleanupTarget?.key,
+                      cleanupTarget?.cwd,
+                      cleanupTarget?.messages,
+                      observedGeneration,
+                    ),
+                    sessionGcOptions,
+                  )
+                  if (evictedPublished) {
+                    resumedMappingMayBeAdvanced = false
+                    return { state: "cleaned" }
+                  }
+                  return { state: "still_blocked", detail: "same_transcript_generation_changed" }
                 }
-                return {
-                  state: "still_blocked",
-                  detail: `uncertain publication mapping ${locator.sessionId} still present at generation ${lookup.generation}`,
-                }
+                return { state: "still_blocked", detail: "mapping_still_present" }
               }
-              return classifyMappingCleanupState(lookup, prePublicationGeneration)
+              return classifyMappingCleanupState(lookup, prePublicationGeneration, locator.sessionId)
             }
             requestMeta.retainSessionTurnFence?.({
               cause: "publication_commit_uncertain",
-              detail: `bookkeeping COMMIT outcome unknown for transcript ${locator.sessionId}: ${error.message}`,
+              detail: formatFenceErrorDetail("publication_commit_uncertain", error),
               key: cleanupKey,
               expectedGeneration: prePublicationGeneration,
               retryCleanup: retryUncertainPublication,
@@ -4209,6 +4492,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             profileScopedCwd,
             lineageMessages,
             mappingExpectedGeneration,
+            cachedSession?.claudeSessionId,
           ))) throw new Error(`Session mapping changed before ${fallback} fallback eviction`)
           mappingExpectedGeneration = refreshGenerationAfterEviction()
         }
@@ -5873,6 +6157,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               profileScopedCwd,
               lineageMessages,
               mappingExpectedGeneration,
+              managedForkPublished ? (currentSessionId ?? resumeSessionId) : (resumeSessionId ?? currentSessionId),
             )
             if (evicted) mappingInvalidated = true
             return evicted
@@ -6708,11 +6993,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 })
                 throw new UnparseableToolJsonError(nonStreamUnparseableError, nonStreamRawErrMsg, diagnosticSuffix)
               }
+              const isNonStreamFencedErr = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
               claudeLog("upstream.failed", {
                 mode: "non_stream",
                 model,
                 durationMs: Date.now() - upstreamStartAt,
-                error: nonStreamRawErrMsg,
+                error: isNonStreamFencedErr ? classifyFenceError(error) : nonStreamRawErrMsg,
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               })
               throw idleVerdict ? new IdleStallCeilingError(idleVerdict) : error
@@ -7049,6 +7335,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         cwd: profileScopedCwd,
                         messages: lineageMessages,
                         expectedGeneration: mappingExpectedGeneration,
+                        previousSessionId: resumeSessionId,
                       },
                     )
                     if (mappingStored) {
@@ -7558,7 +7845,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // the transport usable long enough to report the failure; rejecting
             // start() would discard its queued frames without an SSE terminal.
             terminateFailedStream = (error: unknown): void => {
-              const message = error instanceof Error ? error.message : String(error)
+              const rawMessage = error instanceof Error ? error.message : String(error)
+              const safeLogMessage = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
+                ? classifyFenceError(error)
+                : rawMessage
               if (streamClosed) return
               const closeStream = (): void => {
                 try {
@@ -7575,12 +7865,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 closeStream()
                 return
               }
-              observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: message }))
+              observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: safeLogMessage }))
               observeStreamFailure(() => diagnosticLog.error(
-                `${requestMeta.requestId} stream_handler_failed ${message}`, requestMeta.requestId,
+                `${requestMeta.requestId} stream_handler_failed ${safeLogMessage}`, requestMeta.requestId,
               ))
-              const classified = classifyError(message, model)
-              const retryAfter = retryAfterSeconds({ status: classified.status, errorMessage: message,
+              const classified = classifyError(rawMessage, model)
+              const retryAfter = retryAfterSeconds({ status: classified.status, errorMessage: rawMessage,
                 resetAtMs: observedResetAtMs(profile.id, Date.now()) })
               const totalMs = Date.now() - requestStartAt
               const queueWaitMs = totalQueueWaitMs(requestMeta)
@@ -8565,6 +8855,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     profileScopedCwd,
                     lineageMessages,
                     mappingExpectedGeneration,
+                    resumeSessionId ?? currentSessionId,
                   )
                   if (!evicted) {
                     throw new Error("Shared session mapping changed before terminal invalidation")
@@ -8579,6 +8870,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       profileScopedCwd,
                       lineageMessages,
                       mappingExpectedGeneration,
+                      resumeSessionId ?? currentSessionId,
                     )))) throw error
                     publicationDeferred = true
                     return false
@@ -8626,6 +8918,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       cwd: profileScopedCwd,
                       messages: lineageMessages,
                       expectedGeneration: mappingExpectedGeneration,
+                      previousSessionId: resumeSessionId,
                     },
                   ).catch(deferStreamPublication)
                   if (mappingStored) {
@@ -8635,7 +8928,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (requestAbort.controller.signal.aborted || durableWritesRevoked) {
                     if (
                       mappingStored && !isIndependentSession &&
-                      !(await evictSession(profileSessionId, profileScopedCwd, lineageMessages, mappingExpectedGeneration))
+                      !(await evictSession(
+                        profileSessionId,
+                        profileScopedCwd,
+                        lineageMessages,
+                        mappingExpectedGeneration,
+                        currentSessionId ?? resumeSessionId,
+                      ))
                     ) {
                       throw new Error("Shared session mapping changed after canceled stream publication")
                     }
@@ -8978,6 +9277,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       cwd: profileScopedCwd,
                       messages: lineageMessages,
                       expectedGeneration: mappingExpectedGeneration,
+                      previousSessionId: resumeSessionId,
                     },
                   )
                   if (recoveryMappingStored) {
@@ -8988,7 +9288,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (requestAbort.controller.signal.aborted || durableWritesRevoked) {
                     if (
                       recoveryMappingStored && !isIndependentSession &&
-                      !(await evictSession(profileSessionId, profileScopedCwd, lineageMessages, mappingExpectedGeneration))
+                      !(await evictSession(
+                        profileSessionId,
+                        profileScopedCwd,
+                        lineageMessages,
+                        mappingExpectedGeneration,
+                        recoverySessionId ?? currentSessionId ?? resumeSessionId,
+                      ))
                     ) {
                       throw new Error("Shared session mapping changed after canceled silent-recovery publication")
                     }
@@ -9413,10 +9719,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
 
               const stderrOutput = stderrLines.join("\n").trim()
-              if (stderrOutput && error instanceof Error && !error.message.includes(stderrOutput)) {
+              const isFencedCleanupError = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
+              if (stderrOutput && !isFencedCleanupError && error instanceof Error && !error.message.includes(stderrOutput)) {
                 error.message = `${error.message}\nSubprocess stderr: ${stderrOutput}`
               }
-              const errMsg = error instanceof Error ? error.message : String(error)
+              const errMsg = isFencedCleanupError
+                ? classifyFenceError(error)
+                : error instanceof Error ? error.message : String(error)
               const streamFailureFields = {
                 mode: "stream",
                 model,
@@ -9654,6 +9963,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   profileScopedCwd,
                   lineageMessages,
                   mappingExpectedGeneration,
+                  resumeSessionId ?? currentSessionId,
                 )
                 if (mustEvictBeforeRecoveredTerminal && !evicted) {
                   throw new Error("Shared session mapping changed before recovery invalidation")
@@ -9766,6 +10076,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       cwd: profileScopedCwd,
                       messages: lineageMessages,
                       expectedGeneration: mappingExpectedGeneration,
+                      previousSessionId: resumeSessionId,
                     },
                   )
                   if (mappingStored) {
@@ -9775,7 +10086,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (requestAbort.controller.signal.aborted || durableWritesRevoked) {
                     if (
                       mappingStored && !isIndependentSession &&
-                      !(await evictSession(profileSessionId, profileScopedCwd, lineageMessages, mappingExpectedGeneration))
+                      !(await evictSession(
+                        profileSessionId,
+                        profileScopedCwd,
+                        lineageMessages,
+                        mappingExpectedGeneration,
+                        currentSessionId ?? resumeSessionId,
+                      ))
                     ) {
                       throw new Error("Shared session mapping changed after canceled recovery publication")
                     }
@@ -10510,9 +10827,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sessionTurnLease?.release()
       if (crossProcessTurnLease) {
         void crossProcessTurnLease.release().catch((error) => {
-          const message = error instanceof Error ? error.message : String(error)
-          claudeLog("session.cross_process_release_failed", { requestId, error: message })
-          plog(`[PROXY] ${requestId} cross-process session lease release failed: ${message}`)
+          const detail = classifyFenceError(error)
+          claudeLog("session.cross_process_release_failed", { requestId, error: detail })
+          plog(`[PROXY] ${requestId} cross-process session lease release failed: ${detail}`)
         })
       }
     }
@@ -10638,7 +10955,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // still reaches it like any keyed request.
       if (agentSessionId && !auxiliaryRequest) {
         const fencedTurnResponse = (reason: string): Response => {
-          claudeLog("session.turn_fenced_rejected", { requestId, reason })
+          const safeReason = sanitizeFenceCause(reason)
+          claudeLog("session.turn_fenced_rejected", { requestId, reason: safeReason })
           const fencedWaitMs = Date.now() - queueEnteredAt
           telemetryStore.record({
             requestId,
@@ -10670,7 +10988,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return new Response(JSON.stringify(errorEnvelope(
             "anthropic",
             "conflict_error",
-            `Session turn is fenced pending durable cleanup recovery (${reason}). Retry shortly.`,
+            `Session turn is fenced pending durable cleanup recovery (${safeReason}). Retry shortly.`,
           )), {
             status: 409,
             headers: { "Content-Type": "application/json", ...TRANSIENT_RETRY_AFTER_HEADERS },

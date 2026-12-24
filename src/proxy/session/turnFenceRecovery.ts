@@ -1,11 +1,147 @@
-import type { SharedSessionLookupResult } from "../sessionStore"
+import type {
+  DurablePriorityAssignment,
+  PriorityRecoveryStateLookupResult,
+  PriorityRollbackMarker,
+  SharedSessionLookupResult,
+  StoredSession,
+} from "../sessionStore"
 import type { CrossProcessTurnLease } from "./crossProcessTurnCoordinator"
 import type { SessionTurnLease } from "./turnCoordinator"
 
 export const DEFAULT_TURN_FENCE_RETRY_INITIAL_MS = 1_000
 export const DEFAULT_TURN_FENCE_RETRY_MAX_MS = 60_000
 
-const MAX_DIAGNOSTIC_DETAIL_LENGTH = 240
+const SAFE_FENCE_CAUSES = new Set<SessionTurnFenceCause>([
+  "priority_rollback_failed",
+  "evict_session_failed",
+  "priority_rollback_exception",
+  "evict_session_exception",
+  "publication_commit_uncertain",
+])
+
+const SAFE_ERROR_CLASSES = new Set<string>([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "AggregateError",
+  "AbortError",
+  "TimeoutError",
+  "SessionLifecycleError",
+  "SessionLifecycleLockError",
+  "SessionLifecycleCorruptError",
+  "SessionLifecycleBacklogError",
+  "SessionLifecycleQueueCapacityError",
+  "SessionLifecycleQueueStalledError",
+  "SessionLifecycleReentrancyError",
+  "SessionLifecycleOperationUnavailableError",
+  "SessionTurnFencedError",
+  "SessionStoreLockTimeoutError",
+  "CrossProcessTurnAcquireTimeoutError",
+  "CrossProcessTurnOwnershipError",
+  "BookkeepingError",
+  "BookkeepingBusyError",
+  "BookkeepingGuardBusyError",
+  "BookkeepingCommitUncertainError",
+  "BookkeepingMaintenanceRequiredError",
+  "BookkeepingFormatError",
+  "BookkeepingTextParameterError",
+  "BookkeepingAdmissionSeamError",
+  "BookkeepingOwnerMismatchError",
+  "SQLiteError",
+  "LibsqlError",
+])
+
+const SAFE_ERROR_CODES = new Set<string>([
+  "SQLITE_BUSY",
+  "SQLITE_BUSY_RECOVERY",
+  "SQLITE_BUSY_SNAPSHOT",
+  "SQLITE_LOCKED",
+  "SQLITE_LOCKED_SHAREDCACHE",
+  "SQLITE_IOERR",
+  "SQLITE_IOERR_READ",
+  "SQLITE_IOERR_WRITE",
+  "SQLITE_IOERR_FSYNC",
+  "SQLITE_IOERR_LOCK",
+  "SQLITE_IOERR_CLOSE",
+  "SQLITE_IOERR_TRUNCATE",
+  "SQLITE_IOERR_ACCESS",
+  "SQLITE_FULL",
+  "SQLITE_CORRUPT",
+  "SQLITE_CANTOPEN",
+  "SQLITE_READONLY",
+  "SQLITE_READONLY_RECOVERY",
+  "SQLITE_CONSTRAINT",
+  "SQLITE_NOMEM",
+  "SQLITE_ABORT",
+  "SQLITE_PERM",
+  "SQLITE_NOTADB",
+  "SQLITE_PROTOCOL",
+  "SQLITE_ERROR",
+  "ERR_SQLITE_ERROR",
+  "ERR_STREAM_DESTROYED",
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "ENOSPC",
+  "EBUSY",
+  "ETIMEDOUT",
+  "EAGAIN",
+  "EIO",
+  "EROFS",
+  "EXDEV",
+  "EMFILE",
+  "ENFILE",
+  "ENOTEMPTY",
+  "EISDIR",
+  "ENOTDIR",
+  "EEXIST",
+  "EPIPE",
+])
+
+export type SafeFenceReasonTag =
+  | "unknown_error"
+  | "unspecified_error"
+  | "cleanup_still_blocked"
+  | "mapping_absent"
+  | "mapping_still_present"
+  | "legacy_mapping_still_present"
+  | "same_transcript_generation_changed"
+  | "expected_generation_mismatch"
+  | "missing_session_key"
+  | "store_lookup_failed"
+  | "publication_commit_uncertain"
+  | "missing_priority_rollback_snapshot"
+  | "priority_rollback_protected"
+  | "priority_rollback_marker_present"
+  | "priority_attempt_pending"
+  | "priority_attempt_foreign_owner"
+  | "priority_assignment_still_published"
+  | "priority_assignment_points_to_poisoned_mapping"
+  | "priority_recovery_incomplete"
+
+const SAFE_REASON_TAGS = new Set<string>([
+  "unknown_error",
+  "unspecified_error",
+  "cleanup_still_blocked",
+  "mapping_absent",
+  "mapping_still_present",
+  "legacy_mapping_still_present",
+  "same_transcript_generation_changed",
+  "expected_generation_mismatch",
+  "missing_session_key",
+  "store_lookup_failed",
+  "publication_commit_uncertain",
+  "missing_priority_rollback_snapshot",
+  "priority_rollback_protected",
+  "priority_rollback_marker_present",
+  "priority_attempt_pending",
+  "priority_attempt_foreign_owner",
+  "priority_assignment_still_published",
+  "priority_assignment_points_to_poisoned_mapping",
+  "priority_recovery_incomplete",
+])
+
+const CLASSIFIED_ERROR_PATTERN = /^([A-Za-z][A-Za-z0-9]*)(?:\(([A-Z0-9_]+)\))?$/
 
 export type SessionTurnFenceCause =
   | "priority_rollback_failed"
@@ -84,12 +220,77 @@ function positiveFinite(value: number, name: string): number {
   return value
 }
 
-/** Collapse newlines and cap length so diagnostic log lines stay concise and single-line. */
+function extractSafeErrorCode(error: unknown, depth = 0): string | undefined {
+  if (depth > 3 || error === null || typeof error !== "object") return undefined
+  const candidate = error as { code?: unknown; cause?: unknown; errors?: unknown }
+  if (typeof candidate.code === "string" && SAFE_ERROR_CODES.has(candidate.code)) {
+    return candidate.code
+  }
+  const fromCause = extractSafeErrorCode(candidate.cause, depth + 1)
+  if (fromCause) return fromCause
+  if (Array.isArray(candidate.errors)) {
+    for (const nested of candidate.errors.slice(0, 3)) {
+      const fromNested = extractSafeErrorCode(nested, depth + 1)
+      if (fromNested) return fromNested
+    }
+  }
+  return undefined
+}
+
+function isSafeClassifiedError(value: string): boolean {
+  const match = CLASSIFIED_ERROR_PATTERN.exec(value)
+  if (!match) return false
+  const [, className, code] = match
+  if (!className || !SAFE_ERROR_CLASSES.has(className)) return false
+  if (code !== undefined && !SAFE_ERROR_CODES.has(code)) return false
+  return true
+}
+
+/** Validate a fence cause against the closed union before logging or returning HTTP 409. */
+export function sanitizeFenceCause(cause: string): SessionTurnFenceCause | "unknown_error" {
+  return SAFE_FENCE_CAUSES.has(cause as SessionTurnFenceCause)
+    ? (cause as SessionTurnFenceCause)
+    : "unknown_error"
+}
+
+/**
+ * Classify an arbitrary thrown value into a strictly allowlisted error class
+ * name and optional OS/SQLite code. Raw error messages, paths, tokens, and
+ * non-Error strings are never emitted.
+ */
+export function classifyFenceError(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown_error"
+  const ctorName = error.constructor?.name
+  const className = typeof ctorName === "string" && SAFE_ERROR_CLASSES.has(ctorName)
+    ? ctorName
+    : SAFE_ERROR_CLASSES.has(error.name)
+      ? error.name
+      : "Error"
+  const code = extractSafeErrorCode(error)
+  return code ? `${className}(${code})` : className
+}
+
+export function formatFenceErrorDetail(tag: SafeFenceReasonTag, error: unknown): string {
+  return `${tag}:${classifyFenceError(error)}`
+}
+
+/** Enforce the controlled allowlist of reason tags and classified error codes. */
 export function sanitizeFenceDetail(detail: string): string {
-  const collapsed = detail.replace(/\s+/g, " ").trim()
-  if (!collapsed) return "unspecified error"
-  if (collapsed.length <= MAX_DIAGNOSTIC_DETAIL_LENGTH) return collapsed
-  return `${collapsed.slice(0, MAX_DIAGNOSTIC_DETAIL_LENGTH - 3)}...`
+  const trimmed = detail.trim()
+  if (SAFE_REASON_TAGS.has(trimmed)) return trimmed
+  if (isSafeClassifiedError(trimmed)) return trimmed
+  const colon = trimmed.indexOf(":")
+  if (colon > 0) {
+    const tag = trimmed.slice(0, colon)
+    const classified = trimmed.slice(colon + 1)
+    if (SAFE_REASON_TAGS.has(tag) && isSafeClassifiedError(classified)) {
+      return `${tag}:${classified}`
+    }
+    if (SAFE_REASON_TAGS.has(tag) && classified === "unknown_error") {
+      return `${tag}:unknown_error`
+    }
+  }
+  return "unknown_error"
 }
 
 /** Bounded exponential backoff delay; repeats maxDelayMs until recovery succeeds or shutdown aborts it. */
@@ -115,59 +316,200 @@ export function formatTurnFenceDiagnostic(records: readonly SessionTurnFenceReco
   }
 }
 
+export interface PriorityCleanupExpectation {
+  readonly key: string
+  readonly routeKey: string
+  readonly attemptOwnerToken: string
+  readonly publishedMappingGeneration?: string
+  readonly poisonedClaudeSessionId?: string
+  readonly publishedAssignmentGeneration?: string
+  readonly publishedTurnDigest?: string
+  readonly publishedTurnIssuedAt?: number
+  readonly previousMapping: StoredSession | null
+  readonly previousAssignment: DurablePriorityAssignment | null
+  readonly expectedRestoredRollbackMarker?: PriorityRollbackMarker | null
+}
+
+function sameRollbackMarker(
+  left: PriorityRollbackMarker | null | undefined,
+  right: PriorityRollbackMarker | null | undefined,
+): boolean {
+  if (!left || !right) return !left && !right
+  return left.mappingKey === right.mappingKey && left.mappingGeneration === right.mappingGeneration
+}
+
+function matchesPreviousAssignment(
+  actual: DurablePriorityAssignment,
+  previous: DurablePriorityAssignment | null,
+): boolean {
+  if (!previous) return false
+  return actual.profileId === previous.profileId
+    && actual.lastHumanTurnDigest === previous.lastHumanTurnDigest
+    && actual.lastHumanTurnIssuedAt === previous.lastHumanTurnIssuedAt
+    && actual.mappingKey === previous.mappingKey
+}
+
 /**
  * Determine whether a failed eviction/rollback can be released safely based on
- * an authoritative store lookup. Only a missing row or a different generation
- * allows release; matching rows and read errors keep the fence held.
+ * an authoritative store lookup. Only a missing row or a genuinely distinct
+ * SDK transcript (`claudeSessionId !== poisonedClaudeSessionId`) allows
+ * release; generation bumps on the same transcript, unknown transcript
+ * identities, and read errors keep the fence held.
  */
 export function classifyMappingCleanupState(
   lookup: SharedSessionLookupResult,
   expectedGeneration?: string,
+  poisonedClaudeSessionId?: string,
 ): SessionTurnFenceCleanupOutcome {
   if (lookup.status === "missing") {
     if (!lookup.existing) return { state: "already_gone" }
-    if (expectedGeneration !== undefined && lookup.generation !== expectedGeneration) {
+    if (poisonedClaudeSessionId !== undefined && lookup.existing.claudeSessionId !== poisonedClaudeSessionId) {
       return { state: "superseded" }
     }
     return {
       state: "still_blocked",
-      detail: expectedGeneration !== undefined
-        ? `legacy mapping still present at expected generation ${expectedGeneration}`
-        : "legacy mapping still present",
+      detail: poisonedClaudeSessionId !== undefined && expectedGeneration !== undefined && lookup.generation !== expectedGeneration
+        ? "same_transcript_generation_changed"
+        : "legacy_mapping_still_present",
     }
   }
   if (lookup.status === "found") {
-    if (expectedGeneration !== undefined && lookup.generation !== expectedGeneration) {
+    if (poisonedClaudeSessionId !== undefined && lookup.session.claudeSessionId !== poisonedClaudeSessionId) {
       return { state: "superseded" }
     }
     return {
       state: "still_blocked",
-      detail: expectedGeneration !== undefined
-        ? `mapping still present at expected generation ${expectedGeneration}`
-        : "mapping still present",
+      detail: poisonedClaudeSessionId !== undefined && expectedGeneration !== undefined && lookup.generation !== expectedGeneration
+        ? "same_transcript_generation_changed"
+        : "mapping_still_present",
     }
   }
   return {
     state: "still_blocked",
-    detail: `store lookup failed: ${sanitizeFenceDetail(lookup.error.message)}`,
+    detail: formatFenceErrorDetail("store_lookup_failed", lookup.error),
+  }
+}
+
+/**
+ * Authoritatively classify ALL affected durable priority records together:
+ * mapping, rollback mapping (when distinct), priority assignment, rollback
+ * protection marker, and pending attempt. Every record must be absent,
+ * restored, or safely superseded before a priority fence may release.
+ */
+export function classifyPriorityCleanupState(
+  recoveryState: PriorityRecoveryStateLookupResult,
+  expectation: PriorityCleanupExpectation,
+): SessionTurnFenceCleanupOutcome {
+  if (recoveryState.status === "error") {
+    return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", recoveryState.error) }
+  }
+  if (recoveryState.mapping.status === "error") {
+    return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", recoveryState.mapping.error) }
+  }
+  if (recoveryState.assignment.status === "error") {
+    return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", recoveryState.assignment.error) }
+  }
+  if (recoveryState.rollbackMapping?.status === "error") {
+    return { state: "still_blocked", detail: formatFenceErrorDetail("store_lookup_failed", recoveryState.rollbackMapping.error) }
+  }
+
+  const mappingOutcome = classifyMappingCleanupState(
+    recoveryState.mapping,
+    expectation.publishedMappingGeneration,
+    expectation.poisonedClaudeSessionId,
+  )
+  if (mappingOutcome.state === "still_blocked") {
+    return mappingOutcome
+  }
+
+  let assignmentState: "already_gone" | "restored" | "superseded"
+  if (recoveryState.assignment.status === "missing") {
+    assignmentState = "already_gone"
+  } else {
+    const actual = recoveryState.assignment.assignment
+    const matchesPrev = matchesPreviousAssignment(actual, expectation.previousAssignment)
+    if (matchesPrev) {
+      assignmentState = "restored"
+    } else if (
+      expectation.publishedAssignmentGeneration !== undefined
+      && recoveryState.assignment.generation === expectation.publishedAssignmentGeneration
+    ) {
+      return { state: "still_blocked", detail: "priority_assignment_still_published" }
+    } else if (
+      actual.mappingKey === expectation.key
+      && expectation.publishedMappingGeneration !== undefined
+      && actual.mappingGeneration === expectation.publishedMappingGeneration
+    ) {
+      return { state: "still_blocked", detail: "priority_assignment_still_published" }
+    } else if (
+      actual.mappingKey === expectation.key
+      && expectation.publishedTurnDigest !== undefined
+      && expectation.publishedTurnIssuedAt !== undefined
+      && actual.lastHumanTurnDigest === expectation.publishedTurnDigest
+      && actual.lastHumanTurnIssuedAt === expectation.publishedTurnIssuedAt
+    ) {
+      return { state: "still_blocked", detail: "priority_assignment_still_published" }
+    } else {
+      assignmentState = "superseded"
+    }
+  }
+
+  if (recoveryState.mappingRollbackProtected) {
+    return { state: "still_blocked", detail: "priority_rollback_protected" }
+  }
+  if (recoveryState.rollbackMarker !== null) {
+    const markerMatchesExpectedRestored = expectation.expectedRestoredRollbackMarker !== undefined
+      && sameRollbackMarker(recoveryState.rollbackMarker, expectation.expectedRestoredRollbackMarker)
+    const markerOwnedByDistinctNewerTurn = assignmentState === "superseded"
+      && recoveryState.rollbackMarker.mappingKey !== expectation.key
+      && recoveryState.rollbackMarker.mappingKey !== expectation.previousAssignment?.mappingKey
+    if (!markerMatchesExpectedRestored && !markerOwnedByDistinctNewerTurn) {
+      return { state: "still_blocked", detail: "priority_rollback_marker_present" }
+    }
+  }
+
+  const attempt = recoveryState.assignment.attempt
+  if (attempt?.ownerToken === expectation.attemptOwnerToken) {
+    return { state: "still_blocked", detail: "priority_attempt_pending" }
+  }
+  if (attempt?.ownerToken !== null && attempt?.ownerToken !== undefined) {
+    if (assignmentState !== "superseded") {
+      return { state: "still_blocked", detail: "priority_attempt_foreign_owner" }
+    }
+  }
+
+  return {
+    state: mappingOutcome.state === "already_gone" && assignmentState === "already_gone"
+      ? "already_gone"
+      : "superseded",
   }
 }
 
 export function describeMappingCleanupMismatch(
   lookup: SharedSessionLookupResult,
   expectedGeneration?: string,
+  poisonedClaudeSessionId?: string,
 ): string {
   if (lookup.status === "missing") {
-    if (!lookup.existing) return "mapping absent"
-    return `legacy mapping present (expected=${expectedGeneration ?? "any"}, actual=${lookup.generation})`
+    if (!lookup.existing) return "mapping_absent"
+    if (poisonedClaudeSessionId !== undefined && lookup.existing.claudeSessionId !== poisonedClaudeSessionId) {
+      return "expected_generation_mismatch"
+    }
+    if (poisonedClaudeSessionId !== undefined && expectedGeneration !== undefined && lookup.generation !== expectedGeneration) {
+      return "same_transcript_generation_changed"
+    }
+    return "legacy_mapping_still_present"
   }
   if (lookup.status === "found") {
-    if (expectedGeneration !== undefined && lookup.generation !== expectedGeneration) {
-      return `expected generation mismatch (expected=${expectedGeneration}, actual=${lookup.generation})`
+    if (poisonedClaudeSessionId !== undefined && lookup.session.claudeSessionId !== poisonedClaudeSessionId) {
+      return "expected_generation_mismatch"
     }
-    return `mapping still present at expected generation ${lookup.generation}`
+    if (poisonedClaudeSessionId !== undefined && expectedGeneration !== undefined && lookup.generation !== expectedGeneration) {
+      return "same_transcript_generation_changed"
+    }
+    return "mapping_still_present"
   }
-  return `store lookup failed: ${sanitizeFenceDetail(lookup.error.message)}`
+  return formatFenceErrorDetail("store_lookup_failed", lookup.error)
 }
 
 /**
@@ -282,7 +624,7 @@ export class TurnFenceRecoveryRegistry {
       } catch (error) {
         outcome = {
           state: "still_blocked",
-          detail: sanitizeFenceDetail(error instanceof Error ? error.message : String(error)),
+          detail: classifyFenceError(error),
         }
       }
       if (outcome.state === "still_blocked") {
@@ -302,11 +644,10 @@ export class TurnFenceRecoveryRegistry {
       entry.sessionTurnLease?.release()
       if (entry.crossProcessTurnLease) {
         void entry.crossProcessTurnLease.release().catch((error: unknown) => {
-          const message = sanitizeFenceDetail(error instanceof Error ? error.message : String(error))
           this.options.onCrossProcessReleaseFailed?.({
             requestId: entry.requestId,
             turnKey: entry.turnKey,
-            error: message,
+            error: classifyFenceError(error),
           })
         })
       }
@@ -320,7 +661,7 @@ export class TurnFenceRecoveryRegistry {
     }
 
     const nextDelayMs = computeTurnFenceRetryDelayMs(attempt + 1, this.initialDelayMs, this.maxDelayMs)
-    const detail = firstFailure?.detail ?? "cleanup still blocked"
+    const detail = firstFailure?.detail ?? "cleanup_still_blocked"
     const cause = firstFailure?.cause ?? entry.pending[0]!.cause
     if (attempt === 0 || detail !== entry.lastLoggedDetail || nextDelayMs >= this.maxDelayMs) {
       entry.lastLoggedDetail = detail

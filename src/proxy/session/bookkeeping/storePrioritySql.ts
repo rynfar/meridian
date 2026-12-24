@@ -1,8 +1,10 @@
 /** Priority lookup reads only the exact route, attempt, and absence slot. */
 import { mappingDigest } from "./mappingMetadata"
+import { readSharedSession } from "./storeMappingsSql"
+import { rollbackProtected } from "./storeMutationSupport"
 import { withStoreRead } from "./storeScope"
 import type { BookkeepingReader } from "./types"
-import type { PriorityAssignmentLookupResult } from "./storeTypes"
+import type { PriorityAssignmentLookupResult, PriorityRecoveryStateLookupResult } from "./storeTypes"
 
 export function readPriorityAssignment(reader: BookkeepingReader, route: string): PriorityAssignmentLookupResult {
   const row = reader.get("SELECT * FROM priority_assignments WHERE route_key=?", route)
@@ -35,6 +37,46 @@ export function lookupPriorityAssignmentResult(directory: string, route: string)
   catch (error) {
     const normalized = error instanceof Error ? error : new Error(String(error))
     console.error("[sessionStore] priority route read failed:", normalized.message)
+    return { status: "error", error: normalized }
+  }
+}
+
+export function readPriorityRecoveryState(
+  reader: BookkeepingReader,
+  route: string,
+  mappingKey: string,
+  rollbackMappingKey?: string,
+): PriorityRecoveryStateLookupResult {
+  const mapping = readSharedSession(reader, mappingKey)
+  const rollbackMapping = rollbackMappingKey && rollbackMappingKey !== mappingKey
+    ? readSharedSession(reader, rollbackMappingKey)
+    : undefined
+  const assignment = readPriorityAssignment(reader, route)
+  const markerRow = reader.get("SELECT mapping_key, mapping_generation FROM priority_rollbacks WHERE route_key=?", route)
+  const rollbackMarker = markerRow
+    ? { mappingKey: String(markerRow.mapping_key), mappingGeneration: String(markerRow.mapping_generation) }
+    : null
+  const mappingRollbackProtected = rollbackProtected(reader, mappingKey)
+  return {
+    status: "ok",
+    mapping,
+    ...(rollbackMapping !== undefined ? { rollbackMapping } : {}),
+    assignment,
+    rollbackMarker,
+    mappingRollbackProtected,
+  }
+}
+
+export function lookupPriorityRecoveryState(
+  directory: string,
+  route: string,
+  mappingKey: string,
+  rollbackMappingKey?: string,
+): PriorityRecoveryStateLookupResult {
+  try {
+    return withStoreRead(directory, (reader) => readPriorityRecoveryState(reader, route, mappingKey, rollbackMappingKey))
+  } catch (error) {
+    const normalized = error instanceof Error ? error : new Error(String(error))
     return { status: "error", error: normalized }
   }
 }

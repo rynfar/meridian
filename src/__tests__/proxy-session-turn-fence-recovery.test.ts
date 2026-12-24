@@ -67,6 +67,9 @@ const lifecycle = await import("../proxy/sessionLifecycle")
 const { SessionLifecycleLockError } = await import("../proxy/session/lifecycleErrors")
 const { processSessionTurns } = await import("../proxy/session/turnCoordinator")
 
+const SECRET_TOKEN = "sk-ant-oat01-SENSITIVE_SECRET_12345"
+const SECRET_PROMPT = "secret prompt snippet for negative regression"
+
 function messagesRequest(
   messages: Array<{ role: string; content: string }>,
   sessionId: string,
@@ -82,7 +85,22 @@ function messagesRequest(
   })
 }
 
-function responsesRequest(input: string, sessionId: string): Request {
+function chatCompletionsRequest(
+  messages: Array<{ role: string; content: string }>,
+  sessionId: string,
+  stream: boolean,
+): Request {
+  return new Request("http://localhost/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-opencode-session": sessionId,
+    },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 128, stream, messages }),
+  })
+}
+
+function responsesRequest(input: string, sessionId: string, stream = false): Request {
   return new Request("http://localhost/v1/responses", {
     method: "POST",
     headers: {
@@ -91,10 +109,16 @@ function responsesRequest(input: string, sessionId: string): Request {
     },
     body: JSON.stringify({
       model: "claude-sonnet-4-6",
-      stream: false,
+      stream,
       input,
     }),
   })
+}
+
+const LOOPBACK = { incoming: { socket: { remoteAddress: "127.0.0.1" } } }
+
+function inflightRequest(): Request {
+  return new Request("http://127.0.0.1/inflight", { method: "GET" })
 }
 
 function turnLockPath(storeDir: string, sessionId: string): string {
@@ -170,14 +194,13 @@ describe("HTTP session turn fence recovery (#1589)", () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  it("logs cause, fails fast with 409 for queued and new waiters across routes, unaffected session works, and recovers cleanly", async () => {
+  it("logs controlled diagnostics without secrets, rejects queued and new waiters across stream/non-stream routes with 409 and zero leaked inflight slots, and recovers cleanly", async () => {
     const proxy = createProxyServer({ silent: false })
     const sessionId = "fence-recover-1"
     const otherSessionId = "fence-other-1"
     const lockPath = turnLockPath(tempDir, sessionId)
 
     try {
-      // Turn 1 succeeds and persists a resumable mapping.
       const turn1 = await proxy.app.fetch(messagesRequest([{ role: "user", content: "hello" }], sessionId, false))
       expect(turn1.status).toBe(200)
       await turn1.text()
@@ -185,20 +208,19 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       expect(firstSdkId).toBeTruthy()
       expect(sessionStore.lookupSharedSession(sessionId)?.claudeSessionId).toBe(firstSdkId)
 
-      // Inject 2 eviction failures, then allow the real eviction to succeed.
       const realEvict = sessionStore.evictSharedSession
       let evictAttempts = 0
       evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key, expectedGeneration) => {
         evictAttempts++
-        if (evictAttempts <= 2) {
-          return Promise.reject(new Error("ENOSPC: simulated disk full during eviction"))
+        if (evictAttempts <= 4) {
+          return Promise.reject(Object.assign(
+            new Error(`ENOSPC: ${SECRET_TOKEN} ${SECRET_PROMPT}`),
+            { code: "ENOSPC" },
+          ))
         }
         return realEvict(key, expectedGeneration)
       })
 
-      // Hold Turn 2 mid-stream so a waiter queues behind its turn lease, then
-      // fail publication with SessionLifecycleLockError so deferTerminalPublication
-      // invokes evictSession while resumedMappingMayBeAdvanced is true.
       publishSpy = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => {
         throw new SessionLifecycleLockError("simulated lifecycle lock contention")
       })
@@ -217,67 +239,98 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       expect(turn2Res.status).toBe(200)
       await started
 
-      // Queue a waiter behind Turn 2 BEFORE Turn 2 fails and retains the fence.
       const queuedWaiterPromise = proxy.app.fetch(messagesRequest(turn2Messages, sessionId, false))
       await new Promise(resolve => setTimeout(resolve, 20))
 
-      // Trigger Turn 2 completion into publication failure and consume stream.
       releaseTurn2()
       await turn2Res.text()
       publishSpy.mockRestore()
       publishSpy = undefined
 
-      // (b) The already-queued waiter must fail fast with 409 (not hang).
+      // Queued waiter rejects fast with 409 + Retry-After.
       const queuedWaiterRes = await queuedWaiterPromise
       expect(queuedWaiterRes.status).toBe(409)
       expect(queuedWaiterRes.headers.get("retry-after")).toBeTruthy()
-      const queuedBody = await queuedWaiterRes.json() as { type: string; error: { type: string; message: string } }
+      const queuedText = await queuedWaiterRes.text()
+      const queuedBody = JSON.parse(queuedText) as { type: string; error: { type: string; message: string } }
       expect(queuedBody.type).toBe("error")
       expect(queuedBody.error.type).toBe("conflict_error")
-      expect(queuedBody.error.message).toContain("fenced pending durable cleanup recovery")
+      expect(queuedBody.error.message).toContain("fenced pending durable cleanup recovery (evict_session_exception)")
+      expect(queuedText).not.toContain(SECRET_TOKEN)
+      expect(queuedText).not.toContain(SECRET_PROMPT)
 
-      // (a) Concrete plog diagnostic cause and detail were written (no raw prompts).
+      // Diagnostic logs use controlled tags/codes only; zero secret/prompt leakage.
       const fenceLogLine = plogLines.find(line =>
         line.includes("retaining session turn fence after mandatory durable cleanup failed"),
       )
       expect(fenceLogLine).toBeDefined()
       expect(fenceLogLine).toContain("cause=evict_session_exception")
-      expect(fenceLogLine).toContain("ENOSPC: simulated disk full during eviction")
-      expect(fenceLogLine).not.toContain("follow up")
+      expect(fenceLogLine).toContain("detail=Error(ENOSPC)")
+      const allLogs = `${plogLines.join("\n")}\n${JSON.stringify(loggedEvents)}`
+      expect(allLogs).not.toContain(SECRET_TOKEN)
+      expect(allLogs).not.toContain(SECRET_PROMPT)
+      expect(allLogs).not.toContain("follow up")
       expect(loggedEvents.some(e =>
         e.event === "session.turn_fenced_after_cleanup_failure"
-        && e.fields?.cause === "evict_session_exception",
+        && e.fields?.cause === "evict_session_exception"
+        && e.fields?.detail === "Error(ENOSPC)",
       )).toBe(true)
 
-      // Cross-process turn lock is still held while fenced.
       expect(existsSync(lockPath)).toBe(true)
 
-      // New request on /v1/messages fails fast with Anthropic 409 envelope.
-      const newAnthropicRes = await proxy.app.fetch(messagesRequest(turn2Messages, sessionId, false))
-      expect(newAnthropicRes.status).toBe(409)
-      const newAnthropicBody = await newAnthropicRes.json() as { type: string; error: { type: string; message: string } }
-      expect(newAnthropicBody.type).toBe("error")
-      expect(newAnthropicBody.error.type).toBe("conflict_error")
+      // HTTP matrix across all three endpoints for both stream: false and stream: true.
+      const matrix: Array<{
+        label: string
+        request: Request
+        shape: "anthropic" | "openai"
+      }> = [
+        { label: "/v1/messages non-stream", request: messagesRequest(turn2Messages, sessionId, false), shape: "anthropic" },
+        { label: "/v1/messages stream", request: messagesRequest(turn2Messages, sessionId, true), shape: "anthropic" },
+        { label: "/v1/chat/completions non-stream", request: chatCompletionsRequest(turn2Messages, sessionId, false), shape: "anthropic" },
+        { label: "/v1/chat/completions stream", request: chatCompletionsRequest(turn2Messages, sessionId, true), shape: "anthropic" },
+        { label: "/v1/responses non-stream", request: responsesRequest("hello again", sessionId, false), shape: "openai" },
+        { label: "/v1/responses stream", request: responsesRequest("hello again", sessionId, true), shape: "openai" },
+      ]
 
-      // New request on /v1/responses fails fast with OpenAI 409 envelope.
-      const newOpenAiRes = await proxy.app.fetch(responsesRequest("hello again", sessionId))
-      expect(newOpenAiRes.status).toBe(409)
-      const newOpenAiBody = await newOpenAiRes.json() as { error: { type: string; message: string; code: null } }
-      expect(newOpenAiBody.error.type).toBe("conflict_error")
-      expect(newOpenAiBody.error.code).toBeNull()
-      expect(newOpenAiBody.error.message).toContain("fenced pending durable cleanup recovery")
+      for (const entry of matrix) {
+        const res = await proxy.app.fetch(entry.request)
+        expect(res.status, entry.label).toBe(409)
+        expect(res.headers.get("retry-after"), entry.label).toBeTruthy()
+        const text = await res.text()
+        expect(text, entry.label).not.toContain(SECRET_TOKEN)
+        expect(text, entry.label).not.toContain(SECRET_PROMPT)
+        const parsed = JSON.parse(text) as { type?: string; error: { type: string; message: string; code?: unknown } }
+        expect(parsed.error.type, entry.label).toBe("conflict_error")
+        expect(parsed.error.message, entry.label).toContain("fenced pending durable cleanup recovery")
+        if (entry.shape === "anthropic") {
+          expect(parsed.type, entry.label).toBe("error")
+        } else {
+          expect(parsed.type, entry.label).toBeUndefined()
+          expect(parsed.error.code, entry.label).toBeNull()
+        }
+      }
+
+      // Zero leaked request slots after queued and new waiters were rejected.
+      const inflightWhileFenced = await proxy.app.fetch(inflightRequest(), LOOPBACK)
+      expect(inflightWhileFenced.status).toBe(200)
+      const inflightBodyWhileFenced = await inflightWhileFenced.json() as { total: number }
+      expect(inflightBodyWhileFenced.total).toBe(0)
 
       // Unrelated session is completely unaffected.
       const otherRes = await proxy.app.fetch(messagesRequest([{ role: "user", content: "unrelated" }], otherSessionId, false))
       expect(otherRes.status).toBe(200)
       await otherRes.text()
 
-      // (c) Wait for background retry to succeed and release both leases.
+      // Wait for background retry to succeed and release both leases.
       await waitFor(() => processSessionTurns.getFenceReason(`session:${sessionId}`) === undefined)
       await waitFor(() => !existsSync(lockPath))
-      expect(evictAttempts).toBeGreaterThanOrEqual(3)
+      expect(evictAttempts).toBeGreaterThanOrEqual(5)
       expect(sessionStore.lookupSharedSession(sessionId)).toBeUndefined()
       expect(loggedEvents.some(e => e.event === "session.turn_fence_recovered")).toBe(true)
+
+      const inflightAfterRecovery = await proxy.app.fetch(inflightRequest(), LOOPBACK)
+      expect(inflightAfterRecovery.status).toBe(200)
+      expect(((await inflightAfterRecovery.json()) as { total: number }).total).toBe(0)
 
       // Next turn succeeds cleanly and replays fresh (does NOT resume stale SDK session).
       const beforeRecoveryCalls = capturedOptions.length
@@ -290,7 +343,99 @@ describe("HTTP session turn fence recovery (#1589)", () => {
     }
   })
 
-  it("releases safely when evict returns false because the mapping was already superseded", async () => {
+  it("keeps fence held when generation increments with the SAME claudeSessionId, then evicts at the new generation before releasing", async () => {
+    const proxy = createProxyServer({ silent: false })
+    const sessionId = "fence-same-sdk-new-gen-1"
+    const lockPath = turnLockPath(tempDir, sessionId)
+
+    try {
+      const turn1 = await proxy.app.fetch(messagesRequest([{ role: "user", content: "hello" }], sessionId, false))
+      expect(turn1.status).toBe(200)
+      await turn1.text()
+      const initialLookup = sessionStore.lookupSharedSessionResult(sessionId)
+      expect(initialLookup.status).toBe("found")
+      if (initialLookup.status !== "found" || !initialLookup.generation) throw new Error("expected stored session")
+      const poisonedSdkId = initialLookup.session.claudeSessionId
+      const oldGeneration = initialLookup.generation
+
+      const realEvict = sessionStore.evictSharedSession
+      let bumpedGeneration: string | undefined
+      const evictGenerations: Array<string | undefined> = []
+      let blockNewGenOnce = true
+      evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key, expectedGeneration) => {
+        if (key === sessionId) {
+          evictGenerations.push(expectedGeneration)
+          if (!bumpedGeneration) {
+            // Simulate a metadata update (e.g. transcript locator attach) that
+            // increments generation while keeping the EXACT same claudeSessionId.
+            return Promise.resolve(sessionStore.storeSharedSession(
+              key,
+              poisonedSdkId,
+              initialLookup.session.messageCount,
+              initialLookup.session.lineageHash,
+              initialLookup.session.messageHashes,
+              initialLookup.session.sdkMessageUuids,
+              undefined,
+              initialLookup.session.messageBlockHashes,
+              null,
+              null,
+              { sessionId: poisonedSdkId, configDir: tempDir },
+              undefined,
+              oldGeneration,
+            )).then((newGen) => {
+              if (!newGen) throw new Error("expected metadata generation bump")
+              bumpedGeneration = newGen
+              return false
+            })
+          }
+          if (expectedGeneration === bumpedGeneration && blockNewGenOnce) {
+            blockNewGenOnce = false
+            return Promise.resolve(false)
+          }
+        }
+        return realEvict(key, expectedGeneration)
+      })
+
+      publishSpy = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => {
+        throw new SessionLifecycleLockError("simulated lifecycle lock contention")
+      })
+      const turn2Messages = [
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "follow up" },
+      ]
+      const turn2Res = await proxy.app.fetch(messagesRequest(turn2Messages, sessionId, true))
+      expect(turn2Res.status).toBe(200)
+      await turn2Res.text()
+      publishSpy.mockRestore()
+      publishSpy = undefined
+
+      // Must detect same transcript at changed generation and stay fenced (NOT release early!).
+      await waitFor(() => plogLines.some(line => line.includes("detail=same_transcript_generation_changed")))
+      expect(bumpedGeneration).toBeDefined()
+      expect(bumpedGeneration).not.toBe(oldGeneration)
+      expect(processSessionTurns.getFenceReason(`session:${sessionId}`)).toBe("evict_session_failed")
+      expect(existsSync(lockPath)).toBe(true)
+
+      // Recovery must retry eviction using the newly observed generation and only then release.
+      await waitFor(() => processSessionTurns.getFenceReason(`session:${sessionId}`) === undefined)
+      await waitFor(() => !existsSync(lockPath))
+      expect(evictGenerations).toContain(bumpedGeneration)
+      expect(sessionStore.lookupSharedSession(sessionId)).toBeUndefined()
+      expect(loggedEvents.some(e => e.event === "session.turn_fence_recovered")).toBe(true)
+
+      // Next turn replays fresh instead of resuming the poisoned transcript.
+      const beforeRecoveryCalls = capturedOptions.length
+      const turn3Res = await proxy.app.fetch(messagesRequest(turn2Messages, sessionId, false))
+      expect(turn3Res.status).toBe(200)
+      await turn3Res.text()
+      expect(capturedOptions[beforeRecoveryCalls]?.resume).toBeUndefined()
+    } finally {
+      await proxy.closeBackend?.()
+    }
+  })
+
+  it("releases safely when evict returns false because a distinct SDK transcript replaced the mapping", async () => {
     const proxy = createProxyServer({ silent: false })
     const sessionId = "fence-superseded-1"
     const lockPath = turnLockPath(tempDir, sessionId)
@@ -305,7 +450,6 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key, expectedGeneration) => {
         if (!replaced && key === sessionId) {
           replaced = true
-          // Simulate a competing writer finishing its replacement before eviction returns false.
           return Promise.resolve(sessionStore.storeSharedSession(
             key,
             "sdk-replacement",
@@ -340,9 +484,8 @@ describe("HTTP session turn fence recovery (#1589)", () => {
 
       await waitFor(() => plogLines.some(line => line.includes("cause=evict_session_failed")))
       const fenceLine = plogLines.find(line => line.includes("cause=evict_session_failed"))!
-      expect(fenceLine).toContain("expected generation mismatch")
+      expect(fenceLine).toContain("expected_generation_mismatch")
 
-      // Retry verifies the mapping is safely superseded and releases the fence.
       await waitFor(() => processSessionTurns.getFenceReason(`session:${sessionId}`) === undefined)
       await waitFor(() => !existsSync(lockPath))
       expect(sessionStore.lookupSharedSession(sessionId)?.claudeSessionId).toBe("sdk-replacement")
@@ -381,7 +524,6 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       let evictCalls = 0
       evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation(() => {
         evictCalls++
-        // Return false persistently while the mapping stays at expected generation.
         return Promise.resolve(false)
       })
 
@@ -407,9 +549,7 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       publishSpy.mockRestore()
       publishSpy = undefined
 
-      // Let several retry attempts run.
       await waitFor(() => evictCalls >= 3)
-      // (d) Fence must remain held and never resume unsafely.
       expect(processSessionTurns.getFenceReason(`session:${sessionId}`)).toBe("evict_session_failed")
       expect(existsSync(lockPath)).toBe(true)
       const callsBeforeBlockedReq = queryCalls
@@ -427,7 +567,6 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       await blockedRes.text()
       expect(queryCalls).toBe(callsBeforeBlockedReq)
 
-      // (e) Closing the instance stops retries cleanly without unhandled rejections or early release.
       const callsAtClose = evictCalls
       await instance.close()
       await new Promise(resolve => setTimeout(resolve, 120))
