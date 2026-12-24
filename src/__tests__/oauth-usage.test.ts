@@ -9,7 +9,9 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach, setSystemTime, spyOn } from "bun:test"
-import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, oauthUserAgent, peekOAuthUsage, resetOAuthUsageCache, toUsageEntry } from "../proxy/oauthUsage"
+import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, oauthUserAgent, peekOAuthUsage, resetOAuthUsageCache, toUsageEntry, type OAuthUsageSnapshot } from "../proxy/oauthUsage"
+import { resetFollowedUsage, setFollowedUsageForTesting } from "../proxy/followUsage"
+import { startFollowPolling, stopFollowPolling } from "../proxy/followActive"
 import { bundledClaudeCodeVersion } from "../proxy/models"
 import type { CredentialStore } from "../proxy/tokenRefresh"
 
@@ -1231,5 +1233,122 @@ describe("MERIDIAN_USAGE_CACHE_TTL_MS", () => {
     setSystemTime(start + 301_000)
     await fetchOAuthUsageResult(opts)
     expect(getCalls()).toBe(2)
+  })
+})
+
+describe("onFreshSnapshot observer (#1632)", () => {
+  const ok = () => Response.json({ seven_day: { utilization: 0, resets_at: "2026-12-30T00:00:00Z" } })
+
+  beforeEach(() => {
+    resetOAuthUsageCache()
+    resetFollowedUsage()
+    stopFollowPolling()
+    delete process.env.MERIDIAN_FOLLOW_ACTIVE
+  })
+
+  afterEach(() => {
+    setSystemTime()
+    resetOAuthUsageCache()
+    resetFollowedUsage()
+    stopFollowPolling()
+    delete process.env.MERIDIAN_FOLLOW_ACTIVE
+  })
+
+  test("fires on a fresh fetch, skips TTL cache hits, and skips stale fallbacks", async () => {
+    const start = 1_800_000_000_000
+    setSystemTime(start)
+    let fail = false
+    const seen: Array<{ utilization: number | null; observedAt: number }> = []
+    const opts = {
+      store: makeStore("tok"),
+      profileId: "fresh-obs",
+      fetchImpl: async () => fail ? new Response("err", { status: 503 }) : ok(),
+      onFreshSnapshot: (snapshot: OAuthUsageSnapshot, observedAt: number) => {
+        seen.push({ utilization: snapshot.windows[0]?.utilization ?? null, observedAt })
+      },
+    }
+
+    await fetchOAuthUsageResult(opts)
+    expect(seen).toEqual([{ utilization: 0, observedAt: start }])
+
+    // TTL cache hit must not notify again
+    setSystemTime(start + 5_000)
+    await fetchOAuthUsageResult(opts)
+    expect(seen).toHaveLength(1)
+
+    // Stale fallback on 503 must not notify
+    setSystemTime(start + 60_000)
+    fail = true
+    const fallback = await fetchOAuthUsageResult(opts)
+    expect(fallback.snapshot?.stale).toBe(true)
+    expect(seen).toHaveLength(1)
+  })
+
+  test("reports request start time (not response arrival time) for in-flight fetches", async () => {
+    const start = 1_800_000_000_000
+    setSystemTime(start)
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<Response>()
+    let observedAt: number | undefined
+    const pending = fetchOAuthUsageResult({
+      store: makeStore("tok"),
+      profileId: "inflight-obs",
+      force: true,
+      fetchImpl: () => {
+        started.resolve()
+        return gate.promise
+      },
+      onFreshSnapshot: (_snapshot, ts) => { observedAt = ts },
+    })
+    // Wait until fetchImpl is actually invoked, then advance clock before resolving.
+    await started.promise
+    setSystemTime(start + 5_000)
+    gate.resolve(ok())
+    const result = await pending
+    expect(result.snapshot?.fetchedAt).toBe(start + 5_000)
+    expect(observedAt).toBe(start)
+  })
+
+  test("fires once for a newly adopted non-stale followed snapshot and skips stale or duplicate ones", async () => {
+    const start = 1_800_000_000_000
+    setSystemTime(start)
+    process.env.MERIDIAN_FOLLOW_ACTIVE = "http://127.0.0.1:49999"
+    startFollowPolling({ host: "127.0.0.1", port: 3456 })
+    try {
+      const seen: number[] = []
+      const onFreshSnapshot = (_snapshot: OAuthUsageSnapshot, observedAt: number) => { seen.push(observedAt) }
+      const snap: OAuthUsageSnapshot = {
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: start + 86_400_000 }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: start,
+      }
+      setFollowedUsageForTesting(new Map([["work", snap]]), start)
+      await fetchOAuthUsageResult({ profileId: "work", onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
+      expect(seen).toEqual([start])
+
+      // Repeated read with same fetchedAt must not notify again
+      await fetchOAuthUsageResult({ profileId: "work", onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
+      expect(seen).toEqual([start])
+
+      // Stale followed copy must not notify
+      setFollowedUsageForTesting(new Map([["work", { ...snap, fetchedAt: start + 10_000, stale: true }]]), start + 10_000)
+      await fetchOAuthUsageResult({ profileId: "work", ttlMs: 0, onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
+      expect(seen).toEqual([start])
+    } finally {
+      stopFollowPolling()
+    }
+  })
+
+  test("swallows observer errors without turning a valid usage read into a failure", async () => {
+    const result = await fetchOAuthUsageResult({
+      store: makeStore("tok"),
+      profileId: "throwing-obs",
+      force: true,
+      fetchImpl: async () => ok(),
+      onFreshSnapshot: () => { throw new Error("observer boom") },
+    })
+    expect(result.error).toBeNull()
+    expect(result.snapshot?.windows[0]?.utilization).toBe(0)
   })
 })

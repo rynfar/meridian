@@ -26,6 +26,8 @@ import {
   perModelBucketFamily,
   perModelRefusalFamily,
   findModelCooldownReset,
+  canClearQuotaMarkFromUsage,
+  eligibleBenchedRefreshIds,
   type PriorityPromotionInput,
 } from "../proxy/routing"
 
@@ -593,5 +595,228 @@ describe("lastMappedProfile", () => {
 
   it("returns undefined when no profile holds a mapping of the session", () => {
     expect(lastMappedProfile(["work", "personal"], () => undefined)).toBeUndefined()
+  })
+})
+
+describe("quota mark recovery metadata and eligibility (#1632)", () => {
+  const T0 = 1_800_000_000_000
+  const DAY = 24 * 60 * 60_000
+
+  it("keeps snapshot() and modelSnapshot() free of internal recovery fields", () => {
+    const ex = new ProfileExhaustion(() => T0)
+    ex.mark("work", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.markModel("work", "sonnet", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_sonnet"], quota: true })
+    expect(ex.snapshot()).toEqual([{ id: "work", until: T0 + 3 * DAY, reason: "rate_limit_error" }])
+    expect(ex.modelSnapshot()).toEqual([{ id: "work", modelFamily: "sonnet", until: T0 + 3 * DAY, reason: "rate_limit_error" }])
+  })
+
+  it("merges buckets, advances markedAt on confirming quota refusals, and forgets profile-wide without dropping model marks", () => {
+    let now = T0
+    const ex = new ProfileExhaustion(() => now)
+    ex.mark("work", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.markModel("work", "fable", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })
+    now = T0 + 5_000
+    ex.mark("work", T0 + 2 * 60 * 60_000, "rate_limit_error", { markedAt: now, buckets: ["five_hour"], quota: true })
+    expect(ex.detailSnapshot()[0]).toMatchObject({
+      until: T0 + 3 * DAY,
+      reason: "rate_limit_error",
+      markedAt: T0 + 5_000,
+      buckets: ["seven_day", "five_hour"],
+      quota: true,
+      nonQuotaUntil: null,
+    })
+    ex.forgetProfileWide("work")
+    expect(ex.snapshot()).toEqual([])
+    expect(ex.modelSnapshot()).toEqual([{ id: "work", modelFamily: "fable", until: T0 + 3 * DAY, reason: "rate_limit_error" }])
+  })
+
+  it("tracks overlapping non-quota refusals in both orders and resets metadata after expiry", () => {
+    let now = T0
+    const ex = new ProfileExhaustion(() => now)
+    // Quota first, then shorter billing refusal
+    ex.mark("work", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.mark("work", T0 + 10 * 60_000, "billing_error", { markedAt: T0 + 1_000, quota: false })
+    expect(ex.detailSnapshot()[0]).toMatchObject({
+      reason: "rate_limit_error",
+      nonQuotaUntil: T0 + 10 * 60_000,
+    })
+
+    // Non-quota first, then longer quota refusal
+    ex.mark("personal", T0 + 10 * 60_000, "billing_error", { markedAt: T0, quota: false })
+    ex.mark("personal", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0 + 1_000, buckets: ["seven_day"], quota: true })
+    expect(ex.detailSnapshot().find(e => e.id === "personal")).toMatchObject({
+      reason: "rate_limit_error",
+      nonQuotaUntil: T0 + 10 * 60_000,
+    })
+
+    // After expiry, a new quota mark starts fresh with no carried buckets or nonQuotaUntil
+    now = T0 + 3 * DAY + 1
+    ex.mark("work", now + 2 * 60 * 60_000, "rate_limit_error", { markedAt: now, buckets: ["five_hour"], quota: true })
+    expect(ex.detailSnapshot().find(e => e.id === "work")).toMatchObject({
+      buckets: ["five_hour"],
+      nonQuotaUntil: null,
+    })
+  })
+
+  const weeklyMark = {
+    until: T0 + 3 * DAY,
+    reason: "rate_limit_error",
+    markedAt: T0,
+    buckets: ["seven_day"],
+    quota: true,
+    nonQuotaUntil: null,
+  }
+
+  it("clears a weekly mark on a fresh post-mark reading below 100% even with unchanged resetsAt", () => {
+    expect(canClearQuotaMarkFromUsage({
+      mark: weeklyMark,
+      modelScoped: false,
+      windows: [{ type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY }],
+      observedAt: T0 + 1,
+      sdkEntries: [{ rateLimitType: "seven_day", status: "rejected", utilization: 1, resetsAt: T0 + 3 * DAY, observedAt: T0 }],
+      now: T0 + 10_000,
+    })).toBe(true)
+  })
+
+  it("rejects pre-mark, equal-timestamp, stale, non-quota, overlapping non-quota, and unidentified marks", () => {
+    const recoveredWindows = [{ type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY }]
+    const base = { mark: weeklyMark, modelScoped: false, windows: recoveredWindows, sdkEntries: [], now: T0 + 10_000 }
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 - 1 })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 + 1_000, stale: true })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 + 1_000, mark: { ...weeklyMark, quota: false } })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 + 1_000, mark: { ...weeklyMark, nonQuotaUntil: T0 + 20_000 } })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, observedAt: T0 + 1_000, mark: { ...weeklyMark, buckets: [] } })).toBe(false)
+  })
+
+  it("enforces bucket exhaustion, missing/null utilization, and cross-bucket isolation", () => {
+    const now = T0 + 10_000
+    const base = { modelScoped: false, observedAt: T0 + 5_000, sdkEntries: [], now }
+    // Offending bucket >= 1, null, or missing
+    expect(canClearQuotaMarkFromUsage({ ...base, mark: weeklyMark, windows: [{ type: "seven_day", utilization: 1, resetsAt: T0 + 3 * DAY }] })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, mark: weeklyMark, windows: [{ type: "seven_day", utilization: null, resetsAt: T0 + 3 * DAY }] })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({ ...base, mark: weeklyMark, windows: [{ type: "five_hour", utilization: 0, resetsAt: T0 + 3600_000 }] })).toBe(false)
+
+    // 5h mark must not clear based solely on low 7d
+    const fiveHourMark = { ...weeklyMark, buckets: ["five_hour"] }
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: fiveHourMark,
+      windows: [
+        { type: "seven_day", utilization: 0.05, resetsAt: T0 + 3 * DAY },
+        { type: "five_hour", utilization: 1, resetsAt: T0 + 3600_000 },
+      ],
+    })).toBe(false)
+
+    // Dual mark requires both buckets recovered
+    const dualMark = { ...weeklyMark, buckets: ["seven_day", "five_hour"] }
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: dualMark,
+      windows: [
+        { type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY },
+        { type: "five_hour", utilization: 1, resetsAt: T0 + 3600_000 },
+      ],
+    })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: dualMark,
+      windows: [
+        { type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY },
+        { type: "five_hour", utilization: 0.2, resetsAt: T0 + 3600_000 },
+      ],
+    })).toBe(true)
+
+    // Another live account-wide window exhausted blocks profile-wide recovery
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: weeklyMark,
+      windows: [
+        { type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY },
+        { type: "five_hour", utilization: 1, resetsAt: T0 + 3600_000 },
+      ],
+    })).toBe(false)
+
+    // Model-scoped mark clears independently of account-wide five_hour exhaustion
+    const modelMark = { ...weeklyMark, buckets: ["seven_day_sonnet"] }
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: modelMark,
+      modelScoped: true,
+      windows: [
+        { type: "seven_day_sonnet", utilization: 0.1, resetsAt: T0 + 3 * DAY },
+        { type: "five_hour", utilization: 1, resetsAt: T0 + 3600_000 },
+      ],
+    })).toBe(true)
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      mark: modelMark,
+      modelScoped: true,
+      windows: [{ type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY }],
+    })).toBe(false)
+  })
+
+  it("enforces weeklyReserve on seven_day marks and blocks on newer/unrelated/overage SDK rejections", () => {
+    const now = T0 + 10_000
+    const observedAt = T0 + 5_000
+    const base = { mark: weeklyMark, modelScoped: false, observedAt, sdkEntries: [], now }
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      weeklyReservePercent: 20,
+      windows: [{ type: "seven_day", utilization: 0.85, resetsAt: T0 + 3 * DAY }],
+    })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      weeklyReservePercent: 20,
+      windows: [{ type: "seven_day", utilization: 0.8, resetsAt: T0 + 3 * DAY }],
+    })).toBe(false)
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      weeklyReservePercent: 20,
+      windows: [{ type: "seven_day", utilization: 0.79, resetsAt: T0 + 3 * DAY }],
+    })).toBe(true)
+
+    const windows = [{ type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY }]
+    // Newer SDK rejection on the same bucket blocks
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      sdkEntries: [{ rateLimitType: "seven_day", status: "rejected", utilization: 1, resetsAt: T0 + 3 * DAY, observedAt }],
+    })).toBe(false)
+    // Unrelated live SDK rejection blocks profile-wide mark
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      sdkEntries: [{ rateLimitType: "five_hour", status: "rejected", utilization: 1, resetsAt: T0 + 3600_000, observedAt: T0 }],
+    })).toBe(false)
+    // Live overage rejection blocks profile-wide mark
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      sdkEntries: [{ rateLimitType: "seven_day", status: "allowed", overageStatus: "rejected", overageResetsAt: T0 + 3 * DAY, observedAt: T0 }],
+    })).toBe(false)
+    // Expired SDK rejection is ignored
+    expect(canClearQuotaMarkFromUsage({
+      ...base,
+      windows,
+      sdkEntries: [{ rateLimitType: "five_hour", status: "rejected", utilization: 1, resetsAt: T0 + 1_000, observedAt: T0 }],
+    })).toBe(true)
+  })
+
+  it("selects only old-enough, identified quota-benched profiles for low-rate background refresh", () => {
+    const minAge = 15 * 60_000
+    const now = T0 + 20 * 60_000
+    const ex = new ProfileExhaustion(() => now)
+    ex.mark("eligible", now + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.markModel("model-only", "opus", now + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_opus"], quota: true })
+    ex.mark("too-young", now + 3 * DAY, "rate_limit_error", { markedAt: now - 5 * 60_000, buckets: ["seven_day"], quota: true })
+    ex.mark("expiring-soon", now + 30_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    ex.mark("billing", now + 3 * DAY, "billing_error", { markedAt: T0, quota: false })
+    ex.mark("unknown-bucket", now + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: [], quota: true })
+    ex.mark("recently-polled", now + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.mark("overlapping-billing", now + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.mark("overlapping-billing", now + 10 * 60_000, "billing_error", { markedAt: T0 + 1_000, quota: false })
+    const lastAttempt = new Map<string, number>([["recently-polled", now - 2 * 60_000]])
+    expect(eligibleBenchedRefreshIds(ex, now, minAge, lastAttempt).sort()).toEqual(["eligible", "model-only"])
   })
 })

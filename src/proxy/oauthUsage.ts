@@ -540,6 +540,29 @@ export interface FetchOAuthUsageOpts {
   fetchImpl?: FetchLike
   /** Override the token refresh (for testing). Defaults to refreshOAuthToken. */
   refreshImpl?: RefreshFn
+  /**
+   * Optional observer invoked only when a genuinely new, non-stale snapshot is
+   * obtained (fresh upstream read, newly adopted non-stale followed snapshot,
+   * or non-stale test override). Not called for TTL cache hits, stale fallback
+   * snapshots, or errors.
+   */
+  onFreshSnapshot?: (snapshot: OAuthUsageSnapshot, observedAt: number) => void
+}
+
+function notifyFreshSnapshot(
+  opts: FetchOAuthUsageOpts | undefined,
+  snapshot: OAuthUsageSnapshot,
+  observedAt: number,
+): void {
+  if (!opts?.onFreshSnapshot || snapshot.stale) return
+  try {
+    opts.onFreshSnapshot(snapshot, observedAt)
+  } catch (err) {
+    claudeLog("oauth_usage.fresh_observer_failed", {
+      profile: opts.profileId ?? DEFAULT_KEY,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
 }
 
 export const quotaResetBody = z.object({
@@ -804,6 +827,7 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
     const snapshot = await _testOverride(opts)
     if (snapshot) {
       failureByProfile.delete(cacheKey)
+      notifyFreshSnapshot(opts, snapshot, snapshot.fetchedAt)
       return withProvenance(cacheKey, { snapshot, error: null })
     }
     const error = missingReason(cacheKey)
@@ -860,8 +884,10 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   if (followed) {
     const local = cacheByProfile.get(cacheKey)
     if (local && local.fetchedAt > followed.fetchedAt) return { snapshot: local, error: null }
+    const isNewReading = !followed.stale && (!local || followed.fetchedAt > local.fetchedAt)
     cacheByProfile.set(cacheKey, followed)
     failureByProfile.delete(cacheKey)
+    if (isNewReading) notifyFreshSnapshot(opts, followed, followed.fetchedAt)
     return { snapshot: followed, error: null }
   }
 
@@ -890,6 +916,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
         return staleOr("no_token", "no_token")
       }
 
+      let requestStartedAt = Date.now()
       let result = await callAnthropic(token, fetchImpl)
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result && result.__status === 401) {
@@ -908,6 +935,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
         if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
         if (!newToken) return staleOr("no_token_after_refresh", "no_token")
         token = newToken
+        requestStartedAt = Date.now()
         result = await callAnthropic(newToken, fetchImpl)
       }
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
@@ -955,6 +983,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       failureByProfile.delete(cacheKey)
       const snapshot = buildSnapshot(result)
       cacheByProfile.set(cacheKey, snapshot)
+      notifyFreshSnapshot(opts, snapshot, Math.min(requestStartedAt, snapshot.fetchedAt))
       return { snapshot, error: null }
     } catch (err) {
       claudeLog("oauth_usage.fetch_failed", { profile: cacheKey, error: err instanceof Error ? err.message : String(err) })
