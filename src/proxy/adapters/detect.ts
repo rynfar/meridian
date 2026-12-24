@@ -119,20 +119,22 @@ function isLiteLLMRequest(c: Context): boolean {
  * Detect which agent adapter to use based on request headers.
  *
  * Detection rules (evaluated in order):
- * 1. x-meridian-agent header               → explicit adapter override
- * 2. x-meridian-agent naming an instance   → explicit instance selection
- * 3. x-polytoken-session (valid)           → Polytoken adapter (native header)
- * 4. instance match rules                  → automatic instance selection
- * 5. x-opencode-session or x-session-affinity header → OpenCode adapter
- * 6. User-Agent starts with "opencode/"     → OpenCode adapter
- * 7. User-Agent starts with "factory-cli/"  → Droid adapter
- * 8. User-Agent starts with "Charm-Crush/"  → Crush adapter
- * 9. User-Agent starts with "Zed/"          → Zed adapter
- * 10. User-Agent starts with "pi/" or "pi ("  → Pi adapter (pi 0.87+ own UA)
- * 11. User-Agent starts with "claude-cli/"  → Claude Code adapter
- * 12. Polytoken UA ("Polytoken <v>" / "Polytoken/<v>") → Polytoken adapter
- * 13. litellm/* UA or x-litellm-* headers   → LiteLLM passthrough adapter
- * 14. Default                                → MERIDIAN_DEFAULT_AGENT env var, or OpenCode
+ * 1. x-meridian-agent header                         → explicit adapter override
+ * 2. x-meridian-agent naming an instance             → explicit instance selection
+ * 3. x-polytoken-conversation or x-polytoken-session → Polytoken adapter (valid native header)
+ * 4. instance match rules                            → automatic instance selection
+ * 5. x-opencode-session header                       → OpenCode adapter
+ * 6. User-Agent starts with "jcode/" + valid x-jcode-session → Jcode adapter
+ * 7. User-Agent starts with "opencode/"              → OpenCode adapter
+ * 8. User-Agent starts with "factory-cli/"           → Droid adapter
+ * 9. User-Agent starts with "Charm-Crush/"           → Crush adapter
+ * 10. User-Agent starts with "Zed/"                  → Zed adapter
+ * 11. Polytoken UA ("Polytoken <v>" / "Polytoken/<v>" / "Polytoken") → Polytoken adapter
+ * 12. User-Agent starts with "pi/" or "pi ("         → Pi adapter (pi 0.87+ own UA)
+ * 13. x-session-affinity header                      → OpenCode fallback
+ * 14. User-Agent starts with "claude-cli/"           → Claude Code adapter (or valid non-Claude MERIDIAN_DEFAULT_AGENT)
+ * 15. litellm/* UA or x-litellm-* headers            → LiteLLM passthrough adapter
+ * 16. Default                                        → MERIDIAN_DEFAULT_AGENT env var, or OpenCode
  */
 /**
  * Materialize an adapter INSTANCE (#476): the base adapter's behavior under
@@ -243,17 +245,6 @@ export function detectAdapter(c: Context): AgentAdapter {
     return polytokenAdapter
   }
 
-  // x-session-affinity is a generic session-stickiness header, NOT an OpenCode
-  // marker: Crush 0.87 sends it too (alongside x-session-id), and while it was
-  // checked ahead of the User-Agent chain that made every Crush request resolve
-  // to the OpenCode adapter — swapping in OpenCode's transforms, tool config and
-  // session semantics for a client that has its own. It stays as a fallback for
-  // OpenCode builds whose User-Agent isn't recognizable, but only after the
-  // clients that identify themselves unambiguously have had their say.
-  if (c.req.header("x-session-affinity")) {
-    return openCodeAdapter
-  }
-
   // Pi's own User-Agent (0.87+): `pi (<system>; <arch>)`, or `pi/<version>`
   // in older shapes. Pi stopped mimicking claude-cli/ in 0.87, so its
   // traffic no longer matches the claude-cli rule below and fell through to
@@ -265,9 +256,22 @@ export function detectAdapter(c: Context): AgentAdapter {
   // opus[1m] attempt and the plain opus fallback — surfacing to the user as
   // a misleading billing_error — while the identical request under the pi
   // adapter succeeds. Token-boundary match ("/" or whitespace+paren right
-  // after "pi") so "pixie/…" or "ping (…)" cannot match.
+  // after "pi") so "pixie/…" or "ping (…)" cannot match. Placed ahead of the
+  // generic x-session-affinity fallback below so Pi requests carrying an
+  // affinity header still route to the Pi adapter.
   if (/^pi(?:\/|\s*\()/.test(userAgent)) {
     return piAdapter
+  }
+
+  // x-session-affinity is a generic session-stickiness header, NOT an OpenCode
+  // marker: Crush 0.87 sends it too (alongside x-session-id), and while it was
+  // checked ahead of the User-Agent chain that made every Crush request resolve
+  // to the OpenCode adapter — swapping in OpenCode's transforms, tool config and
+  // session semantics for a client that has its own. It stays as a fallback for
+  // OpenCode builds whose User-Agent isn't recognizable, but only after the
+  // clients that identify themselves unambiguously have had their say.
+  if (c.req.header("x-session-affinity")) {
+    return openCodeAdapter
   }
 
   // Claude Code CLI — `claude-cli/<version>`. Pi (and downstream Pi-based

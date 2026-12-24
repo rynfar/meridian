@@ -129,6 +129,24 @@ describe("detectAdapter — Pi own-UA detection (0.87+)", () => {
     const adapter = detectAdapter(makeContext("pi (linux; x64)", { "x-meridian-agent": "opencode" }))
     expect(adapter).toBe(openCodeAdapter)
   })
+
+  it("does NOT let x-session-affinity override pi's own User-Agent", () => {
+    expect(detectAdapter(makeContext("pi (linux; x64)", { "x-session-affinity": "s1" })).name).toBe("pi")
+    expect(detectAdapter(makeContext("pi/0.87.1", { "x-session-affinity": "s1" })).name).toBe("pi")
+  })
+
+  it("explicit x-meridian-agent still wins over pi UA and x-session-affinity", () => {
+    const adapter = detectAdapter(makeContext("pi (linux; x64)", {
+      "x-meridian-agent": "opencode",
+      "x-session-affinity": "s1",
+    }))
+    expect(adapter).toBe(openCodeAdapter)
+  })
+
+  it("still falls back to opencode for unrecognized or lookalike UAs with x-session-affinity", () => {
+    expect(detectAdapter(makeContext("curl/8.0", { "x-session-affinity": "s1" })).name).toBe("opencode")
+    expect(detectAdapter(makeContext("pixie/1.0.0", { "x-session-affinity": "s1" })).name).toBe("opencode")
+  })
 })
 
 describe("detectAdapter — claude-cli + MERIDIAN_DEFAULT_AGENT tiebreaker", () => {
