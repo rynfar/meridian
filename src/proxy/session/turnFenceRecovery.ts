@@ -119,6 +119,7 @@ export type SafeFenceReasonTag =
   | "priority_assignment_still_published"
   | "priority_assignment_points_to_poisoned_mapping"
   | "priority_recovery_incomplete"
+  | "rollback_transcript_identity_unavailable"
 
 const SAFE_REASON_TAGS = new Set<string>([
   "unknown_error",
@@ -140,6 +141,7 @@ const SAFE_REASON_TAGS = new Set<string>([
   "priority_assignment_still_published",
   "priority_assignment_points_to_poisoned_mapping",
   "priority_recovery_incomplete",
+  "rollback_transcript_identity_unavailable",
 ])
 
 const CLASSIFIED_ERROR_PATTERN = /^([A-Za-z][A-Za-z0-9]*)(?:\(([A-Z0-9_]+)\))?$/
@@ -478,9 +480,13 @@ export function classifyPriorityCleanupState(
         if (
           rollbackMapping.generation === undefined
           || rollbackMapping.generation !== previous.mappingGeneration
-          || (expectation.previousRollbackClaudeSessionId !== undefined
-            && rollbackMapping.session.claudeSessionId !== expectation.previousRollbackClaudeSessionId)
         ) {
+          return { state: "still_blocked", detail: "expected_generation_mismatch" }
+        }
+        if (expectation.previousRollbackClaudeSessionId === undefined) {
+          return { state: "still_blocked", detail: "rollback_transcript_identity_unavailable" }
+        }
+        if (rollbackMapping.session.claudeSessionId !== expectation.previousRollbackClaudeSessionId) {
           return { state: "still_blocked", detail: "expected_generation_mismatch" }
         }
         assignmentState = "restored"

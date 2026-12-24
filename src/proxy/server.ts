@@ -2848,6 +2848,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (retirements.length === 0) return undefined
         return Promise.all(retirements).then(() => undefined)
       }
+      let capturedPriorityRollbackTranscript: {
+        readonly routeKey: string
+        readonly mappingKey: string
+        readonly mappingGeneration: string
+        readonly claudeSessionId: string
+      } | undefined
       // Only for a caller already running inside inDurableOrder.
       const evictSessionNow = async (
         targetSessionId: Parameters<typeof evictCachedSession>[0],
@@ -2869,6 +2875,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           && rollbackSnapshot.previousAssignment.mappingKey !== rollbackSnapshot.key
           ? rollbackSnapshot.previousAssignment.mappingKey
           : undefined
+        const rollbackClaudeSessionId =
+          rollbackSnapshot
+          && rollbackPublication
+          && rollbackMappingKey !== undefined
+          && capturedPriorityRollbackTranscript !== undefined
+          && capturedPriorityRollbackTranscript.routeKey === rollbackPublication.routeKey
+          && capturedPriorityRollbackTranscript.mappingKey === rollbackMappingKey
+          && capturedPriorityRollbackTranscript.mappingGeneration === rollbackSnapshot.previousAssignment?.mappingGeneration
+            ? capturedPriorityRollbackTranscript.claudeSessionId
+            : undefined
         const priorityExpectation: PriorityCleanupExpectation | undefined = rollbackSnapshot && rollbackPublication
           ? {
             key: rollbackSnapshot.key,
@@ -2881,6 +2897,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             publishedTurnIssuedAt: rollbackPublication.lastHumanTurnIssuedAt,
             previousMapping: rollbackSnapshot.previousMapping,
             previousAssignment: rollbackSnapshot.previousAssignment,
+            ...(rollbackClaudeSessionId !== undefined
+              ? { previousRollbackClaudeSessionId: rollbackClaudeSessionId }
+              : {}),
             expectedRestoredRollbackMarker: null,
           }
           : undefined
@@ -3130,13 +3149,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const priorityPub = options.priorityPublication
         const preRollback = priorityPub?.rollback
         const preAssignmentGen = priorityPub?.expectedAssignmentGeneration
-        const prePriorityState = priorityPub && cleanupKey
+        let prePriorityState = priorityPub && cleanupKey
           ? lookupPriorityRecoveryState(
             priorityPub.routeKey,
             cleanupKey,
             preRollback?.previousAssignment?.mappingKey,
           )
           : undefined
+        if (
+          priorityPub
+          && cleanupKey
+          && prePriorityState?.status === "ok"
+          && prePriorityState.rollbackMapping === undefined
+          && prePriorityState.assignment.status === "found"
+          && prePriorityState.assignment.assignment.mappingKey !== cleanupKey
+        ) {
+          prePriorityState = lookupPriorityRecoveryState(
+            priorityPub.routeKey,
+            cleanupKey,
+            prePriorityState.assignment.assignment.mappingKey,
+          )
+        }
         const preSnapshotValid = prePriorityState?.status === "ok"
           && prePriorityState.mapping.status !== "error"
           && prePriorityState.assignment.status !== "error"
@@ -3160,15 +3193,45 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : prePriorityState?.status === "ok"
             ? prePriorityState.rollbackMarker
             : null
-        const preRollbackClaudeSessionId = prePriorityState?.status === "ok"
-          && prePriorityState.rollbackMapping?.status === "found"
-          ? prePriorityState.rollbackMapping.session.claudeSessionId
-          : undefined
         const rollbackMappingKey = preAssignment && preAssignment.mappingKey !== cleanupKey
           ? preAssignment.mappingKey
           : undefined
+        const preRollbackClaudeSessionId = prePriorityState?.status === "ok"
+          && rollbackMappingKey !== undefined
+          && prePriorityState.rollbackMapping?.status === "found"
+          && prePriorityState.rollbackMapping.generation !== undefined
+          && prePriorityState.rollbackMapping.generation === preAssignment?.mappingGeneration
+          ? prePriorityState.rollbackMapping.session.claudeSessionId
+          : undefined
+        const capturedRollbackClaudeSessionId =
+          priorityPub
+          && rollbackMappingKey !== undefined
+          && capturedPriorityRollbackTranscript !== undefined
+          && capturedPriorityRollbackTranscript.routeKey === priorityPub.routeKey
+          && capturedPriorityRollbackTranscript.mappingKey === rollbackMappingKey
+          && capturedPriorityRollbackTranscript.mappingGeneration === preAssignment?.mappingGeneration
+            ? capturedPriorityRollbackTranscript.claudeSessionId
+            : undefined
+        const effectivePreRollbackClaudeSessionId =
+          capturedRollbackClaudeSessionId ?? preRollbackClaudeSessionId
         try {
-          return await publishTranscript(locator, callback, publicationOptions)
+          const published = await publishTranscript(locator, callback, publicationOptions)
+          if (
+            published
+            && priorityPub
+            && rollbackMappingKey !== undefined
+            && effectivePreRollbackClaudeSessionId !== undefined
+            && preAssignment?.mappingGeneration !== undefined
+            && capturedPriorityRollbackTranscript === undefined
+          ) {
+            capturedPriorityRollbackTranscript = {
+              routeKey: priorityPub.routeKey,
+              mappingKey: rollbackMappingKey,
+              mappingGeneration: preAssignment.mappingGeneration,
+              claudeSessionId: effectivePreRollbackClaudeSessionId,
+            }
+          }
+          return published
         } catch (error) {
           if (error instanceof BookkeepingCommitUncertainError) {
             const uncertainDetail = formatFenceErrorDetail("publication_commit_uncertain", error)
@@ -3194,8 +3257,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   publishedTurnIssuedAt: priorityPub.lastHumanTurnIssuedAt,
                   previousMapping: preMapping,
                   previousAssignment: preAssignment,
-                  ...(preRollbackClaudeSessionId !== undefined
-                    ? { previousRollbackClaudeSessionId: preRollbackClaudeSessionId }
+                  ...(effectivePreRollbackClaudeSessionId !== undefined
+                    ? { previousRollbackClaudeSessionId: effectivePreRollbackClaudeSessionId }
                     : {}),
                   expectedRestoredRollbackMarker: preRollbackMarker,
                 }

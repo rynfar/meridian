@@ -118,6 +118,7 @@ describe("turnFenceRecovery helpers", () => {
     expect(classifyFenceError(`raw string ${SECRET_TOKEN} ${SECRET_PROMPT}`)).toBe("unknown_error")
 
     expect(sanitizeFenceDetail("expected_generation_mismatch")).toBe("expected_generation_mismatch")
+    expect(sanitizeFenceDetail("rollback_transcript_identity_unavailable")).toBe("rollback_transcript_identity_unavailable")
     expect(sanitizeFenceDetail("store_lookup_failed:Error(EACCES)")).toBe("store_lookup_failed:Error(EACCES)")
     expect(sanitizeFenceDetail("BookkeepingCommitUncertainError(SQLITE_BUSY)")).toBe("BookkeepingCommitUncertainError(SQLITE_BUSY)")
     expect(sanitizeFenceDetail(`   ${SECRET_TOKEN}\n${SECRET_PROMPT}  `)).toBe("unknown_error")
@@ -239,6 +240,7 @@ describe("turnFenceRecovery helpers", () => {
       publishedTurnIssuedAt: 100,
       previousMapping: null,
       previousAssignment,
+      previousRollbackClaudeSessionId: "sdk-spare",
       expectedRestoredRollbackMarker: null,
     }
     const cleanBase: Extract<PriorityRecoveryStateLookupResult, { status: "ok" }> = {
@@ -572,6 +574,15 @@ describe("turnFenceRecovery helpers", () => {
     }, expectation)).toEqual({
       state: "still_blocked",
       detail: "expected_generation_mismatch",
+    })
+
+    // Missing expected rollback transcript ID -> MUST fail closed even when generation matches.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-spare"), generation: "old-spare-gen" },
+    }, { ...expectation, previousRollbackClaudeSessionId: undefined })).toEqual({
+      state: "still_blocked",
+      detail: "rollback_transcript_identity_unavailable",
     })
 
     // Present rollback mapping matching both generation and expected transcript -> safe to release.
