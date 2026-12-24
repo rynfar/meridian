@@ -7573,7 +7573,10 @@ PTY (`scripts/e2e-claude-code-captions-interactive-driver.py`, Python 3 only)
 with two subagents kept busy for two minutes. A recording relay ties each proxy
 log line to its agent id. Pass: at least one caption is handled as an auxiliary
 request and the next request of each captioned subagent resumes
-(`lineage=continuation`). `--expect-baseline` requires no isolated caption and a
+(`lineage=continuation`). Claude Code 2.1.346-2.1.357 first asks for the caption
+from short notes (`tools=0 msgCount=1`); after a notes request without a usable
+reply it sends the whole conversation, as earlier versions always did. Both are
+auxiliary requests. `--expect-baseline` requires no isolated caption and a
 `modified-history` divergence. Both builds also show early divergences in the
 interactive flow (a tool-less streamed request at startup, each subagent's first
 request repeated); those are outside this gate.

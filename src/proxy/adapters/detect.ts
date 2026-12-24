@@ -119,19 +119,22 @@ function isLiteLLMRequest(c: Context): boolean {
  * Detect which agent adapter to use based on request headers.
  *
  * Detection rules (evaluated in order):
- * 1. x-meridian-agent header               → explicit adapter override
- * 2. x-meridian-agent naming an instance   → explicit instance selection
- * 3. x-polytoken-session (valid)           → Polytoken adapter (native header)
- * 4. instance match rules                  → automatic instance selection
- * 5. x-opencode-session or x-session-affinity header → OpenCode adapter
- * 6. User-Agent starts with "opencode/"     → OpenCode adapter
- * 7. User-Agent starts with "factory-cli/"  → Droid adapter
- * 8. User-Agent starts with "Charm-Crush/"  → Crush adapter
- * 9. User-Agent starts with "Zed/"          → Zed adapter
- * 10. User-Agent starts with "claude-cli/"  → Claude Code adapter
- * 11. Polytoken UA ("Polytoken <v>" / "Polytoken/<v>") → Polytoken adapter
- * 12. litellm/* UA or x-litellm-* headers   → LiteLLM passthrough adapter
- * 13. Default                                → MERIDIAN_DEFAULT_AGENT env var, or OpenCode
+ * 1. x-meridian-agent header                         → explicit adapter override
+ * 2. x-meridian-agent naming an instance             → explicit instance selection
+ * 3. x-polytoken-conversation or x-polytoken-session → Polytoken adapter (valid native header)
+ * 4. instance match rules                            → automatic instance selection
+ * 5. x-opencode-session header                       → OpenCode adapter
+ * 6. User-Agent starts with "jcode/" + valid x-jcode-session → Jcode adapter
+ * 7. User-Agent starts with "opencode/"              → OpenCode adapter
+ * 8. User-Agent starts with "factory-cli/"           → Droid adapter
+ * 9. User-Agent starts with "Charm-Crush/"           → Crush adapter
+ * 10. User-Agent starts with "Zed/"                  → Zed adapter
+ * 11. Polytoken UA ("Polytoken <v>" / "Polytoken/<v>" / "Polytoken") → Polytoken adapter
+ * 12. User-Agent starts with "pi/" or "pi ("         → Pi adapter (pi 0.87+ own UA)
+ * 13. x-session-affinity header                      → OpenCode fallback
+ * 14. User-Agent starts with "claude-cli/"           → Claude Code adapter (or valid non-Claude MERIDIAN_DEFAULT_AGENT)
+ * 15. litellm/* UA or x-litellm-* headers            → LiteLLM passthrough adapter
+ * 16. Default                                        → MERIDIAN_DEFAULT_AGENT env var, or OpenCode
  */
 /**
  * Materialize an adapter INSTANCE (#476): the base adapter's behavior under
@@ -240,6 +243,12 @@ export function detectAdapter(c: Context): AgentAdapter {
   // were all handled above.
   if (/^Polytoken(?:[\s/]|$)/.test(userAgent)) {
     return polytokenAdapter
+  }
+
+  // Pi 0.87+ own User-Agent (`pi (<system>; <arch>)` / `pi/<version>`).
+  // Precedes the generic x-session-affinity fallback; rationale in SPEC.md.
+  if (/^pi(?:\/|\s*\()/.test(userAgent)) {
+    return piAdapter
   }
 
   // x-session-affinity is a generic session-stickiness header, NOT an OpenCode

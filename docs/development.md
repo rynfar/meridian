@@ -56,9 +56,9 @@ Detection is ordered; the first matching signal wins. See [`detect.ts`](../src/p
 | 3 | Adapter instance match rules | Matching instance |
 | 4 | `x-opencode-session` | OpenCode |
 | 5 | `jcode/` User-Agent plus valid `x-jcode-session` | Jcode |
-| 6 | `opencode/`, `factory-cli/`, `Charm-Crush/`, or Polytoken User-Agent | Corresponding adapter |
+| 6 | `opencode/`, `factory-cli/`, `Charm-Crush/`, `Zed/`, Polytoken, or `pi/` / `pi (` (Pi 0.87+) User-Agent | Corresponding adapter |
 | 7 | `x-session-affinity` | OpenCode fallback |
-| 8 | `claude-cli/` | Claude Code, unless a valid non-Claude `MERIDIAN_DEFAULT_AGENT` resolves this ambiguous User-Agent |
+| 8 | `claude-cli/` | Claude Code, unless a valid non-Claude `MERIDIAN_DEFAULT_AGENT` resolves this ambiguous User-Agent (also sent by older Pi and forks) |
 | 9 | `litellm/` or `x-litellm-*` | Passthrough |
 | 10 | No match | Valid `MERIDIAN_DEFAULT_AGENT`, otherwise OpenCode |
 
