@@ -282,6 +282,11 @@ import { createFileChangeHook, extractFileChangesFromMessages, formatFileChangeS
 import { SessionDeletionCleanupOwner } from "./session/deletionCleanup"
 import { detectTokenAnomalies, formatAnomalyAlerts, type TokenSnapshot } from "./tokenHealth"
 import { computeCacheHitRate, formatUsageSummary } from "./tokenUsage"
+import {
+  NET_USAGE_CALIBRATION_SOURCE, NET_USAGE_PROBE_PROMPT, createNetUsageCalibrator, overheadForModel, parseNetUsageSetting,
+  subtractOverhead,
+  type NetUsageCounters,
+} from "./netUsage"
 import { sanitizeTextContent } from "./sanitize"
 import {
   computeLineageHash,
@@ -1712,6 +1717,42 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   let pluginTransforms: ReturnType<typeof getActiveTransforms> = []
 
   const app = new Hono()
+
+  // MERIDIAN_NET_USAGE=auto: one small request per request shape measures the
+  // prompt Meridian and the SDK add, through the public route so it takes the
+  // same adapter, profile and admission path as the traffic it stands for.
+  const netUsageCalibrator = createNetUsageCalibrator<Record<string, string>>({
+    measure: async (target, authHeaders) => {
+      const res = await app.fetch(new Request("http://internal/v1/messages", {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "content-type": "application/json",
+          "x-meridian-agent": target.adapter,
+          "x-meridian-source": NET_USAGE_CALIBRATION_SOURCE,
+          ...(target.profileId !== "default" ? { "x-meridian-profile": target.profileId } : {}),
+        },
+        body: JSON.stringify({
+          model: target.requestModel,
+          max_tokens: 16,
+          stream: false,
+          messages: [{ role: "user", content: NET_USAGE_PROBE_PROMPT }],
+        }),
+      }))
+      if (!res.ok) {
+        await res.body?.cancel()
+        throw new Error(`calibration request failed with status ${res.status}`)
+      }
+      return (await res.json() as { usage?: NetUsageCounters }).usage
+    },
+    onMeasured: (target, overhead) => {
+      claudeLog("net_usage.calibrated", { profile: target.profileId, adapter: target.adapter, model: target.requestModel, overhead })
+      plog(`[PROXY] net usage: ${target.adapter}/${target.requestModel}${target.profileId !== "default" ? ` profile=${target.profileId}` : ""} overhead=${overhead} tokens`)
+    },
+    onFailed: (target, error) => {
+      claudeLog("net_usage.calibration_failed", { profile: target.profileId, adapter: target.adapter, model: target.requestModel, error })
+    },
+  })
 
   app.use("*", cors())
 
@@ -4049,6 +4090,33 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : pipelineCtx.passthrough !== undefined
               ? pipelineCtx.passthrough
               : envBool("PASSTHROUGH")
+        // MERIDIAN_NET_USAGE: tokens left out of the usage the client is told
+        // (see netUsage.ts). Zero when off, for a calibration request itself,
+        // and while an `auto` measurement of this request shape is pending.
+        const netUsageSetting = requestSource === NET_USAGE_CALIBRATION_SOURCE
+          ? { mode: "off" as const }
+          : parseNetUsageSetting(env("NET_USAGE"))
+        const netUsageOverhead = netUsageSetting.mode === "fixed"
+          ? netUsageSetting.tokens
+          : netUsageSetting.mode === "models"
+            ? overheadForModel(netUsageSetting.byModel, requestedModel, model)
+          : netUsageSetting.mode === "auto"
+            ? netUsageCalibrator.overheadFor({
+                profileId: profile.id,
+                adapter: adapter.name,
+                requestModel: requestedModel,
+                shape: JSON.stringify([
+                  model, passthrough, sdkFeatures.codeSystemPrompt, sdkFeatures.clientSystemPrompt,
+                  sdkFeatures.claudeMd, sdkFeatures.memory, sdkFeatures.sharedMemory,
+                ]),
+              }, Object.fromEntries(
+                (["x-api-key", "authorization"] as const)
+                  .map(name => [name, c.req.header(name)] as const)
+                  .filter((entry): entry is readonly [typeof entry[0], string] => entry[1] !== undefined),
+              )) ?? 0
+            : 0
+        const netUsage = <T extends NetUsageCounters>(usage: T, known?: NetUsageCounters): T =>
+          subtractOverhead(usage, netUsageOverhead, known)
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
@@ -6886,12 +6954,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             stop_reason: stopReason,
             // Forward the usage accumulated from SDK assistant messages so
             // clients calling `messages.create()` can track cost and rate limits.
-            usage: {
+            usage: netUsage({
               input_tokens: lastUsage?.input_tokens ?? 0,
               output_tokens: lastUsage?.output_tokens ?? 0,
               cache_read_input_tokens: lastUsage?.cache_read_input_tokens,
               cache_creation_input_tokens: lastUsage?.cache_creation_input_tokens,
-            },
+            }),
           }), {
             headers: {
               "Content-Type": "application/json",
@@ -7281,7 +7349,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   type: "message_start",
                   message: {
                     id: first.id, type: "message", role: "assistant", model: first.model ?? model,
-                    content: [], stop_reason: null, stop_sequence: null, usage: first.usage ?? lastUsage ?? {},
+                    content: [], stop_reason: null, stop_sequence: null, usage: netUsage(first.usage ?? lastUsage ?? {}),
                   },
                 })}\n\n`
               ), "unstreamed_message_start")) {
@@ -8085,7 +8153,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Strip SDK-only fields (context_management on message_delta) that stock
                     // Anthropic clients crash on — the real API never returns them (#525).
                     stripNonStandardStreamFields(event)
-                    const payload = encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify(event)}\n\n`)
+                    // lastUsage keeps the upstream numbers; only the copy sent
+                    // to the client is net (MERIDIAN_NET_USAGE).
+                    let clientEvent: unknown = event
+                    if (netUsageOverhead > 0) {
+                      if (eventType === "message_start") {
+                        const start = event as unknown as { message?: { usage?: NetUsageCounters } }
+                        if (start.message?.usage) {
+                          clientEvent = { ...start, message: { ...start.message, usage: netUsage(start.message.usage) } }
+                        }
+                      } else if (eventType === "message_delta") {
+                        const delta = event as unknown as { usage?: NetUsageCounters }
+                        if (delta.usage) clientEvent = { ...delta, usage: netUsage(delta.usage, lastUsage) }
+                      }
+                    }
+                    const payload = encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify(clientEvent)}\n\n`)
                     if (eventType === "message_delta") {
                       // Withheld, not dropped — see sendTerminalDelta. Every
                       // path that ends the turn flushes it, so the client still
@@ -8257,7 +8339,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           model: body.model,
                           stop_reason: null,
                           stop_sequence: null,
-                          usage: { input_tokens: lastUsage?.input_tokens ?? 0, output_tokens: 0 },
+                          usage: netUsage({ input_tokens: lastUsage?.input_tokens ?? 0, output_tokens: 0 }, lastUsage),
                         },
                       })}\n\n`,
                     ),
@@ -8910,7 +8992,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       type: "message_start",
                       message: {
                         id: `msg_${Date.now()}`, type: "message", role: "assistant", model,
-                        content: [], stop_reason: null, stop_sequence: null, usage: lastUsage ?? {},
+                        content: [], stop_reason: null, stop_sequence: null, usage: netUsage(lastUsage ?? {}),
                       },
                     })}\n\n`
                   ), "compaction_only_message_start")) {
