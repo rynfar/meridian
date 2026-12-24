@@ -26,7 +26,7 @@ function isValidMonthCostSummary(d){
   if(typeof d.truncated!=='boolean')return false;
   var ce=d.costEstimate;
   if(!isPlainObject(ce))return false;
-  if(typeof ce.totalUsd!=='number'||!Number.isFinite(ce.totalUsd))return false;
+  if(typeof ce.totalUsd!=='number'||!Number.isFinite(ce.totalUsd)||ce.totalUsd<0)return false;
   if(typeof ce.unpricedRequestCount!=='number'||!Number.isFinite(ce.unpricedRequestCount)||ce.unpricedRequestCount<0)return false;
   if(!isPlainObject(ce.byModel))return false;
   if(!isPlainObject(ce.byProfile))return false;
@@ -35,7 +35,7 @@ function isValidMonthCostSummary(d){
     var v=ce.byProfile[keys[i]];
     if(!isPlainObject(v))return false;
     if(typeof v.requests!=='number'||!Number.isFinite(v.requests)||v.requests<0)return false;
-    if(typeof v.estimatedUsd!=='number'||!Number.isFinite(v.estimatedUsd))return false;
+    if(typeof v.estimatedUsd!=='number'||!Number.isFinite(v.estimatedUsd)||v.estimatedUsd<0)return false;
   }
   return true;
 }

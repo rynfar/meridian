@@ -150,6 +150,17 @@ describe("isValidMonthCostSummary", () => {
       },
     }
     expect(isValidMonthCostSummary(empty)).toBe(true)
+    const zeroProfile = {
+      ...validSummary(),
+      costEstimate: {
+        ...validSummary().costEstimate,
+        totalUsd: 0,
+        byProfile: {
+          work: { requests: 1, estimatedUsd: 0 },
+        },
+      },
+    }
+    expect(isValidMonthCostSummary(zeroProfile)).toBe(true)
   })
 
   it("rejects non-objects, arrays, missing fields, non-finite numbers, and malformed byProfile entries", () => {
@@ -169,6 +180,7 @@ describe("isValidMonthCostSummary", () => {
       { ...validSummary(), costEstimate: [] },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, totalUsd: Number.NaN } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, totalUsd: Number.POSITIVE_INFINITY } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, totalUsd: -0.01 } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, unpricedRequestCount: -1 } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, unpricedRequestCount: Number.NaN } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byModel: undefined } },
@@ -179,6 +191,7 @@ describe("isValidMonthCostSummary", () => {
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: null } } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: [] } } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: -1, estimatedUsd: 0 } } } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: 1, estimatedUsd: -1 } } } },
       { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: 1, estimatedUsd: Number.POSITIVE_INFINITY } } } },
     ]
     for (const c of cases) {
@@ -408,6 +421,8 @@ describe("landing page month cost fetch and render lifecycle", () => {
       ["string requests", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: { requests: "1", estimatedUsd: 1 } } } }],
       ["null profile entry", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: null } } }],
       ["negative requests", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: { requests: -1, estimatedUsd: 0 } } } }],
+      ["negative totalUsd", { ...validPayload, costEstimate: { ...validPayload.costEstimate, totalUsd: -0.01 } }],
+      ["negative estimatedUsd", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: { requests: 1, estimatedUsd: -1 } } } }],
     ]
 
     for (const [, bad] of invalidPayloads) {
