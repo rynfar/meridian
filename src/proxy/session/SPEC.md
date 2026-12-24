@@ -271,6 +271,24 @@ reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
 
+## Turn fences after durable cleanup failures
+
+When cleanup cannot prove the next turn may use the durable mapping, the
+proxy keeps both leases, rejects queued and new in-process turns for that
+session with the existing overloaded response, and logs the failed operation.
+The fence applies to that session. Other processes still honor the live
+cross-process lease.
+
+A failed keyed invalidation can retry with backoff using the exact mapping
+generation while both leases are held. This retry covers only ordinary
+mapping invalidation without a published fork to retire. It uses the owning
+proxy's store and a shutdown-bound admission signal. An invalidation that
+succeeds or finds the mapping already absent releases the fence. A generation
+mismatch, uncertain commit, missing key or generation, or priority rollback
+failure leaves the fence in place. A different mapping can still point to
+the transcript the failed turn may have advanced, so its generation alone
+cannot establish that the conversation is safe to resume.
+
 ## Abandoned lifecycle and store locks
 
 The same failure wedges the session-lifecycle lock (`session-gc.json.lock`,

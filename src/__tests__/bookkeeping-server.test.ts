@@ -147,6 +147,17 @@ it.each(["before", "after", "busy"] as const)("streaming publication COMMIT %s r
     expect(observer.reader.get("SELECT count(*) AS n FROM mapping_pins")?.n).toBe(1)
     expect(observer.reader.get("SELECT state FROM resources")?.state).toBe("live")
   }
+  if (failure !== "busy") {
+    const key = `sql-client:${root}`
+    const blocked = await proxy!.app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "content-type": "application/json", "x-opencode-session": key },
+      body: JSON.stringify({ model: "haiku", stream: true, messages: opening }),
+      signal: AbortSignal.timeout(450),
+    }))
+    expect(blocked.status).toBe(503)
+    expect(await blocked.text()).toContain("Session turn fenced after mandatory durable cleanup failed")
+    expect(queries).toBe(1)
+  }
 })
 
 // Upstream defers a terminal lock error by invalidating the mapping instead.
