@@ -211,6 +211,20 @@ describe("Telemetry routes", () => {
     expect(body.totalRequests).toBe(1) // only the recent one
   })
 
+  it("GET /telemetry/summary over 30 days includes traffic older than a day", async () => {
+    telemetryStore.record(makeMetric({ timestamp: Date.now() - 2 * 24 * 60 * 60 * 1000, profileId: "acct" }))
+    telemetryStore.record(makeMetric({ timestamp: Date.now(), profileId: "acct" }))
+
+    const day = await (await app.fetch(new Request("http://localhost/telemetry/summary?window=86400000"))).json() as {
+      costEstimate: { byProfile: Record<string, { requests: number }> }
+    }
+    const month = await (await app.fetch(new Request("http://localhost/telemetry/summary?window=2592000000"))).json() as {
+      costEstimate: { byProfile: Record<string, { requests: number }> }
+    }
+    expect(day.costEstimate.byProfile.acct!.requests).toBe(1)
+    expect(month.costEstimate.byProfile.acct!.requests).toBe(2)
+  })
+
   it("caps limit at 500", async () => {
     const res = await app.fetch(new Request("http://localhost/telemetry/requests?limit=9999"))
     expect(res.status).toBe(200)

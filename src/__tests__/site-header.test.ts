@@ -216,6 +216,16 @@ describe("landing page layout", () => {
     expect(landingHtml).toContain("envelopeViolationCount>0")
   })
 
+  test("account cards show last-30-day estimated cost, and the strip stays 24h", () => {
+    expect(landingHtml).toContain("/telemetry/summary?window=86400000")
+    expect(landingHtml).toContain("/telemetry/summary?window='+MONTH_MS")
+    expect(landingHtml).toContain("var MONTH_MS=30*86400000")
+    expect(landingHtml).toContain("est. API value · '+costWindowLabel()")
+    expect(landingHtml).toContain("Last 24 Hours")
+    expect(landingHtml).not.toContain("est. API value · 24h")
+    expect(landingHtml).toContain("/telemetry/retention")
+  })
+
   test("spent accounts recede and unusable ones are flagged instead", () => {
     // The page carries a copy of the classifier's arithmetic, so its
     // thresholds are interpolated from the tested module rather than retyped.

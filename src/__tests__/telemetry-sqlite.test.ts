@@ -460,6 +460,17 @@ describe("SqliteTelemetryStore — memory-store parity for newer fields", () => 
     expect(without.envelopeViolations).toBeUndefined()
   })
 
+  it("summarize over 30 days includes traffic older than 24 hours", () => {
+    const { telemetry: telemetryStore, close } = createSqliteStores(join(tmpDir, "month.db"), 30)
+    const now = Date.now()
+    telemetryStore.record(makeMetric({ timestamp: now - 2 * 24 * 60 * 60 * 1000, profileId: "acct", inputTokens: 1_000 }))
+    telemetryStore.record(makeMetric({ timestamp: now - 1000, profileId: "acct", inputTokens: 1_000 }))
+
+    expect(telemetryStore.summarize(24 * 60 * 60 * 1000).costEstimate.byProfile["acct"]!.requests).toBe(1)
+    expect(telemetryStore.summarize(30 * 24 * 60 * 60 * 1000).costEstimate.byProfile["acct"]!.requests).toBe(2)
+    close()
+  })
+
   it("summarize surfaces byProfile and envelopeViolationCount from persisted data", () => {
     const { telemetry: telemetryStore } = createSqliteStores(join(tmpDir, "t2.db"), 7)
     telemetryStore.record(makeMetric({ requestModel: "claude-opus-4-8", profileId: "personal", inputTokens: 1_000_000 }))

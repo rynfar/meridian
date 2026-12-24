@@ -47,6 +47,16 @@ Record what Meridian did and show it to the operator:
 ## Decisions
 
 - **Persistent metrics and diagnostic logs prefer a rollback journal** (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Startup converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch leaves the database in its existing mode so an older connection can keep it open through an upgrade; a later uncontended open completes the conversion. Other mode-switch failures follow the existing startup fallback to memory.
+- **Home-page account cards show the last 30 days of estimated cost.** Each
+  card's dollar figure and request count come from `/telemetry/summary` over
+  30 days, not the 24-hour traffic strip below. The figure is still an API
+  list-price estimate. The card labels the window `30d`, or `30d · partial`
+  when the store holds less than 30 days (short retention, a young database,
+  or an in-memory ring). Past usage for ids that are not configured accounts
+  uses the same window. Default SQLite retention is 30 days so a persisted
+  store can fill that window; a shorter explicit retention still wins.
+  `/telemetry/summary` reads up to 250,000 SQLite rows so a busy month is
+  not cut at the previous 100,000-row bound.
 - **`/` and `/profiles` update in place.** Their polls patch `#content` from
   the fresh markup (`domPatch.ts`) instead of replacing it: nodes are matched
   by `data-key`/`id` (cards by profile id) or by position among unkeyed
@@ -157,7 +167,8 @@ Record what Meridian did and show it to the operator:
   `unpricedRequests` labels a partial figure (an empty bucket costs `0`).
   Ranges over 31 days or 1,000 buckets are refused, which bounds the response;
   the read goes through `getRecent` with an exclusive `until`, so rows after
-  `end` do not spend the 100,000-row bound (summary's SQLite bound).
+  `end` do not spend the 100,000-row bound (timeseries' own SQLite bound;
+  `/telemetry/summary` reads up to 250,000 rows).
   `truncated` is set when that bound is hit, when a full memory ring's oldest
   row is newer than `start`, or when `start` reaches past SQLite retention and
   the oldest held row is newer than it. A ring that is not full has dropped

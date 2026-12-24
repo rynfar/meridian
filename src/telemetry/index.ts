@@ -47,7 +47,7 @@ export function resolveTelemetryConfig(): ResolvedTelemetryConfig {
     // here that names a filesystem location, and a browser form that writes it
     // would let the page choose where the proxy creates files.
     dbPath: env("TELEMETRY_DB") ?? getDefaultDbPath(),
-    retentionDays: envInt("TELEMETRY_RETENTION_DAYS", getSetting("telemetryRetentionDays") ?? 7),
+    retentionDays: envInt("TELEMETRY_RETENTION_DAYS", getSetting("telemetryRetentionDays") ?? 30),
     telemetrySize: resolveTelemetryCapacity(),
     diagnosticLogSize: resolveDiagnosticLogCapacity(),
   }

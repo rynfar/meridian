@@ -8,7 +8,7 @@ Meridian records request metrics, diagnostic events, and token/cache anomalies. 
 
 | Surface | What it shows |
 |---------|---------------|
-| `/` | Account usage, active profile, and recent aggregate metrics |
+| `/` | Account usage, last-30-day estimated cost per account, active profile, and recent aggregate metrics |
 | `/profiles` | Profile authentication and usage |
 | `/telemetry` | Requests, timings, token/cache metrics, diagnostic logs, and envelope audits |
 | `/health` | Health, authentication, build provenance, and available renewal information |
@@ -202,7 +202,7 @@ By default, request metrics and diagnostic logs live in bounded memory stores an
 MERIDIAN_TELEMETRY_PERSIST=1 meridian
 ```
 
-The default database is `~/.config/meridian/telemetry.db`, with seven-day retention. Override these with `MERIDIAN_TELEMETRY_DB` and `MERIDIAN_TELEMETRY_RETENTION_DAYS`. Check startup output: initialization failure falls back to memory. Containers must persist the database directory to retain history across recreation.
+The default database is `~/.config/meridian/telemetry.db`, with 30-day retention. Override these with `MERIDIAN_TELEMETRY_DB` and `MERIDIAN_TELEMETRY_RETENTION_DAYS`. Check startup output: initialization failure falls back to memory. Containers must persist the database directory to retain history across recreation. The home page labels a 30-day account total as partial when the store holds less than 30 days.
 
 ## Prometheus Scope
 

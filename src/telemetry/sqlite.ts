@@ -303,7 +303,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
 
   summarize(windowMs: number = 60 * 60 * 1000): TelemetrySummary {
     const since = Date.now() - windowMs
-    const metrics = this.getRecent({ limit: 100_000, since })
+    const metrics = this.getRecent({ limit: 250_000, since })
     return computeSummary(metrics, windowMs, getPricingOverrides())
   }
 
