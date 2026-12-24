@@ -17,6 +17,37 @@ export interface MonthCostWindowStatus {
 
 export const monthCostLabelJs = `
 var MONTH_WINDOW_MS=${MONTH_WINDOW_MS};
+function isPlainObject(v){
+  return !!v&&typeof v==='object'&&!Array.isArray(v);
+}
+function isValidMonthCostSummary(d){
+  if(!isPlainObject(d))return false;
+  if(typeof d.windowMs!=='number'||!Number.isFinite(d.windowMs)||d.windowMs<=0)return false;
+  if(typeof d.truncated!=='boolean')return false;
+  var ce=d.costEstimate;
+  if(!isPlainObject(ce))return false;
+  if(typeof ce.totalUsd!=='number'||!Number.isFinite(ce.totalUsd))return false;
+  if(typeof ce.unpricedRequestCount!=='number'||!Number.isFinite(ce.unpricedRequestCount)||ce.unpricedRequestCount<0)return false;
+  if(!isPlainObject(ce.byModel))return false;
+  if(!isPlainObject(ce.byProfile))return false;
+  var keys=Object.keys(ce.byProfile);
+  for(var i=0;i<keys.length;i++){
+    var v=ce.byProfile[keys[i]];
+    if(!isPlainObject(v))return false;
+    if(typeof v.requests!=='number'||!Number.isFinite(v.requests)||v.requests<0)return false;
+    if(typeof v.estimatedUsd!=='number'||!Number.isFinite(v.estimatedUsd))return false;
+  }
+  return true;
+}
+function isValidRetention(d){
+  if(!isPlainObject(d))return false;
+  if(d.kind!=='sqlite'&&d.kind!=='memory')return false;
+  if(typeof d.held!=='number'||!Number.isFinite(d.held)||d.held<0)return false;
+  if(d.oldestTimestamp!==null&&(typeof d.oldestTimestamp!=='number'||!Number.isFinite(d.oldestTimestamp)))return false;
+  if(d.retentionDays!==undefined&&(typeof d.retentionDays!=='number'||!Number.isFinite(d.retentionDays)||d.retentionDays<=0))return false;
+  if(d.asOf!==undefined&&(typeof d.asOf!=='number'||!Number.isFinite(d.asOf)))return false;
+  return true;
+}
 function describeMonthCostWindow(retention,monthSummary,nowMs,loadFailed){
   if(!monthSummary){
     return {available:false,partial:true,stale:false,label:'30d cost unavailable'};
@@ -36,19 +67,31 @@ function describeMonthCostWindow(retention,monthSummary,nowMs,loadFailed){
 }
 `
 
-const evaluatedDescribe = new Function(
-  monthCostLabelJs + "\nreturn describeMonthCostWindow;",
-)() as (
-  retention: {
-    kind?: string
-    retentionDays?: number | null
-    oldestTimestamp?: number | null
-    asOf?: number | null
-  } | null | undefined,
-  monthSummary: { truncated?: boolean | null } | null | undefined,
-  nowMs: number,
-  loadFailed: boolean,
-) => MonthCostWindowStatus
+const evaluatedHelpers = new Function(
+  monthCostLabelJs + "\nreturn { describeMonthCostWindow, isValidMonthCostSummary, isValidRetention };",
+)() as {
+  describeMonthCostWindow: (
+    retention: {
+      kind?: string
+      retentionDays?: number | null
+      oldestTimestamp?: number | null
+      asOf?: number | null
+    } | null | undefined,
+    monthSummary: { truncated?: boolean | null } | null | undefined,
+    nowMs: number,
+    loadFailed: boolean,
+  ) => MonthCostWindowStatus
+  isValidMonthCostSummary: (data: unknown) => boolean
+  isValidRetention: (data: unknown) => boolean
+}
+
+export function isValidMonthCostSummary(data: unknown): boolean {
+  return evaluatedHelpers.isValidMonthCostSummary(data)
+}
+
+export function isValidRetention(data: unknown): boolean {
+  return evaluatedHelpers.isValidRetention(data)
+}
 
 export function describeMonthCostWindow(
   retention: {
@@ -61,5 +104,5 @@ export function describeMonthCostWindow(
   nowMs: number,
   loadFailed: boolean = false,
 ): MonthCostWindowStatus {
-  return evaluatedDescribe(retention, monthSummary, nowMs, loadFailed)
+  return evaluatedHelpers.describeMonthCostWindow(retention, monthSummary, nowMs, loadFailed)
 }

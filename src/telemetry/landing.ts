@@ -775,12 +775,6 @@ function strip(items){
 
 async function refresh(){
   if(infoPopOpen())return;
-  function validMonthCost(d){
-    return !!(d&&typeof d==='object'&&d.costEstimate&&typeof d.costEstimate==='object'&&d.costEstimate.byProfile&&typeof d.costEstimate.byProfile==='object');
-  }
-  function validRetention(d){
-    return !!(d&&typeof d==='object'&&(d.kind==='sqlite'||d.kind==='memory'));
-  }
   try{
     // Account cards show a 30-day cost total. Reused for a minute on success,
     // and retried on the next poll when unavailable or stale.
@@ -791,12 +785,12 @@ async function refresh(){
       needMonth
         ?fetch('/telemetry/summary?window='+MONTH_MS+'&view=cost')
           .then(function(r){return r&&r.ok?r.json():null})
-          .then(function(d){return validMonthCost(d)?{ok:true,data:d}:{ok:false}})
+          .then(function(d){return isValidMonthCostSummary(d)?{ok:true,data:d}:{ok:false}})
           .catch(function(){return {ok:false}})
         :Promise.resolve({ok:true,data:lastMonthStats}),
       fetch('/telemetry/retention')
         .then(function(r){return r&&r.ok?r.json():null})
-        .then(function(d){return validRetention(d)?d:null})
+        .then(function(d){return isValidRetention(d)?d:null})
         .catch(function(){return null}),
       fetch('/v1/usage/quota/all').then(r=>r.json()).catch(function(){return null}),
       fetch('/profiles/list').then(r=>r.json()).catch(function(){return null}),
@@ -812,7 +806,7 @@ async function refresh(){
         monthLoadError=true;
       }
     }
-    if(retention)lastRetention=retention;
+    lastRetention=retention;
     meridianReorder.adopt(routing);
     render(health,stats,quota,profiles);
   }catch(e){if(!infoPopOpen())document.getElementById('content').innerHTML='<div style="color:var(--red);padding:40px;text-align:center">Could not connect</div>'}

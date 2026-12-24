@@ -4,7 +4,13 @@
  */
 import { describe, expect, it } from "bun:test"
 import { runInNewContext } from "node:vm"
-import { describeMonthCostWindow, MONTH_WINDOW_MS, monthCostLabelJs } from "../telemetry/monthCostLabel"
+import {
+  describeMonthCostWindow,
+  isValidMonthCostSummary,
+  isValidRetention,
+  MONTH_WINDOW_MS,
+  monthCostLabelJs,
+} from "../telemetry/monthCostLabel"
 import { landingHtml } from "../telemetry/landing"
 
 const DAY = 86_400_000
@@ -113,7 +119,100 @@ describe("describeMonthCostWindow", () => {
 
   it("embeds the exact shared source in landingHtml once", () => {
     expect(landingHtml.split("function describeMonthCostWindow(").length - 1).toBe(1)
+    expect(landingHtml.split("function isValidMonthCostSummary(").length - 1).toBe(1)
+    expect(landingHtml.split("function isValidRetention(").length - 1).toBe(1)
     expect(landingHtml).toContain(`var MONTH_WINDOW_MS=${MONTH_WINDOW_MS};`)
+  })
+})
+
+describe("isValidMonthCostSummary", () => {
+  const validSummary = () => ({
+    windowMs: MONTH_WINDOW_MS,
+    truncated: false,
+    costEstimate: {
+      totalUsd: 12.5,
+      unpricedRequestCount: 0,
+      byModel: {},
+      byProfile: {
+        work: { requests: 4, estimatedUsd: 12.5 },
+      },
+    },
+  })
+
+  it("accepts a valid month cost summary", () => {
+    expect(isValidMonthCostSummary(validSummary())).toBe(true)
+    const empty = {
+      ...validSummary(),
+      costEstimate: {
+        ...validSummary().costEstimate,
+        totalUsd: 0,
+        byProfile: {},
+      },
+    }
+    expect(isValidMonthCostSummary(empty)).toBe(true)
+  })
+
+  it("rejects non-objects, arrays, missing fields, non-finite numbers, and malformed byProfile entries", () => {
+    const cases: unknown[] = [
+      null,
+      undefined,
+      [],
+      "summary",
+      { costEstimate: { byProfile: {} } },
+      { ...validSummary(), windowMs: 0 },
+      { ...validSummary(), windowMs: -1 },
+      { ...validSummary(), windowMs: Number.NaN },
+      { ...validSummary(), windowMs: Number.POSITIVE_INFINITY },
+      { ...validSummary(), truncated: undefined },
+      { ...validSummary(), truncated: "false" },
+      { ...validSummary(), costEstimate: null },
+      { ...validSummary(), costEstimate: [] },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, totalUsd: Number.NaN } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, totalUsd: Number.POSITIVE_INFINITY } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, unpricedRequestCount: -1 } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, unpricedRequestCount: Number.NaN } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byModel: undefined } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byModel: null } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byModel: [] } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: [] } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: "1", estimatedUsd: 1 } } } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: null } } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: [] } } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: -1, estimatedUsd: 0 } } } },
+      { ...validSummary(), costEstimate: { ...validSummary().costEstimate, byProfile: { acct: { requests: 1, estimatedUsd: Number.POSITIVE_INFINITY } } } },
+    ]
+    for (const c of cases) {
+      expect(isValidMonthCostSummary(c)).toBe(false)
+    }
+  })
+})
+
+describe("isValidRetention", () => {
+  it("accepts valid sqlite and memory retention shapes", () => {
+    expect(isValidRetention({ kind: "sqlite", held: 5, retentionDays: 30, oldestTimestamp: NOW - 31 * DAY, asOf: NOW })).toBe(true)
+    expect(isValidRetention({ kind: "sqlite", held: 0, retentionDays: 30, oldestTimestamp: null })).toBe(true)
+    expect(isValidRetention({ kind: "memory", held: 10, oldestTimestamp: null, asOf: NOW })).toBe(true)
+    expect(isValidRetention({ kind: "memory", held: 10, oldestTimestamp: 0 })).toBe(true)
+  })
+
+  it("rejects malformed retention payloads", () => {
+    const cases: unknown[] = [
+      null,
+      undefined,
+      [],
+      { error: "bad" },
+      { kind: "disk", held: 5, oldestTimestamp: null },
+      { kind: "sqlite", held: -1, oldestTimestamp: null },
+      { kind: "sqlite", held: Number.NaN, oldestTimestamp: null },
+      { kind: "sqlite", held: 5, oldestTimestamp: "0" },
+      { kind: "sqlite", held: 5, oldestTimestamp: Number.POSITIVE_INFINITY },
+      { kind: "sqlite", held: 5, oldestTimestamp: null, retentionDays: 0 },
+      { kind: "sqlite", held: 5, oldestTimestamp: null, retentionDays: Number.NaN },
+      { kind: "sqlite", held: 5, oldestTimestamp: null, asOf: Number.POSITIVE_INFINITY },
+    ]
+    for (const c of cases) {
+      expect(isValidRetention(c)).toBe(false)
+    }
   })
 })
 
@@ -251,7 +350,16 @@ describe("landing page month cost fetch and render lifecycle", () => {
       if (url.includes("window=86400000")) return ok({ totalRequests: 1, errorCount: 0, tokenUsage: {}, costEstimate: { totalUsd: 1, byProfile: {} }, totalDuration: {} })
       if (url.includes(`window=${MONTH_WINDOW_MS}&view=cost`)) {
         return monthOk
-          ? ok({ windowMs: MONTH_WINDOW_MS, truncated: false, costEstimate: { totalUsd: 12.5, byProfile: { work: { requests: 4, estimatedUsd: 12.5 }, oldacct: { requests: 2, estimatedUsd: 1.5 } } } })
+          ? ok({
+              windowMs: MONTH_WINDOW_MS,
+              truncated: false,
+              costEstimate: {
+                totalUsd: 12.5,
+                unpricedRequestCount: 0,
+                byModel: {},
+                byProfile: { work: { requests: 4, estimatedUsd: 12.5 }, oldacct: { requests: 2, estimatedUsd: 1.5 } },
+              },
+            })
           : fail(503)
       }
       if (url === "/telemetry/retention") return ok({ kind: "sqlite", held: 5, retentionDays: 30, oldestTimestamp: NOW - 31 * DAY, asOf: NOW })
@@ -280,7 +388,134 @@ describe("landing page month cost fetch and render lifecycle", () => {
     expect(h.state().monthLoadError).toBe(false)
   })
 
-  it("rejects malformed JSON, preserves cached data with · stale on refresh failure, and ignores failed retention responses", async () => {
+  it("rejects malformed month summary shapes on initial load and on refresh without advancing lastMonthAt", async () => {
+    const validPayload = {
+      windowMs: MONTH_WINDOW_MS,
+      truncated: false,
+      costEstimate: {
+        totalUsd: 9,
+        unpricedRequestCount: 0,
+        byModel: {},
+        byProfile: { work: { requests: 3, estimatedUsd: 9 }, oldacct: { requests: 1, estimatedUsd: 0.5 } },
+      },
+    }
+    const invalidPayloads: Array<[string, unknown]> = [
+      ["minimal byProfile only", { costEstimate: { byProfile: {} } }],
+      ["missing truncated", { windowMs: MONTH_WINDOW_MS, costEstimate: validPayload.costEstimate }],
+      ["non-finite windowMs", { ...validPayload, windowMs: Number.POSITIVE_INFINITY }],
+      ["non-finite totalUsd", { ...validPayload, costEstimate: { ...validPayload.costEstimate, totalUsd: Number.NaN } }],
+      ["missing byModel", { windowMs: MONTH_WINDOW_MS, truncated: false, costEstimate: { totalUsd: 9, unpricedRequestCount: 0, byProfile: {} } }],
+      ["string requests", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: { requests: "1", estimatedUsd: 1 } } } }],
+      ["null profile entry", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: null } } }],
+      ["negative requests", { ...validPayload, costEstimate: { ...validPayload.costEstimate, byProfile: { acct: { requests: -1, estimatedUsd: 0 } } } }],
+    ]
+
+    for (const [, bad] of invalidPayloads) {
+      const h = createHarness(NOW)
+      let monthPayload: unknown = bad
+      h.setResponder((url) => {
+        if (url === "/health") return ok({ auth: { loggedIn: true } })
+        if (url.includes("window=86400000")) return ok({ totalRequests: 1, errorCount: 0, tokenUsage: {}, costEstimate: { totalUsd: 1, byProfile: {} }, totalDuration: {} })
+        if (url.includes(`window=${MONTH_WINDOW_MS}&view=cost`)) return ok(monthPayload)
+        if (url === "/telemetry/retention") return ok({ kind: "sqlite", held: 5, retentionDays: 30, oldestTimestamp: NOW - 35 * DAY, asOf: NOW })
+        if (url === "/profiles/list") return ok({ profiles: [{ id: "work", type: "claude-max", isActive: true, loggedIn: true }] })
+        return ok({})
+      })
+
+      // Initial failure renders unavailable without caching a timestamp.
+      await h.refresh()
+      expect(h.html()).toContain('<span class="profile-cost">—</span>')
+      expect(h.html()).toContain('<div class="profile-sub">30d cost unavailable</div>')
+      expect(h.state().lastMonthStats).toBeNull()
+      expect(h.state().lastMonthAt).toBe(0)
+      expect(h.state().monthLoadError).toBe(true)
+
+      // Next poll succeeds and establishes cached totals.
+      h.advance(10_000)
+      monthPayload = validPayload
+      await h.refresh()
+      expect(h.html()).toContain("$9.00")
+      expect(h.html()).toContain("3 requests · est. API value · 30d")
+      const savedAt = h.state().lastMonthAt
+      expect(savedAt).toBeGreaterThan(0)
+
+      // Subsequent malformed response after cache expiry keeps prior totals with · stale without advancing lastMonthAt.
+      h.advance(61_000)
+      monthPayload = bad
+      await h.refresh()
+      expect(h.html()).toContain("$9.00")
+      expect(h.html()).toContain("3 requests · est. API value · 30d · stale")
+      expect(h.state().lastMonthAt).toBe(savedAt)
+      expect(h.state().monthLoadError).toBe(true)
+    }
+  })
+
+  it("clears cached retention on fetch failure or malformed response and downgrades label to 30d · partial until recovery", async () => {
+    const h = createHarness(NOW)
+    let retentionMode: "ok" | "fail" | "malformed" = "ok"
+    h.setResponder((url) => {
+      if (url === "/health") return ok({ auth: { loggedIn: true } })
+      if (url.includes("window=86400000")) return ok({ totalRequests: 1, errorCount: 0, tokenUsage: {}, costEstimate: { totalUsd: 1, byProfile: {} }, totalDuration: {} })
+      if (url.includes(`window=${MONTH_WINDOW_MS}&view=cost`)) {
+        return ok({
+          windowMs: MONTH_WINDOW_MS,
+          truncated: false,
+          costEstimate: {
+            totalUsd: 9,
+            unpricedRequestCount: 0,
+            byModel: {},
+            byProfile: { work: { requests: 3, estimatedUsd: 9 }, oldacct: { requests: 1, estimatedUsd: 0.5 } },
+          },
+        })
+      }
+      if (url === "/telemetry/retention") {
+        if (retentionMode === "fail") return fail(500)
+        if (retentionMode === "malformed") return ok({ error: "bad" })
+        return ok({ kind: "sqlite", held: 5, retentionDays: 30, oldestTimestamp: NOW - 35 * DAY, asOf: NOW })
+      }
+      if (url === "/profiles/list") return ok({ profiles: [{ id: "work", type: "claude-max", isActive: true, loggedIn: true }] })
+      return ok({})
+    })
+
+    // Initial valid complete SQLite retention + valid month summary -> 30d.
+    await h.refresh()
+    expect(h.html()).toContain("3 requests · est. API value · 30d")
+    expect(h.html()).not.toContain("partial")
+    expect(h.state().lastRetention).toMatchObject({ kind: "sqlite", retentionDays: 30 })
+
+    // Retention HTTP 500 while month summary is cached MUST downgrade to 30d · partial.
+    h.advance(10_000)
+    retentionMode = "fail"
+    await h.refresh()
+    expect(h.state().lastRetention).toBeNull()
+    expect(h.html()).toContain("3 requests · est. API value · 30d · partial")
+    expect(h.html()).toContain("Past usage · not a configured account · 30d · partial")
+    expect(h.html()).not.toContain("3 requests · est. API value · 30d<")
+    expect(h.html()).not.toContain("stale")
+
+    // Retention malformed JSON after valid recovery MUST also downgrade to 30d · partial.
+    h.advance(10_000)
+    retentionMode = "ok"
+    await h.refresh()
+    expect(h.html()).toContain("3 requests · est. API value · 30d")
+    expect(h.html()).not.toContain("partial")
+
+    h.advance(61_000)
+    retentionMode = "malformed"
+    await h.refresh()
+    expect(h.state().lastRetention).toBeNull()
+    expect(h.html()).toContain("3 requests · est. API value · 30d · partial")
+
+    // Recovery restores 30d.
+    h.advance(10_000)
+    retentionMode = "ok"
+    await h.refresh()
+    expect(h.state().lastRetention).toMatchObject({ kind: "sqlite", retentionDays: 30 })
+    expect(h.html()).toContain("3 requests · est. API value · 30d")
+    expect(h.html()).not.toContain("partial")
+  })
+
+  it("rejects malformed JSON, preserves cached data with · stale on refresh failure, and clears stale retention", async () => {
     const h = createHarness(NOW)
     let monthMode: "ok" | "malformed" | "fail" = "ok"
     let retentionMode: "ok" | "fail" | "malformed" = "ok"
@@ -290,7 +525,16 @@ describe("landing page month cost fetch and render lifecycle", () => {
       if (url.includes(`window=${MONTH_WINDOW_MS}&view=cost`)) {
         if (monthMode === "fail") return fail(500)
         if (monthMode === "malformed") return ok({ unexpected: true })
-        return ok({ windowMs: MONTH_WINDOW_MS, truncated: false, costEstimate: { totalUsd: 9, byProfile: { work: { requests: 3, estimatedUsd: 9 }, oldacct: { requests: 1, estimatedUsd: 0.5 } } } })
+        return ok({
+          windowMs: MONTH_WINDOW_MS,
+          truncated: false,
+          costEstimate: {
+            totalUsd: 9,
+            unpricedRequestCount: 0,
+            byModel: {},
+            byProfile: { work: { requests: 3, estimatedUsd: 9 }, oldacct: { requests: 1, estimatedUsd: 0.5 } },
+          },
+        })
       }
       if (url === "/telemetry/retention") {
         if (retentionMode === "fail") return fail(500)
@@ -313,17 +557,26 @@ describe("landing page month cost fetch and render lifecycle", () => {
     retentionMode = "fail"
     await h.refresh()
     expect(h.html()).toContain("$9.00")
-    expect(h.html()).toContain("3 requests · est. API value · 30d · stale")
-    expect(h.html()).toContain("Past usage · not a configured account · 30d · stale")
+    expect(h.html()).toContain("3 requests · est. API value · 30d · partial · stale")
+    expect(h.html()).toContain("Past usage · not a configured account · 30d · partial · stale")
     expect(h.state().lastMonthAt).toBe(savedAt)
-    expect(h.state().lastRetention).toMatchObject({ kind: "sqlite", retentionDays: 30 })
+    expect(h.state().lastRetention).toBeNull()
 
-    // Next poll (10s later) must retry and recover; malformed retention still ignored.
+    // Next poll (10s later) must retry and recover month summary; malformed retention stays partial.
     h.advance(10_000)
     monthMode = "ok"
     retentionMode = "malformed"
     await h.refresh()
+    expect(h.html()).toContain("3 requests · est. API value · 30d · partial")
+    expect(h.html()).not.toContain("stale")
+    expect(h.state().lastRetention).toBeNull()
+
+    // Valid retention restores 30d.
+    h.advance(10_000)
+    retentionMode = "ok"
+    await h.refresh()
     expect(h.html()).toContain("3 requests · est. API value · 30d")
+    expect(h.html()).not.toContain("partial")
     expect(h.html()).not.toContain("stale")
     expect(h.state().lastRetention).toMatchObject({ kind: "sqlite", retentionDays: 30 })
   })
