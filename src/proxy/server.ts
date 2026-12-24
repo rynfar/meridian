@@ -66,7 +66,7 @@ import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./a
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -244,6 +244,7 @@ import {
   ACTIVE_PRIORITY,
   ROUTING_MODES,
   ProfileExhaustion,
+  type ExhaustionMarkIdentity,
   AssignmentStore,
   resolveCooldownUntil,
   cooldownCapMs,
@@ -255,6 +256,8 @@ import {
   drawsExtraUsage,
   getClaudeExtraUsagePolicy,
   orderForExtraUsage,
+  canClearQuotaMarkFromUsage,
+  eligibleBenchedRefreshIds,
   WEEKLY_RESERVE_WINDOW,
   type CooldownWindow,
   type PriorityAssignment,
@@ -938,6 +941,9 @@ function beginUpdateCheck(config: { silent?: boolean; version?: string }): Promi
     },
   })
 }
+
+const BENCHED_USAGE_REFRESH_INTERVAL_MS = 15 * 60_000
+const benchedQuotaRefreshers = new WeakMap<ProxyServer, { tick: () => Promise<void>; stop: () => void }>()
 
 export function createProxyServer(config: Partial<ProxyConfig> = {}): ProxyServer {
   return createProxyServerWithAuthOwner(config, createAuthStatusOwner())
@@ -1933,17 +1939,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }))
   }
 
-  /** Tier 0 + 1 + 3: Anthropic named reset, profile's own observed five_hour
+  /** Tier 0 + 1 + 3: Anthropic named reset, profile's own observed window
    *  reset, else a conservative default so a mis-mark self-heals. Never blocks. */
-  function priorityCooldownUntil(profileId: string, now: number): number {
+  function priorityCooldownDecision(profileId: string, now: number): { until: number; buckets: string[] } {
     const spent = spentProfiles.get(profileId)
     const namedReset = spent?.diagnosis.reported
       && spent.diagnosis.bucket === "five_hour"
       && (spent.diagnosis.resetsAt ?? 0) > now
       ? spent.diagnosis.resetsAt ?? undefined
       : undefined
-    if (namedReset !== undefined) return Math.min(namedReset, now + cooldownCapMs("five_hour"))
-    return resolveCooldownUntil(profileCooldownWindows(profileId), now, PRIORITY_DEFAULT_COOLDOWN_MS)
+    if (namedReset !== undefined) {
+      return { until: Math.min(namedReset, now + cooldownCapMs("five_hour")), buckets: ["five_hour"] }
+    }
+    const windows = profileCooldownWindows(profileId)
+    const windowReset = findCooldownReset(windows, now)
+    if (windowReset !== null) {
+      const exhaustedBuckets = windows
+        .filter(w => (w.type === "seven_day" || w.type === "five_hour") && w.exhausted && (w.resetsAt ?? 0) > now)
+        .map(w => w.type)
+      return { until: windowReset, buckets: exhaustedBuckets }
+    }
+    const reportedBucket = spent?.diagnosis.reported && spent.diagnosis.bucket
+      ? [spent.diagnosis.bucket]
+      : []
+    return { until: now + PRIORITY_DEFAULT_COOLDOWN_MS, buckets: reportedBucket }
+  }
+
+  function priorityCooldownUntil(profileId: string, now: number): number {
+    return priorityCooldownDecision(profileId, now).until
   }
 
   /** When this account's own usage windows say it frees up, or null when
@@ -2040,7 +2063,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  it's skipped too — the conservative default is the safer thing to
    *  leave standing. `sharedWith` are the profiles the refusal also benched
    *  (`quotaSharedWith`): one account, so the refined reset is theirs too. */
-  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }): void {
+  function refinePriorityCooldown(
+    profileId: string,
+    sharedWith: readonly string[] = [],
+    options?: {
+      model?: { bucket: string; family: ClaudeModelFamily }
+      expectedProfileMarks?: ReadonlyMap<string, ExhaustionMarkIdentity>
+      expectedModelMarks?: ReadonlyMap<string, ExhaustionMarkIdentity>
+    },
+  ): void {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const target = profiles.find(p => p.id === profileId)
     // Only `claude-max` profiles have credentials this can consult. `api`
@@ -2060,18 +2091,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       .then(usage => {
         if (!usage || usage.stale) return
         const now = Date.now()
+        const fetchedAt = usage.fetchedAt
         const windows = usage.windows.map(w => ({
           type: w.type,
           resetsAt: w.resetsAt,
           exhausted: (w.utilization ?? 0) >= 1,
         }))
+        const targets = [profileId, ...sharedWith]
+        const model = options?.model
+        // Snapshot which captured model marks are still intact before refining
+        // them, so advancing `markedAt` during model refinement does not prevent
+        // a matching account-wide extension in the same pass.
+        const intactModelTargets = new Set<string>()
+        if (model) {
+          for (const id of targets) {
+            const expected = options?.expectedModelMarks?.get(id)
+            if (!expected) continue
+            const current = priorityExhaustion.modelMarkIdentity(id, model.family)
+            if (current && current.token === expected.token && current.markedAt === expected.markedAt) {
+              intactModelTargets.add(id)
+            }
+          }
+        }
         // A per-model refusal also learns when its own bucket reopens, which
         // the account-wide resolution below never reads.
         const modelUntil = model ? findModelCooldownReset(model.bucket, null, windows, now) : null
         if (model && modelUntil !== null) {
-          priorityExhaustion.markModel(profileId, model.family, modelUntil, "rate_limit_error")
-          for (const twin of sharedWith) priorityExhaustion.markModel(twin, model.family, modelUntil, "rate_limit_error")
-          claudeLog("priority.cooldown_refined", { profile: profileId, until: modelUntil, modelFamily: model.family, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
+          const modelMeta = { markedAt: fetchedAt, buckets: [model.bucket], quota: true }
+          const refinedModelTargets: string[] = []
+          for (const id of targets) {
+            const expected = options?.expectedModelMarks?.get(id)
+            if (!expected) continue
+            if (priorityExhaustion.markModelIfMatching(id, model.family, expected, modelUntil, "rate_limit_error", modelMeta)) {
+              refinedModelTargets.push(id)
+            }
+          }
+          if (refinedModelTargets.length > 0) {
+            const refinedTwins = sharedWith.filter(id => refinedModelTargets.includes(id))
+            claudeLog("priority.cooldown_refined", {
+              profile: profileId,
+              until: modelUntil,
+              modelFamily: model.family,
+              source: "oauth_usage",
+              ...(refinedTwins.length > 0 ? { sharedWith: refinedTwins } : {}),
+            })
+          }
         }
         // Sentinel: resolveCooldownUntil falls back to `now + defaultMs` when
         // nothing is exhausted. Passing 0 makes that fallback identifiable, so
@@ -2080,9 +2144,32 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // version did with its `utilization < 1` guard.
         const until = resolveCooldownUntil(windows, now, 0)
         if (until <= now) return
-        priorityExhaustion.mark(profileId, until, "rate_limit_error")
-        for (const twin of sharedWith) priorityExhaustion.mark(twin, until, "rate_limit_error")
-        claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
+        const exhaustedBuckets = windows
+          .filter(w => (w.type === "seven_day" || w.type === "five_hour") && w.exhausted && (w.resetsAt ?? 0) > now)
+          .map(w => w.type)
+        const meta = { markedAt: fetchedAt, buckets: exhaustedBuckets, quota: true }
+        const refinedProfileTargets: string[] = []
+        for (const id of targets) {
+          const expectedProfile = options?.expectedProfileMarks?.get(id)
+          if (expectedProfile) {
+            if (priorityExhaustion.markIfMatching(id, expectedProfile, until, "rate_limit_error", meta)) {
+              refinedProfileTargets.push(id)
+            }
+          } else if (model && intactModelTargets.has(id)) {
+            if (priorityExhaustion.markIfMatching(id, null, until, "rate_limit_error", meta)) {
+              refinedProfileTargets.push(id)
+            }
+          }
+        }
+        if (refinedProfileTargets.length > 0) {
+          const refinedTwins = sharedWith.filter(id => refinedProfileTargets.includes(id))
+          claudeLog("priority.cooldown_refined", {
+            profile: profileId,
+            until,
+            source: "oauth_usage",
+            ...(refinedTwins.length > 0 ? { sharedWith: refinedTwins } : {}),
+          })
+        }
       })
       .catch(err => {
         claudeLog("priority.cooldown_refine_failed", {
@@ -2208,33 +2295,54 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const bucket = spent.diagnosis.bucket
       const until = findModelCooldownReset(bucket, spent.diagnosis.resetsAt, profileCooldownWindows(candidate), now)
         ?? now + PRIORITY_DEFAULT_COOLDOWN_MS
-      priorityExhaustion.markModel(candidate, modelFamily, until, reason)
+      const modelMeta = { markedAt: now, buckets: [bucket], quota: true }
+      const expectedModelMarks = new Map<string, ExhaustionMarkIdentity>()
+      const expectedProfileMarks = new Map<string, ExhaustionMarkIdentity>()
+      const captureModelTarget = (id: string) => {
+        const existingProfile = priorityExhaustion.markIdentity(id)
+        if (existingProfile) expectedProfileMarks.set(id, existingProfile)
+        priorityExhaustion.markModel(id, modelFamily, until, reason, modelMeta)
+        const captured = priorityExhaustion.modelMarkIdentity(id, modelFamily)
+        if (captured) expectedModelMarks.set(id, captured)
+      }
+      captureModelTarget(candidate)
       // Clients read this to tell a model-only bench from a profile-wide one;
       // the diagnosis alone can name a bucket this refusal was not benched for.
       spent.modelFamily = modelFamily
       claudeLog("priority.exhausted", { profile: candidate, until, reason, modelFamily })
       const twins = await sharedQuotaTwins(candidate)
       for (const twin of twins) {
-        priorityExhaustion.markModel(twin, modelFamily, until, reason)
+        captureModelTarget(twin)
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }
-      refinePriorityCooldown(candidate, twins, { bucket, family: modelFamily })
+      refinePriorityCooldown(candidate, twins, {
+        model: { bucket, family: modelFamily },
+        expectedModelMarks,
+        expectedProfileMarks,
+      })
       return until
     }
-    const until = quotaRefusal
-      ? priorityCooldownUntil(candidate, now)
-      : now + PRIORITY_DEFAULT_COOLDOWN_MS
-    priorityExhaustion.mark(candidate, until, reason)
+    const cooldown = quotaRefusal
+      ? priorityCooldownDecision(candidate, now)
+      : { until: now + PRIORITY_DEFAULT_COOLDOWN_MS, buckets: [] }
+    const markMeta = { markedAt: now, buckets: cooldown.buckets, quota: quotaRefusal }
+    const until = cooldown.until
+    const expectedProfileMarks = new Map<string, ExhaustionMarkIdentity>()
+    priorityExhaustion.mark(candidate, until, reason, markMeta)
+    const candidateIdentity = priorityExhaustion.markIdentity(candidate)
+    if (candidateIdentity) expectedProfileMarks.set(candidate, candidateIdentity)
     claudeLog("priority.exhausted", { profile: candidate, until, reason })
     if (!quotaRefusal) return until
     const twins = await sharedQuotaTwins(candidate)
     for (const twin of twins) {
-      priorityExhaustion.mark(twin, until, reason)
+      priorityExhaustion.mark(twin, until, reason, markMeta)
+      const twinIdentity = priorityExhaustion.markIdentity(twin)
+      if (twinIdentity) expectedProfileMarks.set(twin, twinIdentity)
       sharedQuota.add(twin)
       claudeLog("priority.exhausted", { profile: twin, until, reason, sharedWith: candidate })
     }
-    refinePriorityCooldown(candidate, twins)
+    refinePriorityCooldown(candidate, twins, { expectedProfileMarks })
     return until
   }
 
@@ -12447,29 +12555,119 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     clearOAuthUsageForProfile(profileId)
   }
 
+  function applyClearedQuotaHealth(
+    profileId: string,
+    cleared: readonly string[],
+    opts: {
+      clearBuckets?: boolean
+      modelFamily?: ClaudeModelFamily
+      forgetSpent?: boolean
+      forgetProfileWide?: boolean
+    },
+  ): void {
+    if (opts.clearBuckets !== false) rateLimitStore.clearBuckets(profileId, cleared)
+    if (opts.forgetSpent) spentProfiles.forget(profileId)
+    if (opts.modelFamily) {
+      priorityExhaustion.forgetModel(profileId, opts.modelFamily)
+      return
+    }
+    if (opts.forgetProfileWide) priorityExhaustion.forgetProfileWide(profileId)
+  }
+
   function clearResetProfileHealth(profileId: string, cleared: readonly string[]): void {
     rateLimitStore.clearBuckets(profileId, cleared)
     const spent = spentProfiles.get(profileId)
     if (!spent?.diagnosis.reported || !spent.diagnosis.bucket || !cleared.includes(spent.diagnosis.bucket)) return
-    spentProfiles.forget(profileId)
     const modelFamily = spent.modelFamily
     if (modelFamily) {
       // Only a refusal from this bucket sets this model mark, so clearing the
       // bucket clears it exactly. A profile-wide mark came from some other
       // refusal and stays.
-      priorityExhaustion.forgetModel(profileId, modelFamily)
+      applyClearedQuotaHealth(profileId, cleared, { clearBuckets: false, modelFamily, forgetSpent: true })
       return
     }
     const now = Date.now()
     const stillRejected = rateLimitStore.getAll(profileId).some(entry =>
       ((entry.status === "rejected" || (entry.utilization ?? 0) >= 1) && (entry.resetsAt === undefined || entry.resetsAt > now))
       || (entry.overageStatus === "rejected" && (entry.overageResetsAt === undefined || entry.overageResetsAt > now)))
-    if (stillRejected) return
+    if (stillRejected) {
+      spentProfiles.forget(profileId)
+      return
+    }
     const exhausted = priorityExhaustion.snapshot().find(entry => entry.id === profileId)
     // Longer or non-quota marks may describe a different refusal we cannot identify.
-    if (exhausted && isQuotaRefusal(exhausted.reason)
-      && exhausted.until <= Math.max(spent.diagnosis.resetsAt ?? 0, now + PRIORITY_DEFAULT_COOLDOWN_MS)) {
-      priorityExhaustion.forget(profileId)
+    const forgetProfileWide = Boolean(
+      exhausted
+      && isQuotaRefusal(exhausted.reason)
+      && exhausted.until <= Math.max(spent.diagnosis.resetsAt ?? 0, now + PRIORITY_DEFAULT_COOLDOWN_MS),
+    )
+    applyClearedQuotaHealth(profileId, cleared, { clearBuckets: false, forgetSpent: true, forgetProfileWide })
+  }
+
+  function reconcileQuotaUsage(profileId: string, snapshot: OAuthUsageSnapshot, observedAt: number): void {
+    if (snapshot.stale) return
+    const now = Date.now()
+    const reservePercent = parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves.get(profileId)
+
+    // Evaluate model-scoped marks first so clearing a recovered per-model
+    // rejection also lets an otherwise-recovered profile-wide mark clear in
+    // the same pass.
+    const modelMarks = priorityExhaustion.modelDetailSnapshot().filter(entry => entry.id === profileId)
+    for (const modelMark of modelMarks) {
+      if (!canClearQuotaMarkFromUsage({
+        mark: modelMark,
+        modelScoped: true,
+        windows: snapshot.windows,
+        observedAt,
+        stale: snapshot.stale,
+        weeklyReservePercent: reservePercent,
+        sdkEntries: rateLimitStore.getAll(profileId),
+        now,
+      })) continue
+      const spent = spentProfiles.get(profileId)
+      const forgetSpent = Boolean(
+        spent
+        && spent.modelFamily === modelMark.modelFamily
+        && spent.at < observedAt
+        && spent.diagnosis.bucket !== null
+        && modelMark.buckets.includes(spent.diagnosis.bucket),
+      )
+      applyClearedQuotaHealth(profileId, modelMark.buckets, { modelFamily: modelMark.modelFamily, forgetSpent })
+      claudeLog("priority.exhaustion_cleared_from_usage", {
+        profile: profileId,
+        buckets: modelMark.buckets,
+        modelFamily: modelMark.modelFamily,
+        observedAt,
+        previousUntil: modelMark.until,
+      })
+    }
+
+    const profileMark = priorityExhaustion.detailSnapshot().find(entry => entry.id === profileId)
+    if (profileMark && canClearQuotaMarkFromUsage({
+      mark: profileMark,
+      modelScoped: false,
+      windows: snapshot.windows,
+      observedAt,
+      stale: snapshot.stale,
+      weeklyReservePercent: reservePercent,
+      sdkEntries: rateLimitStore.getAll(profileId),
+      now,
+    })) {
+      const spent = spentProfiles.get(profileId)
+      const forgetSpent = Boolean(
+        spent
+        && !spent.modelFamily
+        && spent.at < observedAt
+        && spent.diagnosis.bucket !== null
+        && profileMark.buckets.includes(spent.diagnosis.bucket),
+      )
+      applyClearedQuotaHealth(profileId, profileMark.buckets, { forgetSpent, forgetProfileWide: true })
+      claudeLog("priority.exhaustion_cleared_from_usage", {
+        profile: profileId,
+        buckets: profileMark.buckets,
+        observedAt,
+        previousUntil: profileMark.until,
+      })
     }
   }
 
@@ -13307,16 +13505,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Entries are read for the resolved target profile only — a multi-account
     // setup must never render one account's SDK buckets under another's
     // identity.
-    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
-      .filter(entry => entry.rateLimitType !== undefined)
-
     const oauth = (resolvedTarget?.type === "claude-max"
       || (profilesList.length === 0 && (!targetProfileId || targetProfileId === "default")))
       ? await fetchOAuthUsage({
         profileId: targetProfileId ?? undefined,
         claudeConfigDir: resolvedTarget?.env.CLAUDE_CONFIG_DIR,
+        onFreshSnapshot: (snapshot, observedAt) => reconcileQuotaUsage(targetProfileId ?? "default", snapshot, observedAt),
       })
       : null
+
+    // Read SDK entries after the OAuth fetch so a stale rejection lifted by
+    // this fresh reading does not render as rejected in the same response.
+    const sdkEntries = rateLimitStore.getAll(targetProfileId ?? "default")
+      .filter(entry => entry.rateLimitType !== undefined)
 
     type Bucket = {
       type: string
@@ -13431,7 +13632,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // not an account at all (a ChatGPT-only instance has none), so it is
       // left out - whatever its error says, since a usage cooldown turns the
       // missing token into `rate_limited`.
-      const [defaultUsage, chatgpt] = await Promise.all([fetchOAuthUsageResult({}), chatGptEntries()])
+      const [defaultUsage, chatgpt] = await Promise.all([
+        fetchOAuthUsageResult({
+          onFreshSnapshot: (snapshot, observedAt) => reconcileQuotaUsage("default", snapshot, observedAt),
+        }),
+        chatGptEntries(),
+      ])
       const claude = chatGptProfiles && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
         id: "default",
         isActive: true,
@@ -13472,6 +13678,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ...toUsageEntry(await fetchOAuthUsageResult({
           profileId: p.id,
           claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
+          onFreshSnapshot: (snapshot, observedAt) => reconcileQuotaUsage(p.id, snapshot, observedAt),
         })),
         // Separate from `windows` on purpose: those are what we last READ, this
         // is what the API is doing right now. An account can be refusing while
@@ -13670,6 +13877,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     antigravity?.beginDrain?.()
     chatGptLoginClosed = chatGptLogin?.close()
   }
+  const benchedRefreshLastAttempt = new Map<string, number>()
+  let benchedRefreshRunning = false
+  let benchedRefreshStopped = false
   let backendClosePromise: Promise<void> | undefined
   const proxyServer: ProxyServer = {
     app,
@@ -13677,6 +13887,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     initPlugins: initPluginsAsync,
     closeBackend: () => {
       if (backendClosePromise) return backendClosePromise
+      benchedRefreshStopped = true
       beginDrain()
       backendClosePromise = (async () => {
         const results = await Promise.allSettled([
@@ -13725,7 +13936,58 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       },
     } } : {}),
   }
+  const benchedQuotaRefresh = {
+    async tick(): Promise<void> {
+      if (benchedRefreshRunning || benchedRefreshStopped) return
+      if (isCredentialsReadOnly() || isFollowEnabled()) return
+      if (!isPoolRouting(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")))) return
+      const now = Date.now()
+      const eligible = eligibleBenchedRefreshIds(
+        priorityExhaustion,
+        now,
+        BENCHED_USAGE_REFRESH_INTERVAL_MS,
+        benchedRefreshLastAttempt,
+      )
+      if (eligible.length === 0) {
+        const liveIds = new Set([
+          ...priorityExhaustion.detailSnapshot().map(entry => entry.id),
+          ...priorityExhaustion.modelDetailSnapshot().map(entry => entry.id),
+        ])
+        for (const id of benchedRefreshLastAttempt.keys()) {
+          if (!liveIds.has(id)) benchedRefreshLastAttempt.delete(id)
+        }
+        return
+      }
+      benchedRefreshRunning = true
+      try {
+        const profiles = getEffectiveProfiles(finalConfig.profiles)
+        for (const profileId of eligible) {
+          if (benchedRefreshStopped || isCredentialsReadOnly() || isFollowEnabled()) break
+          const target = profiles.find(p => p.id === profileId)
+          const resolved = target ? resolveProfile([target], target.id, target.id) : undefined
+          if (resolved && resolved.type !== "claude-max") continue
+          if (!resolved && profiles.length > 0) continue
+          benchedRefreshLastAttempt.set(profileId, Date.now())
+          await fetchOAuthUsage({
+            profileId: profiles.length === 0 && profileId === "default" ? undefined : profileId,
+            claudeConfigDir: resolved?.env.CLAUDE_CONFIG_DIR,
+            ttlMs: BENCHED_USAGE_REFRESH_INTERVAL_MS,
+            onFreshSnapshot: (snapshot, observedAt) => {
+              if (!benchedRefreshStopped) reconcileQuotaUsage(profileId, snapshot, observedAt)
+            },
+          })
+        }
+      } finally {
+        benchedRefreshRunning = false
+      }
+    },
+    stop(): void {
+      benchedRefreshStopped = true
+    },
+  }
+
   idleTranscriptSweeps.set(proxyServer, transcriptSweep)
+  benchedQuotaRefreshers.set(proxyServer, benchedQuotaRefresh)
   return proxyServer
 }
 
@@ -14045,6 +14307,15 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     if (authKeepaliveInterval.unref) authKeepaliveInterval.unref()
   }
 
+  const benchedQuotaRefresh = benchedQuotaRefreshers.get(proxy)
+  let benchedQuotaRefreshInterval: ReturnType<typeof setInterval> | undefined
+  if (!credentialsReadOnly && benchedQuotaRefresh) {
+    benchedQuotaRefreshInterval = setInterval(() => {
+      void benchedQuotaRefresh.tick()
+    }, BENCHED_USAGE_REFRESH_INTERVAL_MS)
+    if (benchedQuotaRefreshInterval.unref) benchedQuotaRefreshInterval.unref()
+  }
+
   let closePromise: Promise<void> | undefined
   let idleExitCheck: ReturnType<typeof setInterval> | undefined
   const instance: ProxyInstance = {
@@ -14055,6 +14326,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         if (idleExitCheck) clearInterval(idleExitCheck)
         if (profileTokenRefreshInterval) clearInterval(profileTokenRefreshInterval)
         if (authKeepaliveInterval) clearInterval(authKeepaliveInterval)
+        if (benchedQuotaRefreshInterval) clearInterval(benchedQuotaRefreshInterval)
+        benchedQuotaRefresh?.stop()
         if (sessionGcInterval) clearInterval(sessionGcInterval)
         if (cacheKeepaliveInterval) clearInterval(cacheKeepaliveInterval)
         // Stops a running sweep child now; its join is awaited below.

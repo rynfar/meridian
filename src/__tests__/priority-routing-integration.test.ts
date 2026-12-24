@@ -831,6 +831,135 @@ describe("priority routing", () => {
       expect(marks.map(m => [m.id, m.until]).sort()).toEqual([["twin", WORK_RESET], ["work", WORK_RESET]])
     }, 20_000)
 
+    it("a delayed OAuth refinement does not re-bench a twin cleared by a fresh usage reading", async () => {
+      const start = Date.now()
+      const initialReset = start + 2 * 60 * 60_000
+      const refinedReset = start + 3 * 24 * 60 * 60_000
+      const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+      const refineStarted = Promise.withResolvers<void>()
+      const refineRelease = Promise.withResolvers<void>()
+      try {
+        rateLimitStore.record("work", {
+          status: "rejected",
+          rateLimitType: "seven_day",
+          utilization: 1,
+          resetsAt: initialReset,
+        }, start)
+        __setFetchOAuthUsageOverride(async (opts) => {
+          if (opts?.profileId === "work") {
+            refineStarted.resolve()
+            await refineRelease.promise
+            return {
+              windows: [{ type: "seven_day", utilization: 1, resetsAt: refinedReset }],
+              extraUsage: null,
+              bankedResets: null,
+              fetchedAt: start + 1_000,
+            }
+          }
+          if (opts?.profileId === "twin") {
+            return {
+              windows: [{ type: "seven_day", utilization: 0, resetsAt: initialReset }],
+              extraUsage: null,
+              bankedResets: null,
+              fetchedAt: start + 5_000,
+            }
+          }
+          return null
+        })
+        const app = createTwinApp()
+        const res = await post(app, {}, "delayed refinement twin race message")
+        expect(res.status).toBe(200)
+        await refineStarted.promise
+        expect((await exhaustedMarks(app)).map(m => m.id).sort()).toEqual(["twin", "work"])
+
+        // Twin recovers via a fresh post-mark reading before work's refinement returns.
+        nowSpy.mockReturnValue(start + 5_000)
+        const quotaRes = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=twin"))
+        expect(quotaRes.status).toBe(200)
+        expect((await exhaustedMarks(app)).map(m => m.id)).toEqual(["work"])
+
+        // Delayed refinement finishes: work is extended, cleared twin stays unbenched.
+        refineRelease.resolve()
+        await Bun.sleep(50)
+        expect(await exhaustedMarks(app)).toEqual([
+          { id: "work", until: refinedReset, reason: "rate_limit_error" },
+        ])
+      } finally {
+        refineRelease.resolve()
+        nowSpy.mockRestore()
+        rateLimitStore.clear()
+        resetOAuthUsageCache()
+        __setFetchOAuthUsageOverride(async () => null)
+      }
+    }, 20_000)
+
+    it("a delayed model refinement does not extend an account-wide mark that arrived mid-fetch", async () => {
+      const start = Date.now()
+      const fableReset = start + 2 * 24 * 60 * 60_000
+      const refinedAccountReset = start + 4 * 24 * 60 * 60_000
+      const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+      const refineStarted = Promise.withResolvers<void>()
+      const refineRelease = Promise.withResolvers<void>()
+      try {
+        failingDirs.delete("prof-work")
+        failingModelDirs.set("prof-work", "fable")
+        failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+        __setFetchOAuthUsageOverride(async (opts) => {
+          if (opts?.profileId !== "work") return null
+          refineStarted.resolve()
+          await refineRelease.promise
+          return {
+            windows: [
+              { type: "seven_day_fable", utilization: 1, resetsAt: fableReset },
+              { type: "seven_day", utilization: 1, resetsAt: refinedAccountReset },
+            ],
+            extraUsage: null,
+            bankedResets: null,
+            fetchedAt: start + 1_000,
+          }
+        })
+        const app = createTwinApp()
+        const fableRes = await postMessages(app, { model: "claude-fable-5-2", content: "delayed model refinement race", stream: false })
+        expect(fableRes.status).toBe(200)
+        await refineStarted.promise
+        expect(await exhaustedMarks(app)).toEqual([])
+
+        // While work's model refinement is in flight, both work and twin receive account-wide marks.
+        nowSpy.mockReturnValue(start + 2_000)
+        failingModelDirs.clear()
+        failingDirs.add("prof-work")
+        failingDirs.add("twin-of-w")
+        failureMessage = SUBSCRIPTION_REFUSAL
+        const billingRes = await postMessages(app, { model: "claude-opus-4-1", content: "mid-fetch account-wide refusal", stream: false })
+        expect(billingRes.status).toBe(200)
+        const marksBeforeRelease = (await exhaustedMarks(app)).sort((a, b) => a.id.localeCompare(b.id))
+        expect(marksBeforeRelease.map(m => [m.id, m.reason])).toEqual([
+          ["twin", "billing_error"],
+          ["work", "billing_error"],
+        ])
+        expect(marksBeforeRelease.every(m => m.until < refinedAccountReset)).toBe(true)
+
+        // Release delayed model refinement: model marks refine, account-wide marks stay untouched.
+        refineRelease.resolve()
+        await Bun.sleep(50)
+        const health = await (await app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+          exhausted: Array<{ id: string; until: number; reason: string }>
+          exhaustedModels: Array<{ id: string; modelFamily: string; until: number; reason: string }>
+        }
+        expect(health.exhausted.sort((a, b) => a.id.localeCompare(b.id))).toEqual(marksBeforeRelease)
+        expect(health.exhaustedModels.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+          { id: "twin", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" },
+          { id: "work", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" },
+        ])
+      } finally {
+        refineRelease.resolve()
+        nowSpy.mockRestore()
+        rateLimitStore.clear()
+        resetOAuthUsageCache()
+        __setFetchOAuthUsageOverride(async () => null)
+      }
+    }, 20_000)
+
     it("a per-model weekly refusal benches the twin for that model only", async () => {
       failingDirs.delete("prof-work")
       failingModelDirs.set("prof-work", "fable")
@@ -4161,5 +4290,398 @@ describe("priority routing: Extra Usage is a last resort", () => {
     const res = await post(createTestApp(), {}, "extra usage active priority")
     expect(res.status).toBe(200)
     expect(capturedEnvs[0]).toContain("prof-personal")
+  }, 20_000)
+})
+
+describe("external quota reset recovery (#1632)", () => {
+  const saved: Record<string, string | undefined> = {}
+
+  function createPoolApp(): TestApp {
+    return createProxyServer({
+      port: 0,
+      host: "127.0.0.1",
+      profiles: [
+        { id: "work", claudeConfigDir: "/tmp/prof-work" },
+        { id: "personal", claudeConfigDir: "/tmp/prof-personal" },
+      ],
+      defaultProfile: "work",
+      silent: true,
+    }).app
+  }
+
+  async function health(app: TestApp) {
+    const res = await app.fetch(new Request("http://localhost/profiles/health"))
+    return await res.json() as {
+      exhausted: Array<{ id: string; until: number; reason: string }>
+      exhaustedModels: Array<{ id: string; modelFamily: string; until: number; reason: string }>
+      spent: Array<{ profileId: string; diagnosis: { bucket: string | null } }>
+    }
+  }
+
+  async function list(app: TestApp) {
+    const res = await app.fetch(new Request("http://localhost/profiles/list"))
+    return await res.json() as {
+      exhausted?: Array<{ id: string; until: number; reason: string }>
+      exhaustedModels?: Array<{ id: string; modelFamily: string; until: number; reason: string }>
+    }
+  }
+
+  async function waitForRefinement() {
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+
+  beforeEach(async () => {
+    for (const key of [
+      "MERIDIAN_ROUTING",
+      "MERIDIAN_PROFILE_ORDER",
+      "MERIDIAN_PRIORITY_FAILBACK",
+      "MERIDIAN_WEEKLY_RESERVE",
+      "MERIDIAN_CLAUDE_EXTRA_USAGE",
+      "MERIDIAN_RATE_LIMIT_BASE_DELAY_MS",
+      "CLAUDE_CONFIG_DIR",
+    ]) {
+      saved[key] = process.env[key]
+    }
+    delete process.env.MERIDIAN_WEEKLY_RESERVE
+    delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+    delete process.env.MERIDIAN_PRIORITY_FAILBACK
+    delete process.env.CLAUDE_CONFIG_DIR
+    process.env.MERIDIAN_ROUTING = "priority"
+    process.env.MERIDIAN_PROFILE_ORDER = "work,personal"
+    process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = "1"
+    capturedEnvs = []
+    failingDirs = new Set()
+    failingModelDirs.clear()
+    resetProcessSdkSemaphoreForTests()
+    await clearSessionCache()
+    resetActiveProfile()
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    __setFetchOAuthUsageOverride(async () => null)
+  })
+
+  afterEach(() => {
+    rateLimitStore.clear()
+    resetOAuthUsageCache()
+    __setFetchOAuthUsageOverride(null)
+    for (const [key, val] of Object.entries(saved)) {
+      if (val !== undefined) process.env[key] = val
+      else delete process.env[key]
+    }
+  })
+
+  it("lifts a weekly bench with unchanged resetsAt on GET /v1/usage/quota even after SpentStore expired (19h gap)", async () => {
+    const start = Date.now()
+    const weeklyReset = start + 3 * 24 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt: weeklyReset,
+      }, start)
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "conv-weekly-refusal")).status).toBe(200)
+      await waitForRefinement()
+      expect((await health(app)).exhausted).toEqual([
+        { id: "work", until: weeklyReset, reason: "rate_limit_error" },
+      ])
+
+      // Advance 19 hours (past SpentStore's 6h TTL, matching #1632).
+      const after19h = start + 19 * 60 * 60_000
+      nowSpy.mockReturnValue(after19h)
+      expect((await health(app)).spent).toEqual([])
+      expect((await list(app)).exhausted).toEqual([
+        { id: "work", until: weeklyReset, reason: "rate_limit_error" },
+      ])
+
+      // External reset: utilization dropped to 0%, resetsAt unchanged.
+      __setFetchOAuthUsageOverride(async (opts) => opts?.profileId === "work" ? {
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: weeklyReset }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: after19h,
+      } : null)
+
+      const quotaRes = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(quotaRes.status).toBe(200)
+      const quotaBody = await quotaRes.json() as {
+        profile: string | null
+        buckets: Array<{ type: string; status: string; utilization: number | null; resetsAt: number | null }>
+      }
+      expect(quotaBody.buckets).toContainEqual(expect.objectContaining({
+        type: "seven_day",
+        status: "allowed",
+        utilization: 0,
+        resetsAt: weeklyReset,
+      }))
+      expect(await health(app)).toMatchObject({ exhausted: [], exhaustedModels: [], spent: [] })
+      expect((await list(app)).exhausted).toEqual([])
+
+      // Priority routing resumes sending new conversations to work.
+      failingDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await post(app, {}, "conv-after-external-weekly-reset")).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it("lifts a weekly bench via GET /v1/usage/quota/all and preserves unrelated profiles", async () => {
+    const start = Date.now()
+    const weeklyReset = start + 3 * 24 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      for (const profile of ["work", "personal"]) {
+        rateLimitStore.record(profile, {
+          status: "rejected",
+          rateLimitType: "seven_day",
+          utilization: 1,
+          resetsAt: weeklyReset,
+        }, start)
+      }
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      failingDirs.add("prof-personal")
+      expect((await post(app, {}, "conv-both-weekly-capped")).status).toBe(429)
+      await waitForRefinement()
+      expect((await health(app)).exhausted.map(e => e.id).sort()).toEqual(["personal", "work"])
+
+      const later = start + 60_000
+      nowSpy.mockReturnValue(later)
+      __setFetchOAuthUsageOverride(async (opts) => ({
+        windows: [{
+          type: "seven_day",
+          utilization: opts?.profileId === "work" ? 0 : 1,
+          resetsAt: weeklyReset,
+        }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+      }))
+
+      const allRes = await app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect(allRes.status).toBe(200)
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["personal"])
+
+      failingDirs.delete("prof-work")
+      capturedEnvs = []
+      expect((await post(app, {}, "conv-work-resumed-from-all")).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it("lifts a 5h bench when a fresh post-mark reading shows five_hour below 100% with unchanged resetsAt", async () => {
+    const start = Date.now()
+    const fiveHourReset = start + 2 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "five_hour",
+        utilization: 1,
+        resetsAt: fiveHourReset,
+      }, start)
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "conv-5h-refusal")).status).toBe(200)
+      await waitForRefinement()
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      // Negative control: 7d low while 5h is still 100% must NOT lift.
+      const later = start + 10_000
+      nowSpy.mockReturnValue(later)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [
+          { type: "five_hour", utilization: 1, resetsAt: fiveHourReset },
+          { type: "seven_day", utilization: 0.05, resetsAt: start + 3 * 24 * 60 * 60_000 },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      // Positive control: 5h drops to 0.1 with unchanged resetsAt -> lifts.
+      const evenLater = start + 20_000
+      nowSpy.mockReturnValue(evenLater)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [
+          { type: "five_hour", utilization: 0.1, resetsAt: fiveHourReset },
+          { type: "seven_day", utilization: 0.05, resetsAt: start + 3 * 24 * 60 * 60_000 },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: evenLater,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhausted).toEqual([])
+      expect((await health(app)).spent).toEqual([])
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it("never lifts from a pre-mark snapshot, a stale snapshot, a weekly-reserve breach, billing_error, or an unidentified refusal", async () => {
+    const start = Date.now()
+    const weeklyReset = start + 3 * 24 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt: weeklyReset,
+      }, start)
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "conv-neg-controls")).status).toBe(200)
+      await waitForRefinement()
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+      process.env.MERIDIAN_WEEKLY_RESERVE = "work=20"
+
+      // Pre-mark snapshot
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: weeklyReset }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: start - 5_000,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      // Stale snapshot taken after mark
+      const later = start + 30_000
+      nowSpy.mockReturnValue(later)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: weeklyReset }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+        stale: true,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      // Below 100% but breaching weeklyReserve (20% reserve => threshold 80%)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [{ type: "seven_day", utilization: 0.85, resetsAt: weeklyReset }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      // Non-quota billing mark must never lift
+      const billingApp = createPoolApp()
+      rateLimitStore.clear()
+      failureMessage = SUBSCRIPTION_REFUSAL
+      await post(billingApp, {}, "conv-billing-mark")
+      await waitForRefinement()
+      expect((await health(billingApp)).exhausted).toEqual([
+        expect.objectContaining({ id: "work", reason: "billing_error" }),
+      ])
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [
+          { type: "five_hour", utilization: 0, resetsAt: start + 3600_000 },
+          { type: "seven_day", utilization: 0, resetsAt: weeklyReset },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later + 1_000,
+      }))
+      await billingApp.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(billingApp)).exhausted).toEqual([
+        expect.objectContaining({ id: "work", reason: "billing_error" }),
+      ])
+
+      // Unidentified quota refusal must never lift
+      const unknownApp = createPoolApp()
+      failureMessage = DEFAULT_FAILURE
+      await post(unknownApp, {}, "conv-unknown-mark")
+      await waitForRefinement()
+      expect((await health(unknownApp)).exhausted).toEqual([
+        expect.objectContaining({ id: "work", reason: "rate_limit_error" }),
+      ])
+      await unknownApp.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(unknownApp)).exhausted).toEqual([
+        expect.objectContaining({ id: "work", reason: "rate_limit_error" }),
+      ])
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it("lifts a per-model weekly bench independently when its bucket drops below 100% with unchanged resetsAt", async () => {
+    const start = Date.now()
+    const fableReset = start + 3 * 24 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      __setFetchOAuthUsageOverride(async (opts) => opts?.profileId === "work" ? {
+        windows: [
+          { type: "five_hour", utilization: 0.2, resetsAt: start + 60 * 60_000 },
+          { type: "seven_day", utilization: 0.4, resetsAt: fableReset },
+          { type: "seven_day_fable", utilization: 1, resetsAt: fableReset },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: start,
+      } : null)
+      failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+      const app = createPoolApp()
+      failingModelDirs.set("prof-work", "fable")
+      expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable before external reset", stream: false })).status).toBe(200)
+      await waitForRefinement()
+      expect((await health(app)).exhaustedModels).toEqual([
+        { id: "work", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" },
+      ])
+
+      const later = start + 60_000
+      nowSpy.mockReturnValue(later)
+      // Negative control: general seven_day low while seven_day_fable still 100%
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [
+          { type: "seven_day", utilization: 0.05, resetsAt: fableReset },
+          { type: "seven_day_fable", utilization: 1, resetsAt: fableReset },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect((await health(app)).exhaustedModels.map(m => [m.id, m.modelFamily])).toEqual([["work", "fable"]])
+
+      // Positive control: seven_day_fable drops to 0.0 with unchanged resetsAt
+      const evenLater = start + 120_000
+      nowSpy.mockReturnValue(evenLater)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [
+          { type: "seven_day", utilization: 0.05, resetsAt: fableReset },
+          { type: "seven_day_fable", utilization: 0, resetsAt: fableReset },
+        ],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: evenLater,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota?profile=work"))
+      expect(await health(app)).toMatchObject({ exhaustedModels: [], spent: [] })
+
+      failingModelDirs.clear()
+      capturedEnvs = []
+      expect((await postMessages(app, { model: "claude-fable-5-2", content: "fable after external reset", stream: false })).status).toBe(200)
+      expect(capturedEnvs).toHaveLength(1)
+      expect(capturedEnvs[0]).toContain("prof-work")
+    } finally {
+      nowSpy.mockRestore()
+    }
   }, 20_000)
 })
