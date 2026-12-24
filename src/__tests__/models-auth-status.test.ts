@@ -40,6 +40,7 @@ let execFileCalls = 0
 let execFileOptions: realChildProcess.ExecFileOptions | undefined
 let currentPayload = { loggedIn: true, email: "test@test.com", subscriptionType: "max" }
 let hungSpawns: Array<(err: Error | null, out: { stdout: string; stderr: string }) => void> = []
+let notifyHungSpawn: (() => void) | undefined
 
 function releaseHungSpawns(): void {
   const pending = hungSpawns
@@ -113,7 +114,7 @@ const syntheticChildProcess = {
       fixture.witnesses(error ? 1 : 0)
     }
     queueMicrotask(() => {
-      if (authBehavior === "hang") { hungSpawns.push(complete); return }
+      if (authBehavior === "hang") { hungSpawns.push(complete); notifyHungSpawn?.(); return }
       if (authBehavior === "fail") { complete(new Error("claude auth status failed"), { stdout: "", stderr: "" }); return }
       if (authBehavior === "timeout") { complete(timeoutError(), { stdout: "", stderr: "" }); return }
       if (authBehavior === "unreachable-stderr" || authBehavior === "unreachable-stdout") {
@@ -154,13 +155,14 @@ mock.module("../proxy/setup", () => ({
   isPluginlessOpenCodeRequest: () => false,
   notePluginlessOpenCodeRequest: () => undefined,
 }))
-// All store/SDK doubles are installed before production imports. Only the
-// mtime tests below name an owned synthetic .credentials.json file.
+// All store/SDK doubles are installed before production imports. The only
+// credential files the probe cache can inspect are in owned fixture directories.
 mock.module("../proxy/tokenRefresh", () => ({
   credentialsFilePathForProfile: (dir?: string) => {
     if (!dir) throw new Error("No default owner credential store in this fixture")
     return join(dir, ".credentials.json")
   },
+  keychainCredentialWriteVersion: () => 0,
   createPlatformCredentialStore: () => ({ read: async () => null,
     write: async () => { throw new Error("Fixture must not write credentials") } }),
   readStoredCredentialPresence: async () => "absent",
@@ -182,8 +184,10 @@ installLoggerMock(() => ({ claudeLog: () => undefined,
   withClaudeLogContext: (_ctx: unknown, callback: () => unknown) => callback() }))
 const savedAuthFixtureEnv = { ...process.env }
 const fixtureRoot = mkdtempSync(join(tmpdir(), "meridian-auth-status-owned-"))
+const defaultClaudeConfigDir = join(fixtureRoot, "default-claude")
 Object.assign(process.env, { MERIDIAN_CONFIG_DIR: join(fixtureRoot, "config"),
   MERIDIAN_SESSION_DIR: join(fixtureRoot, "sessions"), MERIDIAN_WORKDIR: fixtureRoot,
+  CLAUDE_CONFIG_DIR: defaultClaudeConfigDir,
   MERIDIAN_PROFILES: "[]", MERIDIAN_CREDENTIALS_READONLY: "1",
   MERIDIAN_NO_UPDATE_CHECK: "1", MERIDIAN_TELEMETRY_PERSIST: "0" })
 
@@ -264,12 +268,20 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     expect(execFileCalls).toBe(1)
   })
 
-  it("serves from cache within the TTL instead of re-running the CLI", async () => {
+  it("uses one subprocess before ten minutes and checks again at expiry", async () => {
     const p = nextProfile()
+    const now = Date.parse("2026-01-01T00:00:00Z")
+    setSystemTime(now)
     await getClaudeAuthStatusAsync(p)
+    setSystemTime(now + 599_999)
     expect(await getClaudeAuthStatusAsync(p)).toEqual(currentPayload)
-    // The point of the cache: one subprocess, not two.
+    await pendingAuthStatusRefresh(p)
     expect(execFileCalls).toBe(1)
+
+    setSystemTime(now + 600_000)
+    await getClaudeAuthStatusAsync(p)
+    await pendingAuthStatusRefresh(p)
+    expect(execFileCalls).toBe(2)
   })
 
   it("re-fetches once the TTL has expired", async () => {
@@ -455,7 +467,7 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     expect(execFileCalls).toBe(4)
 
     // A success resets the count: the next failure is retried after 5 s again.
-    advance(61_000)
+    advance(10 * 60_000 + 1_000)
     authBehavior = "fail"
     await getClaudeAuthStatusAsync(p)
     await pendingAuthStatusRefresh(p)
@@ -897,33 +909,31 @@ describe("auth-status warnings", () => {
 })
 
 /**
- * Credential-file mtime invalidation under MERIDIAN_CREDENTIALS_READONLY.
- *
- * A read-only instance never refreshes its own tokens, so the only thing that
- * ever changes its auth status is a rotation performed by the instance that
- * owns them. Time-based expiry alone would keep serving the pre-rotation
- * answer for up to a full TTL after one lands.
- *
- * Lives here rather than in credentials-readonly.test.ts because it asserts on
- * the real auth-status cache: four files in the main `bun test` run call
- * `mock.module("../proxy/models", …)`, which is global, so those assertions
- * only hold in this file's own isolated invocation.
+ * Drive the real cache in this file's isolated invocation, against only
+ * fabricated credentials and the synthetic subprocess boundary above.
  */
-describe("auth-status cache — credential mtime invalidation", () => {
+describe("auth-status cache — exact credential file invalidation", () => {
   let dir: string
   let credFile: string
+  const credentialTime = new Date("2025-12-01T00:00:00Z")
 
   beforeEach(() => {
     authBehavior = "success"
     execFileCalls = 0
+    currentPayload = { loggedIn: true, email: "test@test.com", subscriptionType: "max" }
     resetCachedClaudeAuthStatus()
+    setSystemTime(new Date("2026-01-01T00:00:00Z"))
     dir = mkdtempSync(join(tmpdir(), "meridian-readonly-mtime-"))
     credFile = join(dir, ".credentials.json")
-    // Fabricated placeholder — only the file's mtime matters here.
-    writeFileSync(credFile, JSON.stringify({ claudeAiOauth: { accessToken: "placeholder" } }))
+    writeFileSync(credFile, '{"claudeAiOauth":{"accessToken":"fixture-a"}}')
+    utimesSync(credFile, credentialTime, credentialTime)
   })
 
   afterEach(() => {
+    notifyHungSpawn = undefined
+    releaseHungSpawns()
+    setSystemTime()
+    process.env.CLAUDE_CONFIG_DIR = defaultClaudeConfigDir
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
     rmSync(dir, { recursive: true, force: true })
   })
@@ -965,16 +975,73 @@ describe("auth-status cache — credential mtime invalidation", () => {
     expect(await getClaudeAuthStatusAsync(p, overrides)).toEqual(currentPayload)
   })
 
-  it("leaves the time-based cache untouched when the flag is absent", async () => {
+  it("ignores changes to the inherited file when the profile probes its own directory", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "0"
+    process.env.CLAUDE_CONFIG_DIR = dir
     const p = nextProfile()
-    const overrides = { CLAUDE_CONFIG_DIR: dir }
+    const overrides = { CLAUDE_CONFIG_DIR: join(dir, "other-profile") }
 
     await getClaudeAuthStatusAsync(p, overrides)
-    expect(execFileCalls).toBe(1)
-
     ageCredentialFile()
     await getClaudeAuthStatusAsync(p, overrides)
+    await pendingAuthStatusRefresh(p)
     expect(execFileCalls).toBe(1)
+  })
+
+  it.each(["0", "1"])("does not serve a previous login after a same-mtime in-place rewrite (read-only=%s)", async mode => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = mode
+    process.env.CLAUDE_CONFIG_DIR = dir
+    expect((await getClaudeAuthStatusAsync())?.loggedIn).toBe(true)
+
+    const before = statSync(credFile, { bigint: true })
+    const deadline = performance.now() + 2_000
+    let after: typeof before
+    do {
+      writeFileSync(credFile, '{"claudeAiOauth":{"accessToken":"fixture-b"}}')
+      utimesSync(credFile, credentialTime, credentialTime)
+      after = statSync(credFile, { bigint: true })
+      if (after.ctimeNs !== before.ctimeNs) break
+      await new Promise(resolve => setTimeout(resolve, 1))
+    } while (performance.now() < deadline)
+    expect([after.dev, after.ino, after.size, after.mtimeNs]).toEqual([
+      before.dev, before.ino, before.size, before.mtimeNs,
+    ])
+    expect(after.ctimeNs).not.toBe(before.ctimeNs)
+    authBehavior = "exit1"
+
+    expect((await getClaudeAuthStatusAsync())?.loggedIn).toBe(false)
+    expect(getAuthCacheInfo().isFailure).toBe(false)
+    expect(execFileCalls).toBe(2)
+  })
+
+  it("rechecks a profile moved to a different credential path even when both files are missing", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    const p = nextProfile()
+    await getClaudeAuthStatusAsync(p, { CLAUDE_CONFIG_DIR: join(dir, "first") })
+
+    authBehavior = "fail"
+    expect(await getClaudeAuthStatusAsync(p, { CLAUDE_CONFIG_DIR: join(dir, "second") })).toBeNull()
+    expect(getAuthCacheInfo(p).isFailure).toBe(true)
+    expect(execFileCalls).toBe(2)
+  })
+
+  it("discards an in-flight answer when the credential changes before the child joins", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "0"
+    const p = nextProfile()
+    const overrides = { CLAUDE_CONFIG_DIR: dir }
+    const started = Promise.withResolvers<void>()
+    notifyHungSpawn = started.resolve
+    authBehavior = "hang"
+    const first = getClaudeAuthStatusAsync(p, overrides)
+    expect(await settledWithin(started.promise, 1_000)).not.toBe(NOT_SETTLED)
+
+    writeFileSync(credFile, '{"claudeAiOauth":{"accessToken":"fixture-replaced"}}')
+    releaseHungSpawns()
+    expect(await first).toBeNull()
+    authBehavior = "success"
+    currentPayload = { loggedIn: true, email: "new@test.com", subscriptionType: "team" }
+    expect(await getClaudeAuthStatusAsync(p, overrides)).toEqual(currentPayload)
+    expect(execFileCalls).toBe(2)
   })
 })
 
