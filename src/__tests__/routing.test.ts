@@ -914,5 +914,36 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
     ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })
     expect(ex.markModelIfMatching("work", "fable", modelInitial, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })).toBe(false)
     expect(ex.modelSnapshot()[0]?.until).toBe(T0 + 60_000)
+
+    // A shorter newer non-quota refusal bumps token so an earlier refinement is rejected.
+    ex.forgetProfileWide("work")
+    ex.mark("work", T0 + 120_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    const beforeNonQuota = ex.markIdentity("work")!
+    ex.mark("work", T0 + 30_000, "billing_error", { markedAt: T0 + 1_000, quota: false })
+    expect(ex.markIdentity("work")?.token).not.toBe(beforeNonQuota.token)
+    expect(ex.markIfMatching("work", beforeNonQuota, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 120_000)
+
+    // A same-millisecond second quota refusal (shorter or longer) bumps token too.
+    ex.forgetProfileWide("work")
+    ex.mark("work", T0 + 120_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    const beforeSameMsShorter = ex.markIdentity("work")!
+    ex.mark("work", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    expect(ex.markIdentity("work")?.token).not.toBe(beforeSameMsShorter.token)
+    expect(ex.markIfMatching("work", beforeSameMsShorter, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 120_000)
+
+    const beforeSameMsLonger = ex.markIdentity("work")!
+    ex.mark("work", T0 + 180_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    expect(ex.markIdentity("work")?.token).not.toBe(beforeSameMsLonger.token)
+    expect(ex.markIfMatching("work", beforeSameMsLonger, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 180_000)
+
+    // expected === null writes only when no active profile-wide mark exists.
+    ex.forgetProfileWide("work")
+    expect(ex.markIfMatching("work", null, T0 + 90_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(true)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 90_000)
+    expect(ex.markIfMatching("work", null, T0 + 300_000, "rate_limit_error", { markedAt: T0 + 1_000, buckets: ["seven_day"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 90_000)
   })
 })

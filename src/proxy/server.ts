@@ -2156,8 +2156,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               refinedProfileTargets.push(id)
             }
           } else if (model && intactModelTargets.has(id)) {
-            priorityExhaustion.mark(id, until, "rate_limit_error", meta)
-            refinedProfileTargets.push(id)
+            if (priorityExhaustion.markIfMatching(id, null, until, "rate_limit_error", meta)) {
+              refinedProfileTargets.push(id)
+            }
           }
         }
         if (refinedProfileTargets.length > 0) {

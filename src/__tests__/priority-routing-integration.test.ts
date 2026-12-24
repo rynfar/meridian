@@ -893,6 +893,73 @@ describe("priority routing", () => {
       }
     }, 20_000)
 
+    it("a delayed model refinement does not extend an account-wide mark that arrived mid-fetch", async () => {
+      const start = Date.now()
+      const fableReset = start + 2 * 24 * 60 * 60_000
+      const refinedAccountReset = start + 4 * 24 * 60 * 60_000
+      const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+      const refineStarted = Promise.withResolvers<void>()
+      const refineRelease = Promise.withResolvers<void>()
+      try {
+        failingDirs.delete("prof-work")
+        failingModelDirs.set("prof-work", "fable")
+        failureMessage = "Claude Code returned an error result: You've hit your Fable limit"
+        __setFetchOAuthUsageOverride(async (opts) => {
+          if (opts?.profileId !== "work") return null
+          refineStarted.resolve()
+          await refineRelease.promise
+          return {
+            windows: [
+              { type: "seven_day_fable", utilization: 1, resetsAt: fableReset },
+              { type: "seven_day", utilization: 1, resetsAt: refinedAccountReset },
+            ],
+            extraUsage: null,
+            bankedResets: null,
+            fetchedAt: start + 1_000,
+          }
+        })
+        const app = createTwinApp()
+        const fableRes = await postMessages(app, { model: "claude-fable-5-2", content: "delayed model refinement race", stream: false })
+        expect(fableRes.status).toBe(200)
+        await refineStarted.promise
+        expect(await exhaustedMarks(app)).toEqual([])
+
+        // While work's model refinement is in flight, both work and twin receive account-wide marks.
+        nowSpy.mockReturnValue(start + 2_000)
+        failingModelDirs.clear()
+        failingDirs.add("prof-work")
+        failingDirs.add("twin-of-w")
+        failureMessage = SUBSCRIPTION_REFUSAL
+        const billingRes = await postMessages(app, { model: "claude-opus-4-1", content: "mid-fetch account-wide refusal", stream: false })
+        expect(billingRes.status).toBe(200)
+        const marksBeforeRelease = (await exhaustedMarks(app)).sort((a, b) => a.id.localeCompare(b.id))
+        expect(marksBeforeRelease.map(m => [m.id, m.reason])).toEqual([
+          ["twin", "billing_error"],
+          ["work", "billing_error"],
+        ])
+        expect(marksBeforeRelease.every(m => m.until < refinedAccountReset)).toBe(true)
+
+        // Release delayed model refinement: model marks refine, account-wide marks stay untouched.
+        refineRelease.resolve()
+        await Bun.sleep(50)
+        const health = await (await app.fetch(new Request("http://localhost/profiles/health"))).json() as {
+          exhausted: Array<{ id: string; until: number; reason: string }>
+          exhaustedModels: Array<{ id: string; modelFamily: string; until: number; reason: string }>
+        }
+        expect(health.exhausted.sort((a, b) => a.id.localeCompare(b.id))).toEqual(marksBeforeRelease)
+        expect(health.exhaustedModels.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+          { id: "twin", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" },
+          { id: "work", modelFamily: "fable", until: fableReset, reason: "rate_limit_error" },
+        ])
+      } finally {
+        refineRelease.resolve()
+        nowSpy.mockRestore()
+        rateLimitStore.clear()
+        resetOAuthUsageCache()
+        __setFetchOAuthUsageOverride(async () => null)
+      }
+    }, 20_000)
+
     it("a per-model weekly refusal benches the twin for that model only", async () => {
       failingDirs.delete("prof-work")
       failingModelDirs.set("prof-work", "fable")

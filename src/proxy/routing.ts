@@ -365,16 +365,20 @@ export class ProfileExhaustion {
     return { token: entry.token, markedAt: entry.markedAt }
   }
 
-  /** Refine a profile-wide mark only if the exact captured mark is still live. */
+  /** Refine a profile-wide mark only if the exact captured mark is still live, or absent when `expected` is `null`. */
   markIfMatching(
     id: string,
-    expected: ExhaustionMarkIdentity,
+    expected: ExhaustionMarkIdentity | null,
     until: number,
     reason: string,
     opts?: ExhaustionMarkOptions,
   ): boolean {
     const current = this.markIdentity(id)
-    if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) return false
+    if (expected === null) {
+      if (current) return false
+    } else if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) {
+      return false
+    }
     this.mark(id, until, reason, opts)
     return true
   }
@@ -516,6 +520,7 @@ export class ProfileExhaustion {
         : live.markedAt
       return {
         ...live,
+        token: ++this.nextToken,
         markedAt: nextMarkedAt,
         buckets: mergedBuckets,
         nonQuotaUntil,
@@ -529,7 +534,7 @@ export class ProfileExhaustion {
       ? Math.max(live.markedAt, markedAt)
       : markedAt
     return {
-      token: live?.token ?? ++this.nextToken,
+      token: ++this.nextToken,
       until,
       reason,
       markedAt: nextMarkedAt,
