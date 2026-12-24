@@ -24,23 +24,37 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { envBool } from "../env"
 import {
-  createManualOAuthSession,
+  buildAuthorizeUrl,
+  createOAuthPkce,
   createProfileSlotAsync,
   exchangeAuthorizationCodeForCredentials,
   isValidProfileId,
+  OAUTH_REDIRECT_URI,
   parseAuthorizationCodeInput,
   profileConfigDirFor,
   loadProfileIds,
 } from "./profileCli"
-import { LOGIN_TTL_MS } from "./profileLogin"
+import {
+  isLoopbackCallbackInput,
+  LOGIN_RESULT_TTL_MS,
+  LOGIN_TTL_MS,
+  loopbackRedirectUriForPort,
+  resolveLoopbackRedirectUri,
+  type CallbackParams,
+  type LoginMode,
+} from "./profileLogin"
 import { getEffectiveProfiles, type ProfileConfig } from "./profiles"
 
-interface PendingAdd {
-  profileId: string
-  claudeConfigDir: string
-  codeVerifier: string
-  state: string
-  expiresAt: number
+type AddLoopbackDecision = "direct" | "probe" | "unavailable"
+
+type PendingAdd = {
+  readonly profileId: string
+  readonly claudeConfigDir: string
+  readonly codeVerifier: string
+  readonly state: string
+  readonly expiresAt: number
+  readonly owner?: object
+  readonly loopbackRedirectUri?: string
 }
 
 /**
@@ -49,13 +63,18 @@ interface PendingAdd {
  * verifier is half of the proof and must not travel to the browser holding
  * the other half.
  *
- * At most one entry per profile id: starting a second sign-in for the same name
+ * At most one entry per app and profile id: starting a second sign-in for the same name
  * SUPERSEDES the first (see `startProfileAdd`). Nothing is on disk between
  * `/start` and `/complete`. In-flight exchanges no longer have a reservation;
  * isolated credential stores keep a later rejected completion from changing
  * the credentials of whichever creation published the slot first.
  */
 const pendingAdds = new Map<string, PendingAdd>()
+const addIdByState = new Map<string, string>()
+const addProgress = new Map<string, Readonly<{ owner?: object }> & (
+  | { readonly report: WaitingAddStatus; readonly expiresAt?: never }
+  | { readonly report: FinishedAddStatus; readonly expiresAt: number }
+)>()
 
 export type AddErrorCode =
   | "credentials_readonly"
@@ -65,6 +84,7 @@ export type AddErrorCode =
   | "expired_add"
   | "no_code"
   | "state_mismatch"
+  | "login_denied"
   | "exchange_failed"
   | "write_failed"
   | "create_failed"
@@ -88,6 +108,11 @@ export interface StartAddSuccess {
   profileId: string
   addId: string
   authorizeUrl: string
+  readonly mode: LoginMode
+  readonly decision: AddLoopbackDecision
+  readonly pasteAuthorizeUrl: string
+  readonly loopbackAuthorizeUrl?: string
+  readonly loopbackProbeUrl?: string
   expiresAt: number
 }
 
@@ -101,6 +126,9 @@ export interface StartAddParams {
   profiles: ProfileConfig[] | undefined
   profileId: string
   now?: number
+  readonly owner?: object
+  readonly hostHeader?: string
+  readonly serverPort?: number
 }
 
 export interface CompleteAddParams {
@@ -108,11 +136,32 @@ export interface CompleteAddParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  readonly owner?: object
+}
+
+type WaitingAddStatus = { readonly status: "waiting"; readonly profileId: string }
+type FinishedAddStatus =
+  | { readonly status: "completed"; readonly profileId: string }
+  | { readonly status: "failed"; readonly profileId: string; readonly code: AddErrorCode; readonly error: string }
+
+export type AddStatusReport = WaitingAddStatus | FinishedAddStatus
+
+const expiredAdd = {
+  ok: false, code: "expired_add", status: 410,
+  message: "This sign-in is no longer open — it expired, or it was already completed. Start it again.",
+} as const
+
+function removePendingAdd(id: string, add: PendingAdd): void {
+  pendingAdds.delete(id)
+  addIdByState.delete(add.state)
 }
 
 function prune(now: number): void {
   for (const [id, add] of pendingAdds) {
-    if (add.expiresAt <= now) pendingAdds.delete(id)
+    if (add.expiresAt <= now) removePendingAdd(id, add)
+  }
+  for (const [id, progress] of addProgress) {
+    if (progress.expiresAt !== undefined && progress.expiresAt <= now) addProgress.delete(id)
   }
 }
 
@@ -190,25 +239,42 @@ export function startProfileAdd(params: StartAddParams): StartAddSuccess | AddFa
   // A second sign-in for the same name REPLACES the first rather than being
   // refused. Cancelling the panel, reloading the page or closing the tab all
   // abandon a sign-in without telling the server, so refusing here would lock
-  // the name out for the full TTL with no way for the user to release it. One
-  // pending entry per name still holds; an already in-flight exchange instead
-  // competes at slot creation without sharing a credential store.
+  // the name out for the full TTL. An in-flight exchange instead competes at
+  // slot creation without sharing a credential store.
   for (const [id, pending] of pendingAdds) {
-    if (pending.profileId === profileId) pendingAdds.delete(id)
+    if (pending.profileId === profileId && pending.owner === params.owner) removePendingAdd(id, pending)
   }
 
-  const session = createManualOAuthSession()
+  const { state, codeVerifier, codeChallenge } = createOAuthPkce()
+  const hostHeader = params.hostHeader
+  const directRedirectUri = hostHeader && /^(?:localhost|127\.0\.0\.1)(?::[0-9]+)?$/i.test(hostHeader)
+    ? resolveLoopbackRedirectUri(hostHeader)
+    : undefined
+  const loopbackRedirectUri = directRedirectUri ?? loopbackRedirectUriForPort(params.serverPort)
+  const pasteAuthorizeUrl = buildAuthorizeUrl({ codeChallenge, state, redirectUri: OAUTH_REDIRECT_URI })
+  const decision: AddLoopbackDecision = directRedirectUri ? "direct" : loopbackRedirectUri ? "probe" : "unavailable"
+  const loopbackAuthorizeUrl = loopbackRedirectUri
+    ? buildAuthorizeUrl({ codeChallenge, state, redirectUri: loopbackRedirectUri })
+    : undefined
   const addId = randomBytes(16).toString("base64url")
   const expiresAt = now + LOGIN_TTL_MS
   pendingAdds.set(addId, {
-    profileId,
+    profileId, codeVerifier, state, expiresAt, owner: params.owner, loopbackRedirectUri,
     claudeConfigDir: profileConfigDirFor(profileId),
-    codeVerifier: session.codeVerifier,
-    state: session.state,
-    expiresAt,
   })
+  const loopbackProbeUrl = loopbackRedirectUri ? new URL("/profiles/add/status", loopbackRedirectUri) : undefined
+  if (loopbackProbeUrl) {
+    addIdByState.set(state, addId)
+    loopbackProbeUrl.searchParams.set("addId", addId)
+  }
 
-  return { ok: true, profileId, addId, authorizeUrl: session.authorizeUrl, expiresAt }
+  const mode: LoginMode = decision === "direct" ? "redirect" : "paste"
+  return {
+    ok: true, profileId, addId, expiresAt, mode, decision, pasteAuthorizeUrl,
+    authorizeUrl: (mode === "redirect" ? loopbackAuthorizeUrl : undefined) ?? pasteAuthorizeUrl,
+    ...(loopbackAuthorizeUrl ? { loopbackAuthorizeUrl } : {}),
+    ...(loopbackProbeUrl ? { loopbackProbeUrl: loopbackProbeUrl.href } : {}),
+  }
 }
 
 /**
@@ -225,14 +291,7 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
   prune(now)
 
   const pending = pendingAdds.get(params.addId)
-  if (!pending) {
-    return {
-      ok: false,
-      code: "expired_add",
-      status: 410,
-      message: "This sign-in is no longer open — it expired, or it was already completed. Start it again.",
-    }
-  }
+  if (!pending || pending.owner !== params.owner) return expiredAdd
 
   // Parsed before the pending entry is consumed: a mistyped paste should not
   // force the user back through Anthropic's sign-in.
@@ -247,10 +306,73 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
     }
   }
 
-  // Consumed BEFORE the exchange: deleting first is what makes single-use hold
-  // against two completions racing the same id.
-  pendingAdds.delete(params.addId)
+  const loopbackPaste = isLoopbackCallbackInput(params.input)
+  if ((loopbackPaste || parsed.state !== undefined) && parsed.state !== pending.state) {
+    return {
+      ok: false, code: "state_mismatch", status: 400, retryable: true,
+      message: "OAuth state did not match this sign-in. Paste the code from the tab this sign-in opened.",
+    }
+  }
+  const redirectUri = loopbackPaste ? pending.loopbackRedirectUri : OAUTH_REDIRECT_URI
+  if (!redirectUri) {
+    return {
+      ok: false, code: "invalid_request", status: 400, retryable: true,
+      message: "This sign-in did not issue a localhost callback. Paste the code Claude showed you instead.",
+    }
+  }
+  return exchangeProfileAdd(params.addId, pending, { code: parsed.code, redirectUri, fetchFn: params.fetchFn, now: params.now })
+}
 
+export async function completeProfileAddFromCallback(params: CallbackParams & { readonly owner?: object }): Promise<CompleteAddSuccess | AddFailure> {
+  const now = params.now ?? Date.now()
+  const addId = params.state ? addIdByState.get(params.state) : undefined
+  const pending = addId ? pendingAdds.get(addId) : undefined
+  if (!addId || !pending?.loopbackRedirectUri || pending.owner !== params.owner || pending.expiresAt <= now) return expiredAdd
+
+  if (params.error || !params.code) {
+    const failure: AddFailure = params.error
+      ? { ok: false, code: "login_denied", status: 400, message: "Claude did not authorize this sign-in. Start the add again." }
+      : { ok: false, code: "no_code", status: 400, message: "That sign-in came back without an authorization code. Start the add again." }
+    removePendingAdd(addId, pending)
+    finishAdd(addId, pending, { now, result: failure })
+    return failure
+  }
+  return exchangeProfileAdd(addId, pending, { code: params.code, redirectUri: pending.loopbackRedirectUri, fetchFn: params.fetchFn, now: params.now })
+}
+
+function finishAdd(addId: string, add: PendingAdd, outcome: { readonly now: number; readonly result: CompleteAddSuccess | AddFailure }): void {
+  const { profileId, owner } = add
+  const { now, result } = outcome
+  addProgress.set(addId, {
+    owner, expiresAt: now + LOGIN_RESULT_TTL_MS,
+    report: result.ok ? { status: "completed", profileId } : { status: "failed", profileId, code: result.code, error: result.message },
+  })
+}
+
+type AddGrant = {
+  readonly code: string
+  readonly redirectUri: string
+  readonly fetchFn?: typeof fetch
+  readonly now?: number
+}
+
+async function exchangeProfileAdd(addId: string, pending: PendingAdd, grant: AddGrant): Promise<CompleteAddSuccess | AddFailure> {
+  // Drop both redemption handles before awaiting the provider. Status stays
+  // readable without retaining the verifier in the progress map.
+  removePendingAdd(addId, pending)
+  addProgress.set(addId, { owner: pending.owner, report: { status: "waiting", profileId: pending.profileId } })
+  let result: CompleteAddSuccess | AddFailure = {
+    ok: false, code: "create_failed", status: 500, message: "Could not create the profile. Start again.",
+  }
+  try {
+    result = await createSignedInProfile(pending, grant)
+    return result
+  } finally {
+    finishAdd(addId, pending, { now: grant.now ?? Date.now(), result })
+  }
+}
+
+async function createSignedInProfile(pending: PendingAdd, grant: AddGrant): Promise<CompleteAddSuccess | AddFailure> {
   let claudeConfigDir: string
   try {
     const parent = dirname(pending.claudeConfigDir)
@@ -258,36 +380,25 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
     // The dot excludes this namespace from valid CLI profile names. mkdtemp
     // reserves it exclusively even across independent Meridian processes.
     claudeConfigDir = mkdtempSync(join(parent, ".add-"))
-  } catch (err) {
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
     return {
       ok: false, code: "write_failed", status: 500,
-      message: `Could not create a credential directory: ${err instanceof Error ? err.message : String(err)}`,
+      message: "Could not create a credential directory for the new profile.",
     }
   }
 
   const exchange = await exchangeAuthorizationCodeForCredentials({
-    code: parsed.code,
-    returnedState: parsed.state,
+    code: grant.code,
     sessionState: pending.state,
     codeVerifier: pending.codeVerifier,
     claudeConfigDir,
-    fetchFn: params.fetchFn,
+    redirectUri: grant.redirectUri,
+    fetchFn: grant.fetchFn,
   })
 
   if (!exchange.ok) {
     rmSync(claudeConfigDir, { recursive: true, force: true })
-    if (exchange.reason === "state_mismatch") {
-      // Rejected locally — nothing was spent, so put the reservation back and
-      // let the user paste from the right tab.
-      pendingAdds.set(params.addId, pending)
-      return {
-        ok: false,
-        code: "state_mismatch",
-        status: 400,
-        message: "OAuth state did not match this sign-in. Paste the code from the tab this sign-in opened.",
-        retryable: true,
-      }
-    }
     if (exchange.reason === "write_failed") {
       return {
         ok: false,
@@ -327,11 +438,19 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
       ok: false,
       code: "create_failed",
       status: 500,
-      message: `Signed in, but "${pending.profileId}" could not be written to profiles.json (${created.message}). Start again.`,
+      message: `Signed in, but "${pending.profileId}" could not be written to profiles.json. Start again.`,
     }
   }
 
   return { ok: true, profileId: created.profile.id, claudeConfigDir }
+}
+
+export function getProfileAddStatus(addId: string, now = Date.now(), owner?: object): AddStatusReport | null {
+  prune(now)
+  const pending = pendingAdds.get(addId)
+  if (pending) return pending.owner === owner ? { status: "waiting", profileId: pending.profileId } : null
+  const progress = addProgress.get(addId)
+  return progress && progress.owner === owner ? progress.report : null
 }
 
 export function pendingAddCount(): number {
@@ -341,4 +460,6 @@ export function pendingAddCount(): number {
 /** Drop all pending creations — for testing only. */
 export function resetPendingAdds(): void {
   pendingAdds.clear()
+  addIdByState.clear()
+  addProgress.clear()
 }

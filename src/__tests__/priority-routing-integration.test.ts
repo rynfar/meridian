@@ -3210,6 +3210,12 @@ describe("keyless priority affinity", () => {
 })
 
 describe("re-authenticated profile unbenching (#1385)", () => {
+  const workRenewalIdentity = {
+    accountUuid: "11111111-1111-4111-8111-111111111111",
+    organizationUuid: "00000000-0000-4000-8000-000000000001",
+    name: "Work fixture",
+    email: null,
+  } as const
   let storeOverride: { mockRestore(): void }
   let tempDir = ""
   let originalFetch: typeof globalThis.fetch
@@ -3262,6 +3268,31 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     )
     globalThis.fetch = syntheticFetch
     expect(globalThis.fetch).toBe(syntheticFetch)
+  }
+
+  function stubWorkRenewal(workDir: string): void {
+    process.env.MERIDIAN_CONFIG_DIR = join(tempDir, "meridian")
+    const accessToken = "fixture-work-prior-access"
+    const expiresAt = Date.now() - 60_000
+    writeFileSync(join(workDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+      accessToken, refreshToken: "fixture-work-prior-refresh", expiresAt, subscriptionType: "max",
+    } }), { mode: 0o600 })
+    rememberOrganization("work", workRenewalIdentity, expiresAt, {
+      storeKey: createOwnedCredentialStore(tempDir, workDir).refreshKey, accessToken,
+    })
+
+    const oauthFetch = globalThis.fetch
+    globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input) !== "https://api.anthropic.com/api/oauth/profile") return oauthFetch(input, init)
+      if (new Headers(init?.headers).get("authorization") !== "Bearer fresh-access-token") {
+        return new Response(null, { status: 401 })
+      }
+      return Response.json({
+        account: { uuid: workRenewalIdentity.accountUuid },
+        organization: { uuid: workRenewalIdentity.organizationUuid, name: workRenewalIdentity.name,
+          organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+      })
+    }, { preconnect: oauthFetch.preconnect })
   }
 
   function createReauthTestApp(): { app: TestApp; workDir: string; personalDir: string } {
@@ -3323,6 +3354,7 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     savedEnv.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS
     savedEnv.MERIDIAN_CREDENTIALS_READONLY = process.env.MERIDIAN_CREDENTIALS_READONLY
     savedEnv.MERIDIAN_CLAUDE_EXTRA_USAGE = process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+    savedEnv.MERIDIAN_CONFIG_DIR = process.env.MERIDIAN_CONFIG_DIR
     savedEnv.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR
     delete process.env.CLAUDE_CONFIG_DIR
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
@@ -3690,7 +3722,7 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       resetsAt,
     })
     failingDirs.add("prof-work")
-    const { app } = createReauthTestApp()
+    const { app, workDir } = createReauthTestApp()
 
     const first = await post(app, {}, "conv-1 before reauth")
     expect(first.status).toBe(200)
@@ -3708,6 +3740,7 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     expect(capturedEnvs.every((e) => e.includes("prof-personal"))).toBe(true)
 
     // Re-authenticate work via /profiles/login/start + /profiles/login/complete.
+    stubWorkRenewal(workDir)
     const started = await app.fetch(new Request("http://localhost/profiles/login/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3716,7 +3749,6 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     expect(started.status).toBe(200)
     const { loginId } = await started.json() as { loginId: string }
 
-    stubOAuthEndpoints(200)
     const completed = await app.fetch(new Request("http://localhost/profiles/login/complete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3743,12 +3775,13 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       resetsAt,
     })
     failingDirs.add("prof-work")
-    const { app } = createReauthTestApp()
+    const { app, workDir } = createReauthTestApp()
 
     expect((await post(app, {}, "callback conv-1")).status).toBe(200)
     expect((await healthSnapshots(app)).exhausted.map((e) => e.id)).toEqual(["work"])
     expect((await healthSnapshots(app)).spent.map((s) => s.profileId)).toEqual(["work"])
 
+    stubWorkRenewal(workDir)
     const started = await app.fetch(new Request("http://localhost/profiles/login/start", {
       method: "POST",
       headers: { "Content-Type": "application/json", host: "127.0.0.1:3457" },
@@ -3757,7 +3790,6 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     const { authorizeUrl } = await started.json() as { authorizeUrl: string }
     const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
 
-    stubOAuthEndpoints(200)
     const callbackRes = await app.fetch(
       new Request(`http://localhost/callback?code=loopback-code&state=${encodeURIComponent(state)}`),
     )

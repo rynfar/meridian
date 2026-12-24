@@ -97,12 +97,10 @@ export function planFieldsMissing(fields: OAuthPlanFields | null | undefined): b
   return !fields.rateLimitTier && !fields.seatTier
 }
 
-/**
- * Best-effort plan lookup for a valid access token. Never throws and never
- * fails its caller: a profile whose plan is unknown is strictly better than no
- * profile at all, and every consumer already treats it as optional.
- */
-export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof fetch = fetch): Promise<OAuthPlanFields> {
+export async function fetchOAuthProfile(accessToken: string, fetchFn: typeof fetch = fetch, diagnostics = true): Promise<{
+  readonly body: OAuthProfileResponse | null
+  readonly plan: OAuthPlanFields
+} | null> {
   let response: Response
   try {
     response = await fetchFn(OAUTH_PROFILE_URL, {
@@ -112,33 +110,44 @@ export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof 
         "Cache-Control": "no-cache",
       },
       signal: AbortSignal.timeout(10_000),
+      ...(diagnostics ? {} : { redirect: "error" }),
     })
   } catch (err) {
-    claudeLog("auth.profile_request_failed", { error: String(err) })
-    console.warn(`[meridian] Could not read the account plan: ${err instanceof Error ? err.message : err}`)
-    return {}
+    if (diagnostics) {
+      claudeLog("auth.profile_request_failed", { error: String(err) })
+      console.warn(`[meridian] Could not read the account plan: ${err instanceof Error ? err.message : err}`)
+    }
+    return null
   }
 
   if (!response.ok) {
-    claudeLog("auth.profile_bad_response", { status: response.status })
-    console.warn(`[meridian] Could not read the account plan (${response.status}).`)
-    return {}
+    if (diagnostics) {
+      claudeLog("auth.profile_bad_response", { status: response.status })
+      console.warn(`[meridian] Could not read the account plan (${response.status}).`)
+    }
+    return null
   }
 
-  let profile: OAuthProfileResponse
+  let profile: OAuthProfileResponse | null
   try {
     profile = await response.json() as OAuthProfileResponse
   } catch (err) {
-    claudeLog("auth.profile_parse_failed", { error: String(err) })
-    console.warn(`[meridian] Account plan response was not valid JSON: ${err instanceof Error ? err.message : err}`)
-    return {}
+    if (diagnostics) {
+      claudeLog("auth.profile_parse_failed", { error: String(err) })
+      console.warn(`[meridian] Account plan response was not valid JSON: ${err instanceof Error ? err.message : err}`)
+    }
+    return null
   }
 
   const plan = extractPlanFields(profile)
-  claudeLog("auth.profile_discovered", {
+  if (diagnostics) claudeLog("auth.profile_discovered", {
     fields: authFieldPaths(profile),
     payload: describeAuthFields(profile),
     plan,
   })
-  return plan
+  return { body: profile, plan }
+}
+
+export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof fetch = fetch): Promise<OAuthPlanFields> {
+  return (await fetchOAuthProfile(accessToken, fetchFn))?.plan ?? {}
 }

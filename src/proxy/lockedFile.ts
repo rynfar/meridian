@@ -34,11 +34,14 @@ export function withFileLockSync<T>(file: string, busy: string, operation: () =>
   }
 }
 
-export async function withFileLock<T>(file: string, busy: string, operation: () => T): Promise<T> {
+export async function withFileLock<T>(file: string, busy: string, operation: () => T | Promise<T>): Promise<T> {
   const deadline = Date.now() + LOCK_WAIT_MS
   for (;;) {
     const fd = acquire(file)
-    if (fd !== undefined) return locked(file, fd, operation)
+    if (fd !== undefined) {
+      try { return await operation() }
+      finally { closeSync(fd); unlinkSync(`${file}.lock`) }
+    }
     if (Date.now() >= deadline) throw new Error(busy)
     await new Promise<void>(resolve => setTimeout(resolve, 10))
   }
