@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.102.0](https://github.com/rynfar/meridian/compare/meridian-v1.101.0...meridian-v1.102.0) (2026-12-24)
+
+
+### Features
+
+* show last-30-day account cost on the home page ([#1707](https://github.com/rynfar/meridian/issues/1707)) ([881f594](https://github.com/rynfar/meridian/commit/881f594e0281176d9f3d90acf860dc1384323f0e))
+
 ## [1.101.0](https://github.com/rynfar/meridian/compare/meridian-v1.100.0...meridian-v1.101.0) (2026-12-24)
 
 
