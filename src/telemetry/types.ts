@@ -271,9 +271,21 @@ export interface RouteSummary {
   byProfile: Record<string, RouteProfileTally>
 }
 
+/** Lightweight cost-only summary returned by `GET /telemetry/summary?view=cost`. */
+export interface TelemetryCostSummary {
+  /** Time window these stats cover */
+  windowMs: number
+  /** Whether the store may have dropped rows inside the window */
+  truncated: boolean
+  /** Estimated cost of the window's usage at static API list prices */
+  costEstimate: CostEstimate
+}
+
 export interface TelemetrySummary {
   /** Time window these stats cover */
   windowMs: number
+  /** Whether the summary hit its row bound or retention may have dropped rows in the window */
+  truncated: boolean
   /** Total requests in the window */
   totalRequests: number
   /** Requests that returned an error */
@@ -423,6 +435,8 @@ export interface ITelemetryStore {
   getLastForSession(sdkSessionId: string): RequestMetric | undefined
   /** Compute aggregate statistics over a time window. */
   summarize(windowMs?: number): TelemetrySummary
+  /** Compute cost estimates over all non-keepalive rows in a time window. */
+  summarizeCost?(windowMs?: number): TelemetryCostSummary
   /** Clear all stored metrics. */
   clear(): void
 }

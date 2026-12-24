@@ -79,7 +79,24 @@ export function createTelemetryRoutes(deps: TelemetryRouteDeps = {}) {
 
   // Aggregate summary
   routes.get("/summary", (c) => {
-    const windowMs = Number.parseInt(c.req.query("window") || "3600000", 10) // default 1 hour
+    const rawWindow = Number.parseInt(c.req.query("window") || "3600000", 10) // default 1 hour
+    const windowMs = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : 3600000
+
+    if (c.req.query("view") === "cost") {
+      try {
+        if (telemetryStore.summarizeCost) {
+          return c.json(telemetryStore.summarizeCost(windowMs))
+        }
+        const summary = telemetryStore.summarize(windowMs)
+        return c.json({
+          windowMs: summary.windowMs,
+          truncated: summary.truncated,
+          costEstimate: summary.costEstimate,
+        })
+      } catch {
+        return c.json({ error: "telemetry summary unavailable" }, 503)
+      }
+    }
 
     const summary = telemetryStore.summarize(windowMs)
     const sessionTree = deps.getSessionTree?.()

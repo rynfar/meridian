@@ -213,6 +213,44 @@ describe("MemoryTelemetryStore.summarize", () => {
     // TTFB should only include non-null values
     expect(summary.ttfb.p50).toBe(100)
   })
+
+  it("reports truncated when a full ring may have evicted rows inside the window", () => {
+    const ring = new MemoryTelemetryStore(3)
+    const now = Date.now()
+    ring.record(makeMetric({ timestamp: now - 5_000, profileId: "old", inputTokens: 1000 }))
+    ring.record(makeMetric({ timestamp: now - 4_000, profileId: "a", inputTokens: 1000 }))
+    // Not full yet: nothing has been evicted.
+    expect(ring.summarize(60_000).truncated).toBe(false)
+    expect(ring.summarizeCost(60_000).truncated).toBe(false)
+
+    // Full ring whose oldest retained row is newer than since: conservative truncated=true.
+    ring.record(makeMetric({ timestamp: now - 3_000, profileId: "a", inputTokens: 1000 }))
+    expect(ring.summarize(60_000).truncated).toBe(true)
+    expect(ring.summarizeCost(60_000).truncated).toBe(true)
+
+    // Evict "old" inside the 60s window.
+    ring.record(makeMetric({ timestamp: now - 2_000, profileId: "a", inputTokens: 1000 }))
+    expect(ring.summarize(60_000).truncated).toBe(true)
+    expect(ring.summarizeCost(60_000).truncated).toBe(true)
+
+    // Narrow window fully covered by retained rows is not truncated.
+    expect(ring.summarize(3_000).truncated).toBe(false)
+    expect(ring.summarizeCost(3_000).truncated).toBe(false)
+  })
+
+  it("summarizeCost excludes keepalive beats and rows outside [since, now]", () => {
+    const now = Date.now()
+    store.record(makeMetric({ timestamp: now - 120_000, profileId: "acct" }))
+    store.record(makeMetric({ timestamp: now - 500, profileId: "acct", requestSource: "cache-keepalive", inputTokens: 100_000 }))
+    store.record(makeMetric({ timestamp: now - 100, profileId: "acct", requestModel: "claude-opus-4-8", inputTokens: 1_000_000 }))
+    store.record(makeMetric({ timestamp: now + 60_000, profileId: "future", inputTokens: 1_000_000 }))
+
+    const cost = store.summarizeCost(60_000)
+    expect(cost.windowMs).toBe(60_000)
+    expect(cost.truncated).toBe(false)
+    expect(cost.costEstimate.byProfile).toEqual({ acct: { requests: 1, estimatedUsd: 5 } })
+    expect(cost.costEstimate.totalUsd).toBe(5)
+  })
 })
 
 describe("MemoryDiagnosticLogStore capacity", () => {

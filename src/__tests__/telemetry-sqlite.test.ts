@@ -460,6 +460,17 @@ describe("SqliteTelemetryStore — memory-store parity for newer fields", () => 
     expect(without.envelopeViolations).toBeUndefined()
   })
 
+  it("summarize over 30 days includes traffic older than 24 hours", () => {
+    const { telemetry: telemetryStore, close } = createSqliteStores(join(tmpDir, "month.db"), 30)
+    const now = Date.now()
+    telemetryStore.record(makeMetric({ timestamp: now - 2 * 24 * 60 * 60 * 1000, profileId: "acct", inputTokens: 1_000 }))
+    telemetryStore.record(makeMetric({ timestamp: now - 1000, profileId: "acct", inputTokens: 1_000 }))
+
+    expect(telemetryStore.summarize(24 * 60 * 60 * 1000).costEstimate.byProfile["acct"]!.requests).toBe(1)
+    expect(telemetryStore.summarize(30 * 24 * 60 * 60 * 1000).costEstimate.byProfile["acct"]!.requests).toBe(2)
+    close()
+  })
+
   it("summarize surfaces byProfile and envelopeViolationCount from persisted data", () => {
     const { telemetry: telemetryStore } = createSqliteStores(join(tmpDir, "t2.db"), 7)
     telemetryStore.record(makeMetric({ requestModel: "claude-opus-4-8", profileId: "personal", inputTokens: 1_000_000 }))
@@ -619,4 +630,119 @@ describe("SqliteTelemetryStore — memory-store parity for newer fields", () => 
     expect(tally.byProfile.corp4).toEqual({ served: 0, refused: 1, refusedBuckets: { five_hour: 1 } })
     expect(tally.byProfile.corp2!.served).toBe(1)
   })
+
+  it("summarizeCost matches computeCostEstimate across tiers, overrides, unpriced models, keepalives, and null profiles", async () => {
+    const { computeCostEstimate } = await import("../telemetry/pricing")
+    const { setPricingOverride, resetPricingOverridesCache } = await import("../telemetry/pricingStore")
+    const savedPricingPath = process.env.MERIDIAN_PRICING_CONFIG
+    process.env.MERIDIAN_PRICING_CONFIG = join(tmpDir, "model-pricing.json")
+    resetPricingOverridesCache()
+    const dbPath = join(tmpDir, "cost-parity.db")
+    const { telemetry, close } = createSqliteStores(dbPath, 30)
+    try {
+      const now = Date.now()
+      setPricingOverride("claude-opus-4-8", { inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 1, cacheWritePerMTok: 12.5 })
+      const metrics: RequestMetric[] = [
+        // Haiku 5.5 at exact 100K boundary (short tier) and 100,001 (long tier)
+        makeMetric({ timestamp: now - 10_000, profileId: "acct-a", model: "haiku", requestModel: "claude-haiku-5-5", inputTokens: 80_000, cacheReadInputTokens: 15_000, cacheCreationInputTokens: 5_000, outputTokens: 1_000 }),
+        makeMetric({ timestamp: now - 9_000, profileId: "acct-a", model: "haiku", requestModel: "claude-haiku-5-5", inputTokens: 80_001, cacheReadInputTokens: 15_000, cacheCreationInputTokens: 5_000, outputTokens: 1_000 }),
+        // OpenAI contextTiers at exact 272K boundary (base) and 272,001 (long)
+        makeMetric({ timestamp: now - 8_000, profileId: undefined, model: "gpt-5.4", requestModel: "gpt-5.4", inputTokens: 200_000, cacheReadInputTokens: 72_000, cacheCreationInputTokens: 0, outputTokens: 5_000 }),
+        makeMetric({ timestamp: now - 7_000, profileId: undefined, model: "gpt-5.4", requestModel: "gpt-5.4", inputTokens: 200_001, cacheReadInputTokens: 72_000, cacheCreationInputTokens: 0, outputTokens: 5_000 }),
+        // Custom override
+        makeMetric({ timestamp: now - 6_000, profileId: "acct-b", model: "opus", requestModel: "claude-opus-4-8", inputTokens: 50_000, outputTokens: 2_000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+        // Resolved pin pricing
+        makeMetric({ timestamp: now - 5_000, profileId: "acct-b", model: "haiku", requestModel: "haiku", resolvedModel: "claude-haiku-4-5", inputTokens: 10_000, outputTokens: 1_000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+        // Unpriced model
+        makeMetric({ timestamp: now - 4_000, profileId: "acct-a", model: "mystery-model", requestModel: "mystery-model", inputTokens: 5_000, outputTokens: 500, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }),
+        // Null token fields
+        makeMetric({ timestamp: now - 3_000, profileId: "acct-a", model: "sonnet", requestModel: "claude-sonnet-4-6" }),
+        // Keepalive beat (must be excluded)
+        makeMetric({ timestamp: now - 2_000, profileId: "acct-a", requestSource: "cache-keepalive", model: "opus", inputTokens: 500_000, outputTokens: 10_000 }),
+      ]
+      for (const m of metrics) telemetry.record(m)
+
+      const overrides = {
+        "claude-opus-4-8": { inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 1, cacheWritePerMTok: 12.5 },
+      }
+      const expected = computeCostEstimate(metrics.filter(m => m.requestSource !== "cache-keepalive"), overrides)
+      const actual = telemetry.summarizeCost!(30 * 24 * 60 * 60 * 1000)
+      expect(actual.truncated).toBe(false)
+      expect(actual.costEstimate).toEqual(expected)
+      expect(actual.costEstimate.byProfile["default"]?.requests).toBe(2)
+      expect(actual.costEstimate.unpricedRequestCount).toBe(1)
+    } finally {
+      if (savedPricingPath === undefined) delete process.env.MERIDIAN_PRICING_CONFIG
+      else process.env.MERIDIAN_PRICING_CONFIG = savedPricingPath
+      resetPricingOverridesCache()
+      close()
+    }
+  })
+
+  it("summarizeCost propagates SQLite errors instead of returning $0", () => {
+    const dbPath = join(tmpDir, "cost-err.db")
+    const { telemetry, close } = createSqliteStores(dbPath, 30)
+    close()
+    expect(() => telemetry.summarizeCost!(30 * 24 * 60 * 60 * 1000)).toThrow()
+  })
+
+  it("counts all 260,000 rows in summarizeCost with no row cap while summarize stays capped at 100,000 and marks truncated", () => {
+    const dbPath = join(tmpDir, "busy-month.db")
+    const stores = createSqliteStores(dbPath, 30)
+    stores.close()
+
+    const totalRows = 260_000
+    const now = Date.now()
+    const startTs = now - 29 * 24 * 60 * 60 * 1000
+    const db = new Database(dbPath)
+    const insert = db.prepare(`
+      INSERT INTO metrics (
+        request_id, timestamp, model, request_model, mode, is_resume, is_passthrough,
+        status, queue_wait_ms, proxy_overhead_ms, upstream_duration_ms, total_duration_ms,
+        content_blocks, text_events, input_tokens, output_tokens, profile_id
+      ) VALUES (?, ?, 'opus', 'claude-opus-4-8', 'stream', 0, 0, 200, 1, 1, 10, 12, 1, 1, 1000, 100, ?)
+    `)
+    db.exec("BEGIN")
+    for (let i = 0; i < totalRows; i++) {
+      // Put "oldest-only" exclusively in the earliest 5,000 rows (beyond 250,000 from newest).
+      const profileId = i < 5_000 ? "oldest-only" : "busy"
+      insert.run(`r-${i}`, startTs + i * 1000, profileId)
+    }
+    db.exec("COMMIT")
+    db.close()
+
+    const reopened = createSqliteStores(dbPath, 30)
+    try {
+      const monthMs = 30 * 24 * 60 * 60 * 1000
+      const memBefore = process.memoryUsage()
+      const t0 = performance.now()
+      const cost = reopened.telemetry.summarizeCost!(monthMs)
+      const costMs = performance.now() - t0
+      const memAfter = process.memoryUsage()
+
+      expect(cost.truncated).toBe(false)
+      expect(cost.costEstimate.byProfile["oldest-only"]).toEqual({
+        requests: 5_000,
+        // Each row: 1000 in ($0.005) + 100 out ($0.0025) = $0.0075 * 5000 = $37.50
+        estimatedUsd: 37.5,
+      })
+      expect(cost.costEstimate.byProfile["busy"]).toEqual({
+        requests: 255_000,
+        estimatedUsd: 1912.5,
+      })
+      expect(cost.costEstimate.totalUsd).toBe(1950)
+
+      const s0 = performance.now()
+      const fullSummary = reopened.telemetry.summarize(monthMs)
+      const fullMs = performance.now() - s0
+      expect(fullSummary.truncated).toBe(true)
+      expect(fullSummary.totalRequests).toBe(100_000)
+
+      console.log(
+        `[bench:260k] summarizeCost=${costMs.toFixed(1)}ms rssDelta=${((memAfter.rss - memBefore.rss) / 1024 / 1024).toFixed(2)}MiB heapDelta=${((memAfter.heapUsed - memBefore.heapUsed) / 1024 / 1024).toFixed(2)}MiB fullSummarize=${fullMs.toFixed(1)}ms`,
+      )
+    } finally {
+      reopened.close()
+    }
+  }, 30_000)
 })
