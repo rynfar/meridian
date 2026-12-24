@@ -5,6 +5,7 @@ import { startProxyServer } from "../src/proxy/server"
 import { exec as execCallback, execFile as execFileCallback } from "child_process"
 import { promisify } from "util"
 import { resolveClaudeExecutableAsync } from "../src/proxy/models"
+import { readClaudeAuthStatus } from "../src/proxy/claudeAuthProbe"
 
 const require = createRequire(import.meta.url)
 const { version } = require("../package.json")
@@ -386,9 +387,20 @@ try {
  */
 export async function runCli(
   start = startProxyServer,
-  runAuthCheck: () => Promise<{ stdout: string }> = async () => {
+  runAuthCheck: () => Promise<{ readonly stdout: string; readonly stderr?: string; readonly status?: number }> = async () => {
     const claudePath = await resolveClaudeExecutableAsync()
-    return execFile(claudePath, ["auth", "status"], { timeout: 5000 })
+    try {
+      return await execFile(claudePath, ["auth", "status"], { timeout: 5000 })
+    } catch (err) {
+      if (err instanceof Error && "code" in err && err.code === 1
+        && !("killed" in err && err.killed === true)
+        && !("signal" in err && err.signal != null)
+        && "stdout" in err && typeof err.stdout === "string"
+        && "stderr" in err && typeof err.stderr === "string") {
+        return { status: 1, stdout: err.stdout, stderr: err.stderr }
+      }
+      throw err
+    }
   }
 ) {
   // First, so a failure anywhere in startup is reported too. Off unless an
@@ -434,18 +446,19 @@ export async function runCli(
     // subcommand. Independent of whether `claude` is on PATH (#478).
     const { usesDefaultAuthContext } = await import("../src/proxy/profiles")
     if (usesDefaultAuthContext(profiles, defaultProfile)) {
+      const unverifiedWarning = "\x1b[33m⚠ Could not verify Claude auth status. If requests fail, run: claude login\x1b[0m"
       try {
-        const { stdout } = await runAuthCheck()
-        const auth = JSON.parse(stdout)
-        if (!auth.loggedIn) {
-          console.error("\x1b[31m✗ Not logged in to Claude.\x1b[0m Run: claude login")
-          process.exit(1)
-        }
-        if (auth.subscriptionType !== "max") {
-          console.error(`\x1b[33m⚠ Claude subscription: ${auth.subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
+        const { status = 0, stdout, stderr = "" } = await runAuthCheck()
+        const auth = readClaudeAuthStatus(status, stdout, stderr)
+        if (auth.kind === "unverified") {
+          console.error(unverifiedWarning)
+        } else if (!auth.status.loggedIn) {
+          console.error("\x1b[33m⚠ Not logged in to Claude.\x1b[0m Run: claude login, or sign in from the Profiles page (/profiles).")
+        } else if (auth.status.subscriptionType !== "max") {
+          console.error(`\x1b[33m⚠ Claude subscription: ${auth.status.subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
         }
       } catch {
-        console.error("\x1b[33m⚠ Could not verify Claude auth status. If requests fail, run: claude login\x1b[0m")
+        console.error(unverifiedWarning)
       }
     }
   }
