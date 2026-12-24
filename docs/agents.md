@@ -607,7 +607,10 @@ Pi releases before 1.0, which cannot load the extension, can point the built-in
 The [`pi-scrub` server plugin](plugins.md#official-plugins) applies to this
 route too.
 
-Pi mimics Claude Code's User-Agent, so the `x-meridian-agent: pi` header (or
+Pi 0.87+ sends its own User-Agent (`pi (<system>; <arch>)` or `pi/<version>`),
+which Meridian matches directly ahead of the generic `x-session-affinity`
+fallback. Older Pi releases (and forks like pylon or `omp`) mimic Claude Code's
+`claude-cli/` User-Agent, so the `x-meridian-agent: pi` header (or
 `MERIDIAN_DEFAULT_AGENT=pi` when Pi is your only agent) selects the Pi adapter.
 This setup sends no session identity: Meridian falls back to fingerprint
 matching, side calls share the primary model tier, and priority failback cannot

@@ -4,10 +4,12 @@ import { fileURLToPath } from "node:url"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
+import { agMaxRequestMiB, agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
+import { agResponseScope } from "../proxy/backends/antigravityResponses"
+import { AgState } from "../proxy/backends/antigravityState"
 
 interface TestReply {
   id: string
@@ -1220,6 +1222,174 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(runtime.runs.size).toBe(0)
     const native = fixture({ allowNativeSubagents: true })
     expect((await native.send({ ...initial(), meridian_request_id: "native" })).status).toBe(400)
+  })
+  it("parses MERIDIAN_AGY_MAX_REQUEST_MIB strictly, defaulting to 8 and capping at 256", () => {
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    try {
+      const cases: Array<[string | undefined, number]> = [
+        [undefined, 8], ["", 8], ["0", 8], ["-1", 8], ["1.5", 8], ["abc", 8],
+        ["1", 1], [" 64 ", 64], ["256", 256], ["1000", 256], ["999999999999999999999", 8],
+      ]
+      for (const [raw, expected] of cases) {
+        if (raw === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+        else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = raw
+        expect(agMaxRequestMiB()).toBe(expected)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
+  })
+  it("rejects request bodies above MERIDIAN_AGY_MAX_REQUEST_MIB with 413", async () => {
+    const { send } = fixture()
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "1"
+    try {
+      const response = await send({ ...initial("x".repeat(1024 * 1024 + 1)) })
+      expect(response.status).toBe(413)
+      expect(JSON.stringify(await response.json())).toContain("Request exceeds 1 MiB")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
+  })
+  it("applies MERIDIAN_AGY_MAX_REQUEST_MIB consistently across Responses HTTP boundaries", async () => {
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    const dir = await mkdtemp(join(tmpdir(), "meridian-ag-limit-"))
+    const statePath = join(dir, "state.sqlite")
+    const prevId = "resp_agy_" + "a".repeat(32)
+    const seeded = new AgState(statePath)
+    try {
+      seeded.put(
+        "responses",
+        prevId,
+        agResponseScope(new Headers()),
+        JSON.stringify({
+          input: [{ role: "user", content: "x".repeat(2 * 1024 * 1024 + 1024) }],
+          response: { id: prevId, output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] },
+        }),
+        Date.now() + 60_000,
+        256,
+        64 * 1024 * 1024,
+      )
+    } finally {
+      seeded.close()
+    }
+    const { server } = fixture({ statePath })
+    const post = (path: string, body: unknown) => server.app.fetch(new Request(`http://local${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }))
+    try {
+      process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "16"
+      const nineMiB = { model: "fixture-model", input: "x".repeat(9 * 1024 * 1024) }
+      const counted = await post("/v1/responses/input_tokens", nineMiB)
+      expect(counted.status).toBe(200)
+      const countBody = await counted.json() as { object: string; input_tokens: number }
+      expect(countBody.object).toBe("response.input_tokens")
+      expect(countBody.input_tokens).toBeGreaterThan(0)
+
+      const freshLarge = await post("/v1/responses", nineMiB)
+      expect(freshLarge.status).not.toBe(413)
+      expect(freshLarge.status).toBe(400)
+      const freshLargeBody = JSON.stringify(await freshLarge.json())
+      expect(freshLargeBody).not.toContain("Expanded Responses history")
+
+      process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "2"
+      const expanded = await post("/v1/responses", { model: "fixture-model", input: "next", previous_response_id: prevId })
+      expect(expanded.status).toBe(413)
+      const expandedMsg = (await expanded.json() as { error: { message: string } }).error.message
+      expect(expandedMsg).toContain("Expanded Responses history exceeds 2 MiB")
+      expect(expandedMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+
+      const expandedCount = await post("/v1/responses/input_tokens", { model: "fixture-model", input: "next", previous_response_id: prevId })
+      expect(expandedCount.status).toBe(413)
+      const expandedCountMsg = (await expandedCount.json() as { error: { message: string } }).error.message
+      expect(expandedCountMsg).toContain("Expanded Responses history exceeds 2 MiB")
+      expect(expandedCountMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+
+      const oversizedFresh = await post("/v1/responses", { model: "fixture-model", input: "x".repeat(2 * 1024 * 1024 + 1) })
+      expect(oversizedFresh.status).toBe(413)
+      const oversizedFreshMsg = (await oversizedFresh.json() as { error: { message: string } }).error.message
+      expect(oversizedFreshMsg).toContain("Request exceeds 2 MiB")
+      expect(oversizedFreshMsg).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+      expect(oversizedFreshMsg).not.toContain("previous_response_id")
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+  it("does not re-apply MERIDIAN_AGY_MAX_REQUEST_MIB to translated OpenAI Messages bodies", async () => {
+    const previous = process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+    const oneMiB = 1024 * 1024
+    const translatedSizes: number[] = []
+    const { server, runtime } = fixture({
+      plugins: [{
+        name: "translated-size-observer",
+        onRequest: ({ request }: { request: unknown }) => {
+          translatedSizes.push(Buffer.byteLength(JSON.stringify(request)))
+          return request
+        },
+      }],
+    })
+    runtime.verifyAccount = async () => { throw new Error("reached-runtime") }
+    const postRaw = (path: string, raw: string) => server.app.fetch(new Request(`http://local${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: raw,
+    }))
+    try {
+      process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = "1"
+      const responsesPrefix = '{"model":"fixture-model","input":"'
+      const responsesSuffix = '"}'
+      const responsesNearLimit = responsesPrefix + "x".repeat(1_048_547 - responsesPrefix.length - responsesSuffix.length) + responsesSuffix
+      expect(Buffer.byteLength(responsesNearLimit)).toBe(1_048_547)
+      expect(Buffer.byteLength(responsesNearLimit)).toBeLessThanOrEqual(oneMiB)
+
+      const responsesRes = await postRaw("/v1/responses", responsesNearLimit)
+      expect(responsesRes.status).not.toBe(413)
+      expect(responsesRes.status).toBe(503)
+      expect((await responsesRes.json() as { error: { message: string } }).error.message).toBe("reached-runtime")
+      expect(translatedSizes).toHaveLength(1)
+      expect(translatedSizes[0]).toBeGreaterThan(oneMiB)
+
+      const chatPrefix = '{"model":"fixture-model","messages":[{"role":"user","content":"'
+      const chatSuffix = '"}]}'
+      const chatNearLimit = chatPrefix + "x".repeat(1_048_547 - chatPrefix.length - chatSuffix.length) + chatSuffix
+      expect(Buffer.byteLength(chatNearLimit)).toBe(1_048_547)
+      expect(Buffer.byteLength(chatNearLimit)).toBeLessThanOrEqual(oneMiB)
+
+      const chatRes = await postRaw("/v1/chat/completions", chatNearLimit)
+      expect(chatRes.status).not.toBe(413)
+      expect(chatRes.status).toBe(503)
+      expect((await chatRes.json() as { error: { message: string } }).error.message).toBe("reached-runtime")
+      expect(translatedSizes).toHaveLength(2)
+      expect(translatedSizes[1]).toBeGreaterThan(oneMiB)
+
+      const responsesOverLimit = responsesPrefix + "x".repeat(oneMiB + 1 - responsesPrefix.length - responsesSuffix.length) + responsesSuffix
+      expect(Buffer.byteLength(responsesOverLimit)).toBe(oneMiB + 1)
+      const responsesRejected = await postRaw("/v1/responses", responsesOverLimit)
+      expect(responsesRejected.status).toBe(413)
+      const responsesErr = (await responsesRejected.json() as { error: { message: string } }).error.message
+      expect(responsesErr).toContain("1 MiB")
+      expect(responsesErr).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+
+      const messagesPrefix = '{"model":"fixture-model","max_tokens":100,"messages":[{"role":"user","content":"'
+      const messagesSuffix = '"}]}'
+      const messagesOverLimit = messagesPrefix + "x".repeat(oneMiB + 1 - messagesPrefix.length - messagesSuffix.length) + messagesSuffix
+      expect(Buffer.byteLength(messagesOverLimit)).toBe(oneMiB + 1)
+      const messagesRejected = await postRaw("/v1/messages", messagesOverLimit)
+      expect(messagesRejected.status).toBe(413)
+      const messagesErr = (await messagesRejected.json() as { error: { message: string } }).error.message
+      expect(messagesErr).toContain("1 MiB")
+      expect(messagesErr).toContain("MERIDIAN_AGY_MAX_REQUEST_MIB")
+      expect(translatedSizes).toHaveLength(2)
+    } finally {
+      if (previous === undefined) delete process.env.MERIDIAN_AGY_MAX_REQUEST_MIB
+      else process.env.MERIDIAN_AGY_MAX_REQUEST_MIB = previous
+    }
   })
   it("parses MERIDIAN_AGY_STREAM_HOLD_MS strictly and caps it at 90 seconds", () => {
     const previous = process.env.MERIDIAN_AGY_STREAM_HOLD_MS

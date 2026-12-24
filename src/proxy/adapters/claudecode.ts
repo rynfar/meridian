@@ -24,7 +24,7 @@ import { type FileChange, extractFileChangesFromBash } from "../fileChanges"
 import { normalizeContent } from "../messages"
 import { BLOCKED_BUILTIN_TOOLS, CLAUDE_CODE_ONLY_TOOLS, MCP_SERVER_NAME, ALLOWED_MCP_TOOLS } from "../tools"
 import { resolvePassthrough } from "../../env"
-import { isClaudeCodeProgressSummary } from "./claudecodeProgress"
+import { isClaudeCodeProgressNotes, isClaudeCodeProgressSummary } from "./claudecodeProgress"
 
 /**
  * Extract Claude Code's client-local working directory from the request.
@@ -323,9 +323,9 @@ function isClaudeCodeSessionTitleRequest(body: unknown): boolean {
  * CLI itself (`fromCli`, see isClaudeCodeClient). Otherwise it also needs a
  * stop sequence closing the auto-mode classifier's verdict tag; if a future CLI
  * changes those, detection falls back to treating the request as a turn rather
- * than isolating a real one. An identified
- * subagent's streaming progress caption has its own narrow shape in
- * claudecodeProgress; it must also stay out of the working mapping.
+ * than isolating a real one. An identified subagent's streaming progress
+ * caption has its own narrow shapes in claudecodeProgress (whole conversation,
+ * or short notes); it must also stay out of the working mapping.
  */
 export function isClaudeCodeAuxiliaryRequest(
   requestClass: string | undefined,
@@ -336,7 +336,8 @@ export function isClaudeCodeAuxiliaryRequest(
   if (requestClass !== undefined) return requestClass === "auxiliary"
   if (!body || typeof body !== "object") return false
   if (extractClaudeCodeSessionId(body) === undefined) return false
-  if (agentId !== undefined && CLAUDE_CODE_AGENT_ID.test(agentId) && isClaudeCodeProgressSummary(body)) return true
+  if (agentId !== undefined && CLAUDE_CODE_AGENT_ID.test(agentId)
+    && (isClaudeCodeProgressSummary(body) || isClaudeCodeProgressNotes(body))) return true
   if (agentId === undefined && isClaudeCodeSessionTitleRequest(body)) return true
   const request = body as { tools?: unknown; stream?: unknown; stop_sequences?: unknown }
   if (Array.isArray(request.tools) && request.tools.length > 0) return false

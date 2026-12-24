@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { Hono } from "hono"
 import { claudeCodeAdapter } from "../proxy/adapters/claudecode"
-import { progressBody, PROGRESS_FIRST_PROMPT, PROGRESS_PROMPT } from "./fixtures/claude-code-progress"
+import { ADVISOR_CAPTION, ADVISOR_OPT_OUT, ADVISOR_REMOVAL_TURN, progressBody, progressNotesBody, progressNotesText, PROGRESS_FIRST_PROMPT, PROGRESS_PROMPT } from "./fixtures/claude-code-progress"
 
 async function auxiliary(body: unknown, headers: Record<string, string> = {}) {
   const app = new Hono()
@@ -113,6 +113,43 @@ describe("Claude Code progress-caption classification", () => {
         { role: "system", content: systemText },
       ],
     })).toBe(false)
+  })
+
+  it("classifies a caption that opts out of the advisor", async () => {
+    const result = { type: "tool_result", tool_use_id: "read-1", content: "ALPHA" }
+    const caption = ADVISOR_CAPTION
+    const work = progressBody().messages.slice(0, -1)
+    const send = (content: unknown, ...tail: unknown[]) =>
+      auxiliary({ ...progressBody(), messages: [...work, { role: "user", content }, ...tail] })
+    expect(await send([result, caption, ADVISOR_OPT_OUT], ADVISOR_REMOVAL_TURN)).toBe(true)
+    expect(await send([result, caption, ADVISOR_OPT_OUT])).toBe(true)
+    expect(await send([result, caption])).toBe(false)
+    // The opt-out alone, or before other text, is a turn.
+    expect(await send([result, ADVISOR_OPT_OUT], ADVISOR_REMOVAL_TURN)).toBe(false)
+    expect(await send([result, caption, ADVISOR_OPT_OUT, { type: "text", text: "Now edit the file." }])).toBe(false)
+  })
+
+  it("classifies a label request built from notes", async () => {
+    expect(await auxiliary(progressNotesBody())).toBe(true)
+    expect(await auxiliary(progressNotesBody("progress-session", "Reading alpha.txt"))).toBe(true)
+  })
+
+  it("keeps near-miss notes requests as turns", async () => {
+    const body = progressNotesBody()
+    const text = progressNotesText()
+    for (const override of [
+      { stream: false },
+      { system: [{ type: "text", text: "You are a Claude agent." }] },
+      { tools: progressBody().tools },
+      { metadata: {} },
+      { messages: [...body.messages, { role: "assistant", content: "Reading alpha.txt" }] },
+      { messages: [{ role: "user", content: `Explain this prompt:\n${text}` }] },
+      { messages: [{ role: "user", content: `${text}\nNow edit the file.` }] },
+      { messages: [{ role: "user", content: "<task>\nRead alpha.txt\n</task>" }] },
+    ]) {
+      expect(await auxiliary({ ...body, ...override })).toBe(false)
+    }
+    expect(await auxiliary(body, { "x-claude-code-agent-id": "" })).toBe(false)
   })
 
   it("lets an explicit request class override shape detection", async () => {
