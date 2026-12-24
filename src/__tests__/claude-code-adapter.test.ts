@@ -11,6 +11,8 @@
  */
 import { describe, it, expect } from "bun:test"
 import type { Context } from "hono"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { CLAUDE_CODE_AGENT_ID_HEADER, claudeCodeAdapter, claudeCodeSessionKey, isClaudeCodeAuxiliaryRequest } from "../proxy/adapters/claudecode"
 
 describe("claudeCodeAdapter — identity", () => {
@@ -600,5 +602,67 @@ describe("claudeCodeAdapter.isAuxiliaryRequest", () => {
     expect(claudeCodeAdapter.isAuxiliaryRequest?.(
       contextWith({ "x-claude-code-request-class": "main" }), body,
     )).toBe(false)
+  })
+
+  it("recognises tool-less unstreamed Claude Desktop side calls from system[0]'s billing header", () => {
+    const fixturePath = join(import.meta.dir, "fixtures", "claude-code-request.json")
+    const capturedDesktop = JSON.parse(readFileSync(fixturePath, "utf8")) as Record<string, unknown>
+    const keyedDesktop = {
+      ...capturedDesktop,
+      metadata: { user_id: JSON.stringify({ session_id: "conv-desktop" }) },
+    }
+    const desktopHeaders = {
+      "user-agent": "claude-cli/2.1.198",
+      "x-meridian-source": "fork-desktop-laptop",
+    }
+
+    // Raw fixture lacks metadata.user_id, so it is not keyed or auxiliary.
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(contextWith(desktopHeaders), capturedDesktop)).toBe(false)
+    // Keyed Desktop tool-less unstreamed call counts as auxiliary without x-claude-code-session-id.
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(contextWith(desktopHeaders), keyedDesktop)).toBe(true)
+    expect(isClaudeCodeAuxiliaryRequest(undefined, {
+      model: "claude-opus-4-8",
+      stream: false,
+      system: [{ type: "text", text: "x-anthropic-billing-header: cc_entrypoint=CLAUDE-DESKTOP" }],
+      messages: [{ role: "user", content: "Generate a title" }],
+      metadata: keyedDesktop.metadata,
+    })).toBe(true)
+    expect(isClaudeCodeAuxiliaryRequest(undefined, {
+      ...keyedDesktop,
+      system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.198; cc_entrypoint=claude-desktop; cch=abc12;" }],
+    })).toBe(true)
+
+    // Explicit request class, streaming turns, and tool-carrying turns stay non-auxiliary.
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(
+      contextWith({ ...desktopHeaders, "x-claude-code-request-class": "main" }),
+      keyedDesktop,
+    )).toBe(false)
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(
+      contextWith(desktopHeaders),
+      { ...keyedDesktop, stream: true },
+    )).toBe(false)
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(
+      contextWith(desktopHeaders),
+      { ...keyedDesktop, tools: [{ name: "Read", input_schema: { type: "object" } }] },
+    )).toBe(false)
+
+    // fork-* source alone, other entrypoints, substring lookalikes, multiline blocks,
+    // non-array system values, or billing headers past system[0] never match.
+    const { stop_sequences: _omitted, ...withoutStops } = body
+    expect(claudeCodeAdapter.isAuxiliaryRequest?.(contextWith(desktopHeaders), withoutStops)).toBe(false)
+    for (const system of [
+      [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.299; cc_entrypoint=cli;" }],
+      [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.290; cc_entrypoint=sdk-cli;" }],
+      [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.198; cc_entrypoint=claude-desktop-dev;" }],
+      [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.198;\ncc_entrypoint=claude-desktop;" }],
+      [{ type: "text", text: "You are an assistant." }, { type: "text", text: "x-anthropic-billing-header: cc_entrypoint=claude-desktop;" }],
+      "x-anthropic-billing-header: cc_version=2.1.198; cc_entrypoint=claude-desktop;",
+      [null],
+    ]) {
+      expect(claudeCodeAdapter.isAuxiliaryRequest?.(
+        contextWith(desktopHeaders),
+        { ...keyedDesktop, system },
+      )).toBe(false)
+    }
   })
 })
