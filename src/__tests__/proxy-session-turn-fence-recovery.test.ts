@@ -22,9 +22,11 @@ let capturedOptions: Array<{ resume?: string; sessionId?: string }> = []
 let loggedEvents: Array<{ event: string; fields?: Record<string, unknown> }> = []
 let turnStarted: (() => void) | undefined
 let releaseTurn: Promise<void> | undefined
+let customQueryHandler: ((params: { options?: { resume?: string; sessionId?: string } }) => AsyncGenerator<unknown> & { close: () => void }) | undefined
 
 installSdkMock(() => ({
   query: (params: { options?: { resume?: string; sessionId?: string } }) => {
+    if (customQueryHandler) return customQueryHandler(params)
     queryCalls++
     capturedOptions.push({ resume: params.options?.resume, sessionId: params.options?.sessionId })
     const sessionId = resolveMockSdkSessionId(params.options, `sdk-fence-${queryCalls}`)
@@ -166,6 +168,7 @@ describe("HTTP session turn fence recovery (#1589)", () => {
     loggedEvents = []
     turnStarted = undefined
     releaseTurn = undefined
+    customQueryHandler = undefined
     plogLines = []
     consoleErrorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       plogLines.push(args.map(String).join(" "))
@@ -578,6 +581,133 @@ describe("HTTP session turn fence recovery (#1589)", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled)
       if (!releaseLeaseForTestHygiene) await instance.close()
+    }
+  })
+
+  it("redacts thrown primitive strings from plog, structured logs, and response bodies", async () => {
+    const secretStringThrow = "sk-ant-oat01-SENSITIVE_STRING_THROW"
+    const proxy = createProxyServer({ silent: false })
+    const sessionId = "fence-string-throw-1"
+
+    try {
+      const turn1 = await proxy.app.fetch(messagesRequest([{ role: "user", content: "hello" }], sessionId, false))
+      expect(turn1.status).toBe(200)
+      await turn1.text()
+
+      const realEvict = sessionStore.evictSharedSession
+      let threwOnce = false
+      evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key, expectedGeneration) => {
+        if (!threwOnce && key === sessionId) {
+          threwOnce = true
+          return Promise.reject(`raw primitive failure ${secretStringThrow}`)
+        }
+        return realEvict(key, expectedGeneration)
+      })
+      publishSpy = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => {
+        throw new SessionLifecycleLockError("simulated lifecycle lock contention")
+      })
+
+      const turn2Res = await proxy.app.fetch(messagesRequest([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "follow up" },
+      ], sessionId, false))
+      const turn2Body = await turn2Res.text()
+      publishSpy.mockRestore()
+      publishSpy = undefined
+
+      expect(threwOnce).toBe(true)
+      expect(turn2Res.status).toBe(500)
+      expect(turn2Body).not.toContain(secretStringThrow)
+      expect(turn2Body).toContain("session turn fenced after cleanup failure (unknown_error)")
+
+      const allLogs = `${plogLines.join("\n")}\n${JSON.stringify(loggedEvents)}`
+      expect(allLogs).not.toContain(secretStringThrow)
+      expect(loggedEvents.some(e =>
+        e.event === "session.turn_fenced_after_cleanup_failure"
+        && e.fields?.cause === "evict_session_exception"
+        && e.fields?.detail === "unknown_error",
+      )).toBe(true)
+
+      await waitFor(() => processSessionTurns.getFenceReason(`session:${sessionId}`) === undefined)
+    } finally {
+      await proxy.closeBackend?.()
+    }
+  })
+
+  it("redacts fenced cleanup Error messages from streaming SSE event: error payloads and all logs", async () => {
+    const secretStreamErr = "sk-ant-oat01-SENSITIVE_STREAM_ERR"
+    const proxy = createProxyServer({ silent: false })
+    const sessionId = "fence-stream-err-1"
+
+    try {
+      const turn1 = await proxy.app.fetch(messagesRequest([{ role: "user", content: "hello" }], sessionId, false))
+      expect(turn1.status).toBe(200)
+      await turn1.text()
+
+      const realEvict = sessionStore.evictSharedSession
+      let threwOnce = false
+      evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key, expectedGeneration) => {
+        if (!threwOnce && key === sessionId) {
+          threwOnce = true
+          return Promise.reject(Object.assign(
+            new Error(`cleanup exploded with ${secretStreamErr}`),
+            { code: "ENOSPC" },
+          ))
+        }
+        return realEvict(key, expectedGeneration)
+      })
+
+      // Trigger evictSession inside the stream catch block so the wrapped error
+      // escapes straight into terminateFailedStream and emits SSE event: error.
+      process.env.MERIDIAN_PASSTHROUGH = "1"
+      customQueryHandler = (params) => {
+        const sid = resolveMockSdkSessionId(params.options, "sdk-stream-err")
+        const generator = (async function* () {
+          yield { ...messageStart(), session_id: sid }
+          yield {
+            type: "stream_event",
+            session_id: sid,
+            event: {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "toolu_1", name: "test_tool", input: {} },
+            },
+          }
+          throw new Error("simulated stream failure")
+        })()
+        return Object.assign(generator, { close: () => {} })
+      }
+
+      const turn2Res = await proxy.app.fetch(messagesRequest([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "follow up" },
+      ], sessionId, true))
+      expect(turn2Res.status).toBe(200)
+      const sseBody = await turn2Res.text()
+      customQueryHandler = undefined
+
+      expect(threwOnce).toBe(true)
+      expect(sseBody).toContain("event: error")
+      expect(sseBody).toContain("session turn fenced after cleanup failure (Error(ENOSPC))")
+      expect(sseBody).not.toContain(secretStreamErr)
+
+      const allLogs = `${plogLines.join("\n")}\n${JSON.stringify(loggedEvents)}`
+      expect(allLogs).not.toContain(secretStreamErr)
+      expect(loggedEvents.some(e =>
+        e.event === "stream.handler_failed"
+        && String(e.fields?.error).includes("session turn fenced after cleanup failure (Error(ENOSPC))"),
+      )).toBe(true)
+      expect(loggedEvents.some(e =>
+        e.event === "session.turn_fenced_after_cleanup_failure"
+        && e.fields?.cause === "evict_session_exception"
+        && e.fields?.detail === "Error(ENOSPC)",
+      )).toBe(true)
+
+      await waitFor(() => processSessionTurns.getFenceReason(`session:${sessionId}`) === undefined)
+    } finally {
+      await proxy.closeBackend?.()
     }
   })
 })

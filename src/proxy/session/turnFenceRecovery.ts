@@ -1,5 +1,6 @@
 import type {
   DurablePriorityAssignment,
+  PriorityAssignmentLookupResult,
   PriorityRecoveryStateLookupResult,
   PriorityRollbackMarker,
   SharedSessionLookupResult,
@@ -327,6 +328,7 @@ export interface PriorityCleanupExpectation {
   readonly publishedTurnIssuedAt?: number
   readonly previousMapping: StoredSession | null
   readonly previousAssignment: DurablePriorityAssignment | null
+  readonly previousRollbackClaudeSessionId?: string
   readonly expectedRestoredRollbackMarker?: PriorityRollbackMarker | null
 }
 
@@ -338,7 +340,7 @@ function sameRollbackMarker(
   return left.mappingKey === right.mappingKey && left.mappingGeneration === right.mappingGeneration
 }
 
-function matchesPreviousAssignment(
+function matchesPreviousAssignmentIdentity(
   actual: DurablePriorityAssignment,
   previous: DurablePriorityAssignment | null,
 ): boolean {
@@ -347,6 +349,33 @@ function matchesPreviousAssignment(
     && actual.lastHumanTurnDigest === previous.lastHumanTurnDigest
     && actual.lastHumanTurnIssuedAt === previous.lastHumanTurnIssuedAt
     && actual.mappingKey === previous.mappingKey
+}
+
+function matchesPublishedTurn(
+  actual: DurablePriorityAssignment,
+  expectation: PriorityCleanupExpectation,
+): boolean {
+  return actual.mappingKey === expectation.key
+    && expectation.publishedTurnDigest !== undefined
+    && expectation.publishedTurnIssuedAt !== undefined
+    && actual.lastHumanTurnDigest === expectation.publishedTurnDigest
+    && actual.lastHumanTurnIssuedAt === expectation.publishedTurnIssuedAt
+}
+
+function isStillPublishedAssignment(
+  lookup: Extract<PriorityAssignmentLookupResult, { status: "found" }>,
+  expectation: PriorityCleanupExpectation,
+): boolean {
+  if (
+    expectation.publishedAssignmentGeneration !== undefined
+    && lookup.generation === expectation.publishedAssignmentGeneration
+  ) {
+    return true
+  }
+  const actual = lookup.assignment
+  return actual.mappingKey === expectation.key
+    && expectation.publishedMappingGeneration !== undefined
+    && actual.mappingGeneration === expectation.publishedMappingGeneration
 }
 
 /**
@@ -426,28 +455,55 @@ export function classifyPriorityCleanupState(
   if (recoveryState.assignment.status === "missing") {
     assignmentState = "already_gone"
   } else {
+    if (isStillPublishedAssignment(recoveryState.assignment, expectation)) {
+      return { state: "still_blocked", detail: "priority_assignment_still_published" }
+    }
     const actual = recoveryState.assignment.assignment
-    const matchesPrev = matchesPreviousAssignment(actual, expectation.previousAssignment)
-    if (matchesPrev) {
-      assignmentState = "restored"
-    } else if (
-      expectation.publishedAssignmentGeneration !== undefined
-      && recoveryState.assignment.generation === expectation.publishedAssignmentGeneration
-    ) {
-      return { state: "still_blocked", detail: "priority_assignment_still_published" }
-    } else if (
-      actual.mappingKey === expectation.key
-      && expectation.publishedMappingGeneration !== undefined
-      && actual.mappingGeneration === expectation.publishedMappingGeneration
-    ) {
-      return { state: "still_blocked", detail: "priority_assignment_still_published" }
-    } else if (
-      actual.mappingKey === expectation.key
-      && expectation.publishedTurnDigest !== undefined
-      && expectation.publishedTurnIssuedAt !== undefined
-      && actual.lastHumanTurnDigest === expectation.publishedTurnDigest
-      && actual.lastHumanTurnIssuedAt === expectation.publishedTurnIssuedAt
-    ) {
+    const previous = expectation.previousAssignment
+    if (previous && matchesPreviousAssignmentIdentity(actual, previous)) {
+      if (previous.mappingKey !== expectation.key) {
+        if (actual.mappingGeneration !== previous.mappingGeneration) {
+          return { state: "still_blocked", detail: "expected_generation_mismatch" }
+        }
+        const rollbackMapping = recoveryState.rollbackMapping
+        if (!rollbackMapping) {
+          return { state: "still_blocked", detail: "priority_recovery_incomplete" }
+        }
+        if (rollbackMapping.status === "missing") {
+          return {
+            state: "still_blocked",
+            detail: rollbackMapping.existing ? "legacy_mapping_still_present" : "mapping_absent",
+          }
+        }
+        if (
+          rollbackMapping.generation === undefined
+          || rollbackMapping.generation !== previous.mappingGeneration
+          || (expectation.previousRollbackClaudeSessionId !== undefined
+            && rollbackMapping.session.claudeSessionId !== expectation.previousRollbackClaudeSessionId)
+        ) {
+          return { state: "still_blocked", detail: "expected_generation_mismatch" }
+        }
+        assignmentState = "restored"
+      } else {
+        const restoredSameKeyMapping =
+          recoveryState.mapping.status === "found"
+          && recoveryState.mapping.generation !== undefined
+          && recoveryState.mapping.generation === actual.mappingGeneration
+          && expectation.previousMapping !== null
+          && recoveryState.mapping.session.claudeSessionId === expectation.previousMapping.claudeSessionId
+        if (!restoredSameKeyMapping) {
+          return {
+            state: "still_blocked",
+            detail: matchesPublishedTurn(actual, expectation)
+              ? "priority_assignment_still_published"
+              : recoveryState.mapping.status === "missing"
+                ? (recoveryState.mapping.existing ? "legacy_mapping_still_present" : "mapping_absent")
+                : "expected_generation_mismatch",
+          }
+        }
+        assignmentState = "restored"
+      }
+    } else if (matchesPublishedTurn(actual, expectation)) {
       return { state: "still_blocked", detail: "priority_assignment_still_published" }
     } else {
       assignmentState = "superseded"

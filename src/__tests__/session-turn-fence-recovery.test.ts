@@ -244,6 +244,7 @@ describe("turnFenceRecovery helpers", () => {
     const cleanBase: Extract<PriorityRecoveryStateLookupResult, { status: "ok" }> = {
       status: "ok",
       mapping: { status: "missing", generation: "missing:1" },
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-spare"), generation: "old-gen" },
       assignment: {
         status: "found",
         assignment: previousAssignment,
@@ -389,6 +390,195 @@ describe("turnFenceRecovery helpers", () => {
       state: "still_blocked",
       detail: "store_lookup_failed:Error(SQLITE_BUSY)",
     })
+  })
+
+  test("classifyPriorityCleanupState never treats a still-published same-identity assignment as restored", () => {
+    const sharedDigest = "e".repeat(43)
+    const previousMapping = fakeStoredSession("sdk-old")
+    const previousAssignment = fakeAssignment({
+      profileId: "work",
+      mappingKey: "work:sess-1",
+      mappingGeneration: "old-map-gen",
+      generationId: "old-assign-id",
+      lastHumanTurnDigest: sharedDigest,
+      lastHumanTurnIssuedAt: 100,
+    })
+    const stillPublished = fakeAssignment({
+      profileId: "work",
+      mappingKey: "work:sess-1",
+      mappingGeneration: "pub-map-gen",
+      generationId: "pub-assign-id",
+      lastHumanTurnDigest: sharedDigest,
+      lastHumanTurnIssuedAt: 100,
+    })
+    const expectation: PriorityCleanupExpectation = {
+      key: "work:sess-1",
+      routeKey: "route:sess-1",
+      attemptOwnerToken: "11111111-1111-4111-8111-111111111111",
+      publishedMappingGeneration: "pub-map-gen",
+      poisonedClaudeSessionId: "sdk-poisoned",
+      publishedAssignmentGeneration: "pub-assign-gen",
+      publishedTurnDigest: sharedDigest,
+      publishedTurnIssuedAt: 100,
+      previousMapping,
+      previousAssignment,
+      expectedRestoredRollbackMarker: null,
+    }
+
+    // Mapping deleted, but published assignment still active with identical profile, mappingKey, and turn identity.
+    expect(classifyPriorityCleanupState({
+      status: "ok",
+      mapping: { status: "missing", generation: "missing:2" },
+      assignment: {
+        status: "found",
+        assignment: stillPublished,
+        generation: "pub-assign-gen",
+      },
+      rollbackMarker: null,
+      mappingRollbackProtected: false,
+    }, expectation)).toEqual({ state: "still_blocked", detail: "priority_assignment_still_published" })
+
+    // Even when publishedAssignmentGeneration is omitted, published mappingGeneration still blocks release.
+    expect(classifyPriorityCleanupState({
+      status: "ok",
+      mapping: { status: "found", session: fakeStoredSession("sdk-other"), generation: "other-map-gen" },
+      assignment: {
+        status: "found",
+        assignment: stillPublished,
+        generation: "refreshed-assign-gen",
+      },
+      rollbackMarker: null,
+      mappingRollbackProtected: false,
+    }, { ...expectation, publishedAssignmentGeneration: undefined }))
+      .toEqual({ state: "still_blocked", detail: "priority_assignment_still_published" })
+
+    // Even when both published generations match old-map-gen / are omitted, a matching mappingGeneration
+    // cannot be called restored when the mapping itself is absent or replaced.
+    expect(classifyPriorityCleanupState({
+      status: "ok",
+      mapping: { status: "missing", generation: "missing:3" },
+      assignment: {
+        status: "found",
+        assignment: previousAssignment,
+        generation: "pub-assign-gen",
+      },
+      rollbackMarker: null,
+      mappingRollbackProtected: false,
+    }, expectation)).toEqual({ state: "still_blocked", detail: "priority_assignment_still_published" })
+
+    // Genuine same-key rollback restores previousMapping with a new matching generation -> allowed.
+    expect(classifyPriorityCleanupState({
+      status: "ok",
+      mapping: { status: "found", session: previousMapping, generation: "restored-map-gen" },
+      assignment: {
+        status: "found",
+        assignment: fakeAssignment({
+          ...previousAssignment,
+          mappingGeneration: "restored-map-gen",
+          generationId: "restored-assign-id",
+        }),
+        generation: "restored-assign-gen",
+      },
+      rollbackMarker: null,
+      mappingRollbackProtected: false,
+    }, expectation)).toEqual({ state: "superseded" })
+  })
+
+  test("classifyPriorityCleanupState requires distinct rollbackMapping to exist and match previousAssignment", () => {
+    const previousAssignment = fakeAssignment({
+      profileId: "spare",
+      mappingKey: "spare:sess-1",
+      mappingGeneration: "old-spare-gen",
+      lastHumanTurnDigest: "b".repeat(43),
+      lastHumanTurnIssuedAt: 50,
+    })
+    const expectation: PriorityCleanupExpectation = {
+      key: "work:sess-1",
+      routeKey: "route:sess-1",
+      attemptOwnerToken: "11111111-1111-4111-8111-111111111111",
+      publishedMappingGeneration: "pub-map-gen",
+      poisonedClaudeSessionId: "sdk-poisoned",
+      publishedAssignmentGeneration: "pub-assign-gen",
+      publishedTurnDigest: "a".repeat(43),
+      publishedTurnIssuedAt: 100,
+      previousMapping: null,
+      previousAssignment,
+      previousRollbackClaudeSessionId: "sdk-spare",
+      expectedRestoredRollbackMarker: null,
+    }
+    const baseState: Extract<PriorityRecoveryStateLookupResult, { status: "ok" }> = {
+      status: "ok",
+      mapping: { status: "missing", generation: "missing:1" },
+      assignment: {
+        status: "found",
+        assignment: previousAssignment,
+        generation: "restored-assign-gen",
+      },
+      rollbackMarker: null,
+      mappingRollbackProtected: false,
+    }
+
+    // Rollback mapping not inspected -> MUST stay fenced.
+    expect(classifyPriorityCleanupState(baseState, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "priority_recovery_incomplete",
+    })
+
+    // Rollback mapping deleted -> MUST stay fenced.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "missing", generation: "missing:2" },
+    }, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "mapping_absent",
+    })
+
+    // Rollback mapping replaced by a legacy denied row -> MUST stay fenced.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "missing", existing: fakeStoredSession("sdk-spare"), generation: "old-spare-gen" },
+    }, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "legacy_mapping_still_present",
+    })
+
+    // Rollback mapping generation bumped/mismatched -> MUST stay fenced.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-spare"), generation: "other-spare-gen" },
+    }, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "expected_generation_mismatch",
+    })
+
+    // Rollback mapping transcript claudeSessionId mismatches expected rollback transcript -> MUST stay fenced.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-wrong"), generation: "old-spare-gen" },
+    }, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "expected_generation_mismatch",
+    })
+
+    // Assignment mappingGeneration mismatches previousAssignment -> MUST stay fenced.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      assignment: {
+        status: "found",
+        assignment: fakeAssignment({ ...previousAssignment, mappingGeneration: "drifted-spare-gen" }),
+        generation: "restored-assign-gen",
+      },
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-spare"), generation: "old-spare-gen" },
+    }, expectation)).toEqual({
+      state: "still_blocked",
+      detail: "expected_generation_mismatch",
+    })
+
+    // Present rollback mapping matching both generation and expected transcript -> safe to release.
+    expect(classifyPriorityCleanupState({
+      ...baseState,
+      rollbackMapping: { status: "found", session: fakeStoredSession("sdk-spare"), generation: "old-spare-gen" },
+    }, expectation)).toEqual({ state: "superseded" })
   })
 })
 

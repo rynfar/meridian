@@ -2791,6 +2791,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let recoveryPublishedTarget: TranscriptLocator | undefined
       let priorityRollbackRetirement: Promise<void> | undefined
       const fencedCleanupErrors = new WeakSet<object>()
+      const wrapFencedCleanupError = (error: unknown, detail: string): Error => {
+        const message = `session turn fenced after cleanup failure (${sanitizeFenceDetail(detail)})`
+        const wrapped = error instanceof BookkeepingCommitUncertainError
+          ? new BookkeepingCommitUncertainError(message)
+          : error instanceof SessionLifecycleLockError
+            ? new SessionLifecycleLockError(message)
+            : new Error(message)
+        fencedCleanupErrors.add(wrapped)
+        return wrapped
+      }
       // Session-store transactions wait on the disk. This attempt runs its own
       // one at a time, each together with the request state it reads and sets,
       // so a stream cancel that lands mid-write acts on the state that write
@@ -3059,7 +3069,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         } catch (error) {
           const detail = classifyFenceError(error)
           if (rollbackSnapshot && rollbackPublication) {
-            if (error !== null && typeof error === "object") fencedCleanupErrors.add(error)
             requestMeta.retainSessionTurnFence?.({
               cause: "priority_rollback_exception",
               detail,
@@ -3067,8 +3076,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               expectedGeneration: rollbackSnapshot.publishedMappingGeneration,
               retryCleanup: retryPriorityRollback,
             })
+            throw wrapFencedCleanupError(error, detail)
           } else if (resumedMappingMayBeAdvanced) {
-            if (error !== null && typeof error === "object") fencedCleanupErrors.add(error)
             requestMeta.retainSessionTurnFence?.({
               cause: "evict_session_exception",
               detail,
@@ -3076,6 +3085,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               expectedGeneration: targetExpectedGeneration,
               retryCleanup: retryEvict,
             })
+            throw wrapFencedCleanupError(error, detail)
           }
           throw error
         }
@@ -3150,6 +3160,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : prePriorityState?.status === "ok"
             ? prePriorityState.rollbackMarker
             : null
+        const preRollbackClaudeSessionId = prePriorityState?.status === "ok"
+          && prePriorityState.rollbackMapping?.status === "found"
+          ? prePriorityState.rollbackMapping.session.claudeSessionId
+          : undefined
         const rollbackMappingKey = preAssignment && preAssignment.mappingKey !== cleanupKey
           ? preAssignment.mappingKey
           : undefined
@@ -3157,7 +3171,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return await publishTranscript(locator, callback, publicationOptions)
         } catch (error) {
           if (error instanceof BookkeepingCommitUncertainError) {
-            fencedCleanupErrors.add(error)
+            const uncertainDetail = formatFenceErrorDetail("publication_commit_uncertain", error)
             uncertainPublications.add(getTranscriptResourceKey(locator))
             const retryUncertainPublication = async (): Promise<SessionTurnFenceCleanupOutcome> => {
               if (!cleanupKey) {
@@ -3180,6 +3194,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   publishedTurnIssuedAt: priorityPub.lastHumanTurnIssuedAt,
                   previousMapping: preMapping,
                   previousAssignment: preAssignment,
+                  ...(preRollbackClaudeSessionId !== undefined
+                    ? { previousRollbackClaudeSessionId: preRollbackClaudeSessionId }
+                    : {}),
                   expectedRestoredRollbackMarker: preRollbackMarker,
                 }
                 let current = await admitSessionStoreWrite(
@@ -3322,7 +3339,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             }
             requestMeta.retainSessionTurnFence?.({
               cause: "publication_commit_uncertain",
-              detail: formatFenceErrorDetail("publication_commit_uncertain", error),
+              detail: uncertainDetail,
               key: cleanupKey,
               expectedGeneration: prePublicationGeneration,
               retryCleanup: retryUncertainPublication,
@@ -3333,6 +3350,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               options.priorityAttemptExposure.committed = true
               options.priorityAttemptExposure.reason ??= "publication_commit_uncertain"
             }
+            throw wrapFencedCleanupError(error, uncertainDetail)
           }
           throw error
         }
@@ -6998,7 +7016,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 mode: "non_stream",
                 model,
                 durationMs: Date.now() - upstreamStartAt,
-                error: isNonStreamFencedErr ? classifyFenceError(error) : nonStreamRawErrMsg,
+                error: isNonStreamFencedErr
+                  ? (error instanceof Error ? error.message : "session turn fenced after cleanup failure (unknown_error)")
+                  : nonStreamRawErrMsg,
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               })
               throw idleVerdict ? new IdleStallCeilingError(idleVerdict) : error
@@ -7845,10 +7865,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // the transport usable long enough to report the failure; rejecting
             // start() would discard its queued frames without an SSE terminal.
             terminateFailedStream = (error: unknown): void => {
-              const rawMessage = error instanceof Error ? error.message : String(error)
-              const safeLogMessage = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
-                ? classifyFenceError(error)
-                : rawMessage
+              const isFencedCleanupError = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
+              const safeMessage = isFencedCleanupError
+                ? (error instanceof Error ? error.message : "session turn fenced after cleanup failure (unknown_error)")
+                : error instanceof Error ? error.message : String(error)
               if (streamClosed) return
               const closeStream = (): void => {
                 try {
@@ -7865,12 +7885,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 closeStream()
                 return
               }
-              observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: safeLogMessage }))
+              observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: safeMessage }))
               observeStreamFailure(() => diagnosticLog.error(
-                `${requestMeta.requestId} stream_handler_failed ${safeLogMessage}`, requestMeta.requestId,
+                `${requestMeta.requestId} stream_handler_failed ${safeMessage}`, requestMeta.requestId,
               ))
-              const classified = classifyError(rawMessage, model)
-              const retryAfter = retryAfterSeconds({ status: classified.status, errorMessage: rawMessage,
+              const classified = classifyBookkeepingFailure(error, safeMessage, model)
+              const retryAfter = retryAfterSeconds({ status: classified.status, errorMessage: safeMessage,
                 resetAtMs: observedResetAtMs(profile.id, Date.now()) })
               const totalMs = Date.now() - requestStartAt
               const queueWaitMs = totalQueueWaitMs(requestMeta)
@@ -9724,7 +9744,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 error.message = `${error.message}\nSubprocess stderr: ${stderrOutput}`
               }
               const errMsg = isFencedCleanupError
-                ? classifyFenceError(error)
+                ? (error instanceof Error ? error.message : "session turn fenced after cleanup failure (unknown_error)")
                 : error instanceof Error ? error.message : String(error)
               const streamFailureFields = {
                 mode: "stream",
