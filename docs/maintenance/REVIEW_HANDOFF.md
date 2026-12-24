@@ -1,6 +1,41 @@
-# Meridian review checkpoint — 2026-12-21 UTC
+# Meridian review checkpoint — 2026-12-24 UTC
 
-Last code delivery: `4710d2144178901977dd1778ff35e56e62add539` (Homebrew 1.99.0 formula; 1.99.0 release at `a6439061d99bad3f0851300eb8d76d5714b981f3`). The 1.99.0 release and Waves 1–3 review are recorded first, followed by the 2026-11-10 checkpoint and older unchanged history. The previous checkpoint is [immutable at 95b3af5a](https://github.com/rynfar/meridian/blob/95b3af5a2441731285c6c0dbfb29fc0b72411bf8/docs/maintenance/REVIEW_HANDOFF.md).
+Last code delivery: `f2e23cc7470ea2ea6bee24aa0896bcc3411941f7` (`v1.101.0` release; `v1.100.0` release at `974559a6cd107abe516539b781f06ff3663e0c66`, Homebrew `1.100.0` formula at `6d278b14dbda8a18e9b05c490a946f116cbd03cf`). The `v1.101.0` and `v1.100.0` releases and Wave 4 review handoff are recorded first, followed by the 2026-12-21 checkpoint and older unchanged history. The previous checkpoint is [immutable at 95b3af5a](https://github.com/rynfar/meridian/blob/95b3af5a2441731285c6c0dbfb29fc0b72411bf8/docs/maintenance/REVIEW_HANDOFF.md).
+
+## 2026-12-24: 1.101.0 released (Wave 4)
+
+[Record](evidence/review-20261223/release-1.101.0.md). Release Please [#1704](https://github.com/rynfar/meridian/pull/1704) head `8ac79229` (tree `128ddfe1`, `verified: true`, 13/13 CI checks passed) merged `--merge` as `f2e23cc7` (`verified: true`), tagged [`meridian-v1.101.0`](https://github.com/rynfar/meridian/releases/tag/meridian-v1.101.0). Release Please run [51490864038](https://github.com/rynfar/meridian/actions/runs/51490864038): `release-please`, `publish`, and `docker` succeeded; `desktop / mac` failed pre-existing `notarytool` HTTP `401 Unauthenticated`.
+
+- **npm:** `@rynfar/meridian@1.101.0` is `latest` (`1,900,870` bytes, 2 attestations: `publish/v0.1` + `slsa.dev/provenance/v1`, Rekor `logIndex=4573217850`). Fresh registry install verified `1.101.0`, `claude-code` `2.1.357`, `GET /health` HTTP `200`, `LIVE-11010-PI`, and `LIVE-11010-OK`.
+- **Docker:** `ghcr.io/rynfar/meridian:1.101.0` & `:1.101` (`sha256:07866bbbb42bd852c4c0116129d6f9320cfc04f32661d8ba374c50140b67fb81`) and `:latest` (`sha256:d0ae7ba9184622d3113f20ba483f6e15fb6d5c4c8b57c9b625c1684c1f7bed9f`) for `linux/amd64` + `linux/arm64` + attestations.
+- **Homebrew:** PR [#1708](https://github.com/rynfar/meridian/pull/1708) opened (`b201fec8`, pending CI & review at time of writing).
+- **Attribution audit:** `0` new rows under `Re-landed with the maintainer as Author` (`137` baseline / `137` current).
+
+### Wave 4 PRs landed into 1.101.0
+
+| PR | Commit | Git Author | Summary |
+|---|---|---|---|
+| [#1676](https://github.com/rynfar/meridian/pull/1676) | `c2e52adf` | Damian Nowak | `fix(build): read Git provenance without rewriting the index` |
+| [#1702](https://github.com/rynfar/meridian/pull/1702) | `f5416319` | Amine Bezzarga | `fix(claude-code): keep notes and advisor progress captions out of subagent sessions` |
+| [#1696](https://github.com/rynfar/meridian/pull/1696) | `fa2a1470` | Tristan Cartledge (`Co-authored-by: Trevor Walker`) | `feat: make the Antigravity request body limit configurable` |
+| [#1699](https://github.com/rynfar/meridian/pull/1699) | `ff0bf354` | addadi (`Co-authored-by: Trevor Walker`) | `fix: detect pi's own User-Agent so 0.87+ traffic reaches the pi adapter` |
+| [#1706](https://github.com/rynfar/meridian/pull/1706) | `84b89705` | Trevor Walker | `fix(proxy): lift stale quota benches on fresh post-mark usage readings` (fixes `#1632`) |
+| [#1705](https://github.com/rynfar/meridian/pull/1705) | `2fc427c0` | Trevor Walker | `fix(session): recover fenced session turns and fail fast with 409` (fixes `#1589`) |
+
+Caveats: for [#1702](https://github.com/rynfar/meridian/pull/1702), interactive E77 timed out at 240s (600s driver deadline) and pinned CLI was `2.1.322` rather than `2.1.346–2.1.357`. For [#1706](https://github.com/rynfar/meridian/pull/1706), a real external weekly reset on live Claude Max cannot be triggered automatically (covered by unit & mocked-SDK integration tests).
+
+### Deferred, held, and draft PRs
+
+- **Deferred / held:** [#1663](https://github.com/rynfar/meridian/pull/1663) (`CHANGES_REQUESTED`: P1 post-call compaction detection, P2 `meridian_parallel` split gap on `earlier` continuations, live `agy 1.5.27` compaction E2E), [#1606](https://github.com/rynfar/meridian/pull/1606) (owner API route approval + `Referrer-Policy` + cross-machine E2E), [#1672](https://github.com/rynfar/meridian/pull/1672) (owner API approval + issue + review fixes), [#1692](https://github.com/rynfar/meridian/pull/1692) (live Claude Desktop header capture/E2E), [#1314](https://github.com/rynfar/meridian/pull/1314) (conflicting).
+- **Drafts (untouched):** [#1703](https://github.com/rynfar/meridian/pull/1703), [#1700](https://github.com/rynfar/meridian/pull/1700), [#1570](https://github.com/rynfar/meridian/pull/1570).
+- **Scrub repos:** all 5 (`pi`, `opencode`, `openclaw`, `hermes`, `hudscrub`) had 0 open PRs / 0 open issues as of 2026-12-23.
+- **Pre-existing owner action:** renew Apple notarization credentials (`desktop / mac` `notarytool` HTTP `401`).
+
+## 2026-12-22: 1.100.0 released (Opus 5.6 & Sonnet 5.6 + Wave 3)
+
+[Record](evidence/review-20261223/release-1.101.0.md#v11000-2026-12-22-opus-56--sonnet-56--wave-3). Release Please [#1695](https://github.com/rynfar/meridian/pull/1695) head `3e83c026` merged `--merge` as `974559a6` (`verified: true`, tree `664bdc05`), tagged [`meridian-v1.100.0`](https://github.com/rynfar/meridian/releases/tag/meridian-v1.100.0). Run [51121635369](https://github.com/rynfar/meridian/actions/runs/51121635369): `release-please`, `publish`, and `docker` succeeded; `desktop / mac` failed `notarytool` HTTP `401 Unauthenticated`. `@rynfar/meridian@1.100.0` published with 2 attestations incl. SLSA v1 (Rekor `logIndex=4549211806`; fresh install resolved `claude-code` `2.1.355` and passed `claude-opus-5-6` / `claude-sonnet-5-6` `LIVE-11000-OK`). Docker `1.100.0`/`1.100` published (`sha256:48bde736360e29fc23f2a06dc3abf8309ca73e024a24c061a6f403fb4a97767e`). Homebrew PR [#1701](https://github.com/rynfar/meridian/pull/1701) (`ebf39ac8`) merged as `6d278b14` (`verified: true`). Handoff PR [#1698](https://github.com/rynfar/meridian/pull/1698) (`257f3501`) recorded `v1.99.0`.
+
+Landed PRs: [#1691](https://github.com/rynfar/meridian/pull/1691) (`fc5f5674`, `Trevor Walker`, fixes `#1450`), [#1693](https://github.com/rynfar/meridian/pull/1693) (`250fa7c3`, `Trevor Walker`, fixes `#1466`), [#1697](https://github.com/rynfar/meridian/pull/1697) (`5d51f204`, `Tristan Cartledge`, `Co-authored-by: Trevor Walker`).
 
 ## 2026-12-21: 1.99.0 released and Waves 1–3 landed
 
