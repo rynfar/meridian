@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.101.0](https://github.com/rynfar/meridian/compare/meridian-v1.100.0...meridian-v1.101.0) (2026-12-24)
+
+
+### Features
+
+* make the Antigravity request body limit configurable ([#1696](https://github.com/rynfar/meridian/issues/1696)) ([fa2a147](https://github.com/rynfar/meridian/commit/fa2a14703267e5538057940194124eabfcb43df5))
+
+
+### Bug Fixes
+
+* **build:** read Git provenance without rewriting the index ([#1676](https://github.com/rynfar/meridian/issues/1676)) ([c2e52ad](https://github.com/rynfar/meridian/commit/c2e52adf477163d17c30c9e0e9815fd3fe8499d9))
+* **claude-code:** keep notes and advisor progress captions out of subagent sessions ([#1702](https://github.com/rynfar/meridian/issues/1702)) ([f541631](https://github.com/rynfar/meridian/commit/f541631901fe51a8be32f87c96e829d1430535a2))
+* detect pi's own User-Agent so 0.87+ traffic reaches the pi adapter ([#1699](https://github.com/rynfar/meridian/issues/1699)) ([ff0bf35](https://github.com/rynfar/meridian/commit/ff0bf354d69f3121524873ff3a188ae5986a388c))
+* **proxy:** lift stale quota benches on fresh post-mark usage readings ([#1706](https://github.com/rynfar/meridian/issues/1706)) ([84b8970](https://github.com/rynfar/meridian/commit/84b897050d99f8f029b9aef5bc3bcc43fe6ee141))
+* **session:** recover fenced session turns and fail fast with 409 ([#1705](https://github.com/rynfar/meridian/issues/1705)) ([2fc427c](https://github.com/rynfar/meridian/commit/2fc427c0aa6cc76b294bf4bf6778b4b88aa3c4ca))
+
 ## [1.100.0](https://github.com/rynfar/meridian/compare/meridian-v1.99.0...meridian-v1.100.0) (2026-12-22)
 
 
