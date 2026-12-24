@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { setupLifecycleBackend, teardownLifecycleBackend } from "./fixtures/bookkeeping-lifecycle-backend"
 import { observeLifecycleState } from "./fixtures/bookkeeping-lifecycle-observer"
 import { injectDeletingResource } from "./fixtures/bookkeeping-lifecycle-injection"
 import type { TranscriptResource } from "../proxy/session/bookkeeping/types"
-import { spawn } from "node:child_process"
+import * as childProcess from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -19,6 +19,7 @@ import {
   type TranscriptLocator,
 } from "../proxy/sessionLifecycle"
 import { captureProcessIncarnation } from "../proxy/session/processIncarnation"
+import { hasPendingSessionDeletionCleanup, SessionDeletionCleanupOwner } from "../proxy/session/deletionCleanup"
 
 // Regression coverage for the Windows session-GC stall: runGc used to no-op on
 // win32 whenever no custom deleter was injected (the production configuration),
@@ -101,9 +102,20 @@ function readSidecar(storeDir: string): StoredSidecar {
   return observeLifecycleState(storeDir)
 }
 
+async function within<T>(work: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+    })])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 describe("session GC deletes retired transcripts on every platform", () => {
   test("launches multiline deletion code in the exact Node process, even through a PATH shim", async () => {
-    const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", `
+    const child = childProcess.spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", `
 console.log(JSON.stringify({ pid: process.pid, bun: process.versions.bun ?? null }));
 `], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
     let output = ""
@@ -140,6 +152,62 @@ console.log(JSON.stringify({ pid: process.pid, bun: process.versions.bun ?? null
       (line) => JSON.parse(line) as { sessionId: string },
     )
     expect(logged.map((entry) => entry.sessionId)).toContain("windows-gc-retired")
+  }, 60_000)
+
+  test("runGc defers a PID-less launch and retains custody until the original child closes", async () => {
+    const fixture = await makeFixture("gc-no-spawn-event")
+    const options = { ...gcOptions(fixture), deletionTimeoutMs: 100 }
+    const locator = await prepareFork(fixture.locator, options)
+    await abandonFork(locator, options)
+    const key = getTranscriptResourceKey(locator)
+    const owner = new SessionDeletionCleanupOwner()
+    // Shadow Bun's native handle getters; this child has only synthetic events.
+    const child = Object.defineProperties(new childProcess.ChildProcess(), {
+      pid: { value: undefined }, stdout: { value: null }, stderr: { value: null },
+      exitCode: { value: null }, signalCode: { value: null },
+    })
+    let launches = 0
+    let launchErrorReported = false
+    let originalClaim: TranscriptResource | undefined
+    const nativeSpawn = childProcess.spawn
+    const launch = spyOn(childProcess, "spawn").mockImplementation(new Proxy(nativeSpawn, {
+      apply(target, receiver, args: Parameters<typeof nativeSpawn>) {
+        const env = args[2]?.env
+        if (env?.MERIDIAN_GC_SESSION_ID !== locator.sessionId || env.MERIDIAN_GC_SDK_URL !== fixture.sdkModuleUrl) {
+          return Reflect.apply(target, receiver, args)
+        }
+        launches++
+        originalClaim = readSidecar(fixture.storeDir).resources[key]
+        return child
+      },
+    }))
+    try {
+      const sweep = owner.run(() => runGc([], options))
+      expect(await within(sweep, 30_000, "runGc did not return before the original child closed"))
+        .toEqual({ deleted: 0, notFound: 0, failed: 0, deferred: 1 })
+      expect(launches).toBe(1)
+      expect(originalClaim?.state).toBe("deleting")
+      expect(originalClaim?.deletionToken).toBeDefined()
+      expect(originalClaim?.deletionOwner?.pid).toBe(process.pid)
+      expect(originalClaim?.deletionExecutor).toBeUndefined()
+      expect(readSidecar(fixture.storeDir).resources[key]).toEqual(originalClaim)
+      expect(hasPendingSessionDeletionCleanup(fixture.storeDir)).toBe(true)
+      expect(existsSync(fixture.deletionLog)).toBe(false)
+      launchErrorReported = true
+      child.emit("error", new Error("controlled launch failure"))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(hasPendingSessionDeletionCleanup(fixture.storeDir)).toBe(true)
+    } finally {
+      launch.mockRestore()
+      if (launches > 0) {
+        if (!launchErrorReported) child.emit("exit", null, null)
+        child.emit("close", null, null)
+      }
+      await within(owner.join(), 2_000, "original GC child custody did not release after closure")
+    }
+    expect(hasPendingSessionDeletionCleanup(fixture.storeDir)).toBe(false)
+    expect(readSidecar(fixture.storeDir).resources[key]).toEqual(originalClaim)
+    expect(existsSync(fixture.deletionLog)).toBe(false)
   }, 60_000)
 
   test("runGc tree-kills and joins a timed-out deletion child", async () => {
