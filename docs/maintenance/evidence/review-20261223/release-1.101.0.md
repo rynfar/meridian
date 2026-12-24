@@ -107,7 +107,7 @@ Release Please PR [#1704](https://github.com/rynfar/meridian/pull/1704).
 
 ### Deferred / held PRs
 
-- [#1663](https://github.com/rynfar/meridian/pull/1663): `CHANGES_REQUESTED` — P1 post-call compaction detection, P2 `meridian_parallel` split gap on `earlier` continuations, and live `agy 1.5.27` compaction E2E.
+- [#1663](https://github.com/rynfar/meridian/pull/1663) (`ddb34909`): internal adversarial review verdict: changes requested (no GitHub review posted) — P1 post-call compaction detection (`antigravityRuntime.ts:377`), P2 `meridian_parallel` split gap on `earlier` continuations (`antigravityHistory.ts:315`), and live `agy 1.5.27` compaction E2E.
 - [#1606](https://github.com/rynfar/meridian/pull/1606): owner API route approval + `Referrer-Policy` + cross-machine E2E.
 - [#1672](https://github.com/rynfar/meridian/pull/1672): owner API approval + issue + review fixes.
 - [#1692](https://github.com/rynfar/meridian/pull/1692): live Claude Desktop header capture / E2E.
