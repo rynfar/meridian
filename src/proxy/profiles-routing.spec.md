@@ -142,25 +142,42 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   re-login or `POST /v1/usage/quota/reset`) can drop a bucket from 100% to 0%
   and `allowed` while keeping the same weekly `resetsAt`. Each quota mark in
   `ProfileExhaustion` therefore keeps internal, non-exported metadata
-  (`markedAt`, identified offending `buckets`, `quota`, and any overlapping
-  `nonQuotaUntil`), so recovery stays accurate past `SpentStore`'s 6-hour TTL
-  and on shared-quota twins. When a fresh, non-stale OAuth usage reading
-  arrives via `/v1/usage/quota`, `/v1/usage/quota/all`, or the owned server's
-  low-rate benched-profile refresh (15-minute cadence, skipped under
-  `MERIDIAN_CREDENTIALS_READONLY` and `MERIDIAN_FOLLOW_ACTIVE`, cancelled on
-  `close()`, never run in `createProxyServer()` tests) with an observation
-  timestamp strictly after `markedAt`, it lifts the mark through the shared
-  health-clear path when every offending bucket is explicitly observed below
-  100% (and below any configured `weeklyReserve` threshold for `seven_day`),
-  no live account-wide window is still exhausted, and no live blocking SDK or
-  overage rejection remains (ignoring pre-reading SDK entries for the cleared
-  bucket). Cached/stale/pre-mark snapshots (including in-flight fetches started
-  before the mark), unidentified marks, non-quota marks (such as
-  `billing_error`), and unrelated low buckets never lift a mark; the
-  immediate post-refusal refinement fetch does not lift either, to avoid
-  unbenching on lagging usage figures. Model-scoped and profile-wide marks are
-  evaluated independently (model marks first). No new HTTP route or response
-  field is added.
+  (`markedAt`, identified offending `buckets`, `quota`, any overlapping
+  `nonQuotaUntil`, any overlapping `unidentifiedQuotaUntil` from empty-bucket
+  quota refusals, and a per-mark generation `token`), so recovery stays
+  accurate past `SpentStore`'s 6-hour TTL and on shared-quota twins. When a
+  fresh, non-stale OAuth usage reading arrives via `/v1/usage/quota`,
+  `/v1/usage/quota/all`, or the owned server's low-rate benched-profile refresh
+  (15-minute cadence, skipped under `MERIDIAN_CREDENTIALS_READONLY` and
+  `MERIDIAN_FOLLOW_ACTIVE`, cancelled on `close()`, never run in
+  `createProxyServer()` tests) with an observation timestamp strictly after
+  `markedAt`, it lifts the mark through the shared health-clear path when every
+  offending bucket is explicitly observed below 100% (and below any configured
+  `weeklyReserve` threshold for `seven_day`), no live account-wide window is
+  still exhausted, and no live blocking SDK or overage rejection remains
+  (ignoring pre-reading SDK entries for the cleared bucket). Overlapping
+  unidentified quota refusals (merged in either order) keep
+  `unidentifiedQuotaUntil` live and block both usage-based lifting and
+  benched-profile refresh until that expiry passes; expired
+  `unidentifiedQuotaUntil` does not block clearing. Callers with an
+  `onFreshSnapshot` observer that join an already in-flight usage fetch
+  (including one started by an observer-free caller such as cooldown
+  refinement) are registered on that in-flight entry and invoked with
+  `Math.min(requestStartedAt, snapshot.fetchedAt)` (with per-observer error
+  isolation) when the fresh non-stale snapshot resolves. Adopted non-stale
+  `MERIDIAN_FOLLOW_ACTIVE` snapshots pass a conservative lower bound
+  `Math.min(requestStartedAt, snapshot.fetchedAt) - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS`
+  because the leader stamps `fetchedAt` after its upstream fetch completes.
+  Cached/stale/pre-mark snapshots (including in-flight fetches started before
+  the mark), unidentified marks, non-quota marks (such as `billing_error`), and
+  unrelated low buckets never lift a mark; the immediate post-refusal
+  refinement fetch does not lift either (unless an observer-bearing caller
+  joins it), and when it finishes it only refines a profile or shared-quota
+  twin whose current live mark still matches the exact `(token, markedAt)`
+  captured when that refusal marked it, so a delayed refinement never
+  re-benches a cleared or superseded mark. Model-scoped and profile-wide marks
+  are evaluated independently (model marks first). No new HTTP route or
+  response field is added.
 - **A per-model weekly refusal benches only that model.** When Anthropic
   names a per-model weekly bucket (`seven_day_opus`, `seven_day_sonnet`,
   `seven_day_fable`) for a refused request of that same model family, pool

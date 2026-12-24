@@ -831,6 +831,68 @@ describe("priority routing", () => {
       expect(marks.map(m => [m.id, m.until]).sort()).toEqual([["twin", WORK_RESET], ["work", WORK_RESET]])
     }, 20_000)
 
+    it("a delayed OAuth refinement does not re-bench a twin cleared by a fresh usage reading", async () => {
+      const start = Date.now()
+      const initialReset = start + 2 * 60 * 60_000
+      const refinedReset = start + 3 * 24 * 60 * 60_000
+      const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+      const refineStarted = Promise.withResolvers<void>()
+      const refineRelease = Promise.withResolvers<void>()
+      try {
+        rateLimitStore.record("work", {
+          status: "rejected",
+          rateLimitType: "seven_day",
+          utilization: 1,
+          resetsAt: initialReset,
+        }, start)
+        __setFetchOAuthUsageOverride(async (opts) => {
+          if (opts?.profileId === "work") {
+            refineStarted.resolve()
+            await refineRelease.promise
+            return {
+              windows: [{ type: "seven_day", utilization: 1, resetsAt: refinedReset }],
+              extraUsage: null,
+              bankedResets: null,
+              fetchedAt: start + 1_000,
+            }
+          }
+          if (opts?.profileId === "twin") {
+            return {
+              windows: [{ type: "seven_day", utilization: 0, resetsAt: initialReset }],
+              extraUsage: null,
+              bankedResets: null,
+              fetchedAt: start + 5_000,
+            }
+          }
+          return null
+        })
+        const app = createTwinApp()
+        const res = await post(app, {}, "delayed refinement twin race message")
+        expect(res.status).toBe(200)
+        await refineStarted.promise
+        expect((await exhaustedMarks(app)).map(m => m.id).sort()).toEqual(["twin", "work"])
+
+        // Twin recovers via a fresh post-mark reading before work's refinement returns.
+        nowSpy.mockReturnValue(start + 5_000)
+        const quotaRes = await app.fetch(new Request("http://localhost/v1/usage/quota?profile=twin"))
+        expect(quotaRes.status).toBe(200)
+        expect((await exhaustedMarks(app)).map(m => m.id)).toEqual(["work"])
+
+        // Delayed refinement finishes: work is extended, cleared twin stays unbenched.
+        refineRelease.resolve()
+        await Bun.sleep(50)
+        expect(await exhaustedMarks(app)).toEqual([
+          { id: "work", until: refinedReset, reason: "rate_limit_error" },
+        ])
+      } finally {
+        refineRelease.resolve()
+        nowSpy.mockRestore()
+        rateLimitStore.clear()
+        resetOAuthUsageCache()
+        __setFetchOAuthUsageOverride(async () => null)
+      }
+    }, 20_000)
+
     it("a per-model weekly refusal benches the twin for that model only", async () => {
       failingDirs.delete("prof-work")
       failingModelDirs.set("prof-work", "fable")

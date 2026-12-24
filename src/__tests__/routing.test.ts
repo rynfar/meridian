@@ -624,6 +624,7 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
       buckets: ["seven_day", "five_hour"],
       quota: true,
       nonQuotaUntil: null,
+      unidentifiedQuotaUntil: null,
     })
     ex.forgetProfileWide("work")
     expect(ex.snapshot()).toEqual([])
@@ -665,6 +666,7 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
     buckets: ["seven_day"],
     quota: true,
     nonQuotaUntil: null,
+    unidentifiedQuotaUntil: null,
   }
 
   it("clears a weekly mark on a fresh post-mark reading below 100% even with unchanged resetsAt", () => {
@@ -818,5 +820,99 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
     ex.mark("overlapping-billing", now + 10 * 60_000, "billing_error", { markedAt: T0 + 1_000, quota: false })
     const lastAttempt = new Map<string, number>([["recently-polled", now - 2 * 60_000]])
     expect(eligibleBenchedRefreshIds(ex, now, minAge, lastAttempt).sort()).toEqual(["eligible", "model-only"])
+  })
+
+  it("preserves overlapping unidentified quota refusals in both merge orders until expiry", () => {
+    const minAge = 15 * 60_000
+    let now = T0
+    const ex = new ProfileExhaustion(() => now)
+
+    // Identified first, then shorter unidentified quota refusal.
+    ex.mark("id-then-unid", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0, buckets: ["seven_day"], quota: true })
+    ex.mark("id-then-unid", T0 + 30 * 60_000, "rate_limit_error", { markedAt: T0 + 1_000, buckets: [], quota: true })
+
+    // Unidentified first, then longer identified quota refusal.
+    ex.mark("unid-then-id", T0 + 30 * 60_000, "rate_limit_error", { markedAt: T0, buckets: [], quota: true })
+    ex.mark("unid-then-id", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0 + 1_000, buckets: ["seven_day"], quota: true })
+
+    // Identified first, then longer unidentified quota refusal.
+    ex.mark("id-then-longer-unid", T0 + 20 * 60_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    ex.mark("id-then-longer-unid", T0 + 3 * DAY, "rate_limit_error", { markedAt: T0 + 1_000, buckets: [], quota: true })
+
+    // Active unidentifiedQuotaUntil blocks both clearing and background refresh.
+    now = T0 + 20 * 60_000
+    const recoveredWindows = [
+      { type: "seven_day", utilization: 0, resetsAt: T0 + 3 * DAY },
+      { type: "five_hour", utilization: 0, resetsAt: T0 + 60 * 60_000 },
+    ]
+    for (const id of ["id-then-unid", "unid-then-id", "id-then-longer-unid"]) {
+      const mark = ex.detailSnapshot().find(entry => entry.id === id)!
+      expect(mark.unidentifiedQuotaUntil).toBe(id === "id-then-longer-unid" ? T0 + 3 * DAY : T0 + 30 * 60_000)
+      expect(canClearQuotaMarkFromUsage({
+        mark,
+        modelScoped: false,
+        windows: recoveredWindows,
+        observedAt: now,
+        sdkEntries: [],
+        now,
+      })).toBe(false)
+    }
+    expect(eligibleBenchedRefreshIds(ex, now, minAge, new Map())).toEqual([])
+
+    // Once unidentifiedQuotaUntil expires, identified marks become eligible and clear cleanly.
+    now = T0 + 30 * 60_000
+    expect(eligibleBenchedRefreshIds(ex, now, minAge, new Map()).sort()).toEqual(["id-then-unid", "unid-then-id"])
+    for (const id of ["id-then-unid", "unid-then-id"]) {
+      const mark = ex.detailSnapshot().find(entry => entry.id === id)!
+      expect(canClearQuotaMarkFromUsage({
+        mark,
+        modelScoped: false,
+        windows: recoveredWindows,
+        observedAt: now,
+        sdkEntries: [],
+        now,
+      })).toBe(true)
+    }
+    const stillBlocked = ex.detailSnapshot().find(entry => entry.id === "id-then-longer-unid")!
+    expect(canClearQuotaMarkFromUsage({
+      mark: stillBlocked,
+      modelScoped: false,
+      windows: recoveredWindows,
+      observedAt: now,
+      sdkEntries: [],
+      now,
+    })).toBe(false)
+  })
+
+  it("matches mark identity by generation token and markedAt before refining", () => {
+    const ex = new ProfileExhaustion(() => T0)
+    ex.mark("work", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    const initial = ex.markIdentity("work")!
+    expect(ex.markIfMatching("work", initial, T0 + 120_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(true)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 120_000)
+
+    // Clearing prevents a stale refinement from re-benching.
+    ex.forgetProfileWide("work")
+    expect(ex.markIfMatching("work", initial, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(false)
+    expect(ex.snapshot()).toEqual([])
+
+    // Re-marking at the exact same markedAt gets a new generation token.
+    ex.mark("work", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })
+    expect(ex.markIfMatching("work", initial, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 60_000)
+
+    // A newer refusal advancing markedAt also rejects the earlier identity.
+    const second = ex.markIdentity("work")!
+    ex.mark("work", T0 + 90_000, "rate_limit_error", { markedAt: T0 + 1_000, buckets: ["five_hour"], quota: true })
+    expect(ex.markIfMatching("work", second, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["five_hour"], quota: true })).toBe(false)
+    expect(ex.snapshot()[0]?.until).toBe(T0 + 90_000)
+
+    // Model-scoped marks follow the same generation check.
+    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })
+    const modelInitial = ex.modelMarkIdentity("work", "fable")!
+    ex.forgetModel("work", "fable")
+    ex.markModel("work", "fable", T0 + 60_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })
+    expect(ex.markModelIfMatching("work", "fable", modelInitial, T0 + 300_000, "rate_limit_error", { markedAt: T0, buckets: ["seven_day_fable"], quota: true })).toBe(false)
+    expect(ex.modelSnapshot()[0]?.until).toBe(T0 + 60_000)
   })
 })

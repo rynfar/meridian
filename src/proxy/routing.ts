@@ -290,12 +290,19 @@ export interface ExhaustionMarkOptions {
   quota?: boolean
 }
 
+export interface ExhaustionMarkIdentity {
+  readonly token: number
+  readonly markedAt: number
+}
+
 export interface ExhaustionMarkDetail extends ExhaustionEntry {
   markedAt: number
   buckets: readonly string[]
   quota: boolean
   /** Latest expiry of any overlapping non-quota refusal recorded while this mark was live. */
   nonQuotaUntil: number | null
+  /** Latest expiry of any overlapping unidentified quota refusal (empty buckets) recorded while this mark was live. */
+  unidentifiedQuotaUntil: number | null
 }
 
 export interface ModelExhaustionMarkDetail extends ExhaustionMarkDetail {
@@ -303,12 +310,14 @@ export interface ModelExhaustionMarkDetail extends ExhaustionMarkDetail {
 }
 
 type Mark = {
+  token: number
   until: number
   reason: string
   markedAt: number
   buckets: string[]
   quota: boolean
   nonQuotaUntil: number | null
+  unidentifiedQuotaUntil: number | null
 }
 
 /**
@@ -325,6 +334,7 @@ type Mark = {
 export class ProfileExhaustion {
   private readonly marks = new Map<string, Mark>()
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
+  private nextToken = 0
   constructor(private readonly now: () => number = Date.now) {}
 
   mark(id: string, until: number, reason: string, opts?: ExhaustionMarkOptions): void {
@@ -338,6 +348,50 @@ export class ProfileExhaustion {
       this.modelMarks.set(id, families)
     }
     families.set(family, this.mergeMark(families.get(family), until, reason, opts))
+  }
+
+  /** Identity of the live profile-wide mark, if any. Never exposed on HTTP routes. */
+  markIdentity(id: string): ExhaustionMarkIdentity | undefined {
+    if (!this.live(this.marks, id)) return undefined
+    const entry = this.marks.get(id)!
+    return { token: entry.token, markedAt: entry.markedAt }
+  }
+
+  /** Identity of the live model-scoped mark, if any. Never exposed on HTTP routes. */
+  modelMarkIdentity(id: string, family: ClaudeModelFamily): ExhaustionMarkIdentity | undefined {
+    const families = this.modelMarks.get(id)
+    if (!families || !this.live(families, family)) return undefined
+    const entry = families.get(family)!
+    return { token: entry.token, markedAt: entry.markedAt }
+  }
+
+  /** Refine a profile-wide mark only if the exact captured mark is still live. */
+  markIfMatching(
+    id: string,
+    expected: ExhaustionMarkIdentity,
+    until: number,
+    reason: string,
+    opts?: ExhaustionMarkOptions,
+  ): boolean {
+    const current = this.markIdentity(id)
+    if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) return false
+    this.mark(id, until, reason, opts)
+    return true
+  }
+
+  /** Refine a model-scoped mark only if the exact captured mark is still live. */
+  markModelIfMatching(
+    id: string,
+    family: ClaudeModelFamily,
+    expected: ExhaustionMarkIdentity,
+    until: number,
+    reason: string,
+    opts?: ExhaustionMarkOptions,
+  ): boolean {
+    const current = this.modelMarkIdentity(id, family)
+    if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) return false
+    this.markModel(id, family, until, reason, opts)
+    return true
   }
 
   /** Whether a request for `family` must skip this profile. Without a family only profile-wide marks count. */
@@ -403,6 +457,7 @@ export class ProfileExhaustion {
         buckets: [...entry.buckets],
         quota: entry.quota,
         nonQuotaUntil: entry.nonQuotaUntil,
+        unidentifiedQuotaUntil: entry.unidentifiedQuotaUntil,
       })
     }
     return out
@@ -423,6 +478,7 @@ export class ProfileExhaustion {
           buckets: [...entry.buckets],
           quota: entry.quota,
           nonQuotaUntil: entry.nonQuotaUntil,
+          unidentifiedQuotaUntil: entry.unidentifiedQuotaUntil,
         })
       }
       if (families.size === 0) this.modelMarks.delete(id)
@@ -436,12 +492,21 @@ export class ProfileExhaustion {
     const markedAt = opts?.markedAt ?? now
     const quota = opts?.quota ?? false
     const buckets = opts?.buckets ? [...new Set(opts.buckets.filter(Boolean))] : []
+    const isUnidentifiedQuota = quota && buckets.length === 0
     const liveNonQuotaUntil = live?.nonQuotaUntil !== null && live?.nonQuotaUntil !== undefined && live.nonQuotaUntil > now
       ? live.nonQuotaUntil
       : null
     const nonQuotaUntil = quota
       ? liveNonQuotaUntil
       : Math.max(liveNonQuotaUntil ?? 0, until)
+    const liveUnidentifiedQuotaUntil = live?.unidentifiedQuotaUntil !== null
+      && live?.unidentifiedQuotaUntil !== undefined
+      && live.unidentifiedQuotaUntil > now
+      ? live.unidentifiedQuotaUntil
+      : null
+    const unidentifiedQuotaUntil = isUnidentifiedQuota
+      ? Math.max(liveUnidentifiedQuotaUntil ?? 0, until)
+      : liveUnidentifiedQuotaUntil
     if (live && live.until >= until) {
       const mergedBuckets = live.quota && quota && buckets.length > 0
         ? [...new Set([...live.buckets, ...buckets])]
@@ -453,7 +518,8 @@ export class ProfileExhaustion {
         ...live,
         markedAt: nextMarkedAt,
         buckets: mergedBuckets,
-        nonQuotaUntil: !quota ? nonQuotaUntil : live.nonQuotaUntil,
+        nonQuotaUntil,
+        unidentifiedQuotaUntil,
       }
     }
     const mergedBuckets = live?.quota && quota && live.buckets.length > 0
@@ -463,12 +529,14 @@ export class ProfileExhaustion {
       ? Math.max(live.markedAt, markedAt)
       : markedAt
     return {
+      token: live?.token ?? ++this.nextToken,
       until,
       reason,
       markedAt: nextMarkedAt,
       buckets: quota ? mergedBuckets : [],
       quota,
       nonQuotaUntil,
+      unidentifiedQuotaUntil,
     }
   }
 
@@ -500,7 +568,10 @@ export interface QuotaRecoverySdkEntry {
 }
 
 export interface QuotaMarkRecoveryInput {
-  mark: Pick<ExhaustionMarkDetail, "until" | "reason" | "markedAt" | "buckets" | "quota" | "nonQuotaUntil">
+  mark: Pick<
+    ExhaustionMarkDetail,
+    "until" | "reason" | "markedAt" | "buckets" | "quota" | "nonQuotaUntil" | "unidentifiedQuotaUntil"
+  >
   /** True for a per-model weekly mark; false for a profile-wide mark. */
   modelScoped: boolean
   windows: readonly QuotaRecoveryWindow[]
@@ -526,6 +597,7 @@ export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boole
   if (!mark.quota) return false
   if (mark.until <= now) return false
   if (mark.nonQuotaUntil !== null && mark.nonQuotaUntil > now) return false
+  if (mark.unidentifiedQuotaUntil !== null && mark.unidentifiedQuotaUntil > now) return false
   if (mark.buckets.length === 0) return false
   if (!Number.isFinite(observedAt) || observedAt <= mark.markedAt) return false
 
@@ -590,6 +662,7 @@ export function eligibleBenchedRefreshIds(
   const consider = (mark: ExhaustionMarkDetail) => {
     if (!mark.quota) return
     if (mark.nonQuotaUntil !== null && mark.nonQuotaUntil > now) return
+    if (mark.unidentifiedQuotaUntil !== null && mark.unidentifiedQuotaUntil > now) return
     if (mark.buckets.length === 0) return
     if (mark.until <= now + BENCHED_REFRESH_EXPIRY_MARGIN_MS) return
     if (now - mark.markedAt < minAgeMs) return

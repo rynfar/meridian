@@ -244,6 +244,7 @@ import {
   ACTIVE_PRIORITY,
   ROUTING_MODES,
   ProfileExhaustion,
+  type ExhaustionMarkIdentity,
   AssignmentStore,
   resolveCooldownUntil,
   cooldownCapMs,
@@ -2062,7 +2063,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  it's skipped too — the conservative default is the safer thing to
    *  leave standing. `sharedWith` are the profiles the refusal also benched
    *  (`quotaSharedWith`): one account, so the refined reset is theirs too. */
-  function refinePriorityCooldown(profileId: string, sharedWith: readonly string[] = [], model?: { bucket: string; family: ClaudeModelFamily }): void {
+  function refinePriorityCooldown(
+    profileId: string,
+    sharedWith: readonly string[] = [],
+    options?: {
+      model?: { bucket: string; family: ClaudeModelFamily }
+      expectedProfileMarks?: ReadonlyMap<string, ExhaustionMarkIdentity>
+      expectedModelMarks?: ReadonlyMap<string, ExhaustionMarkIdentity>
+    },
+  ): void {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const target = profiles.find(p => p.id === profileId)
     // Only `claude-max` profiles have credentials this can consult. `api`
@@ -2088,14 +2097,45 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           resetsAt: w.resetsAt,
           exhausted: (w.utilization ?? 0) >= 1,
         }))
+        const targets = [profileId, ...sharedWith]
+        const model = options?.model
+        // Snapshot which captured model marks are still intact before refining
+        // them, so advancing `markedAt` during model refinement does not prevent
+        // a matching account-wide extension in the same pass.
+        const intactModelTargets = new Set<string>()
+        if (model) {
+          for (const id of targets) {
+            const expected = options?.expectedModelMarks?.get(id)
+            if (!expected) continue
+            const current = priorityExhaustion.modelMarkIdentity(id, model.family)
+            if (current && current.token === expected.token && current.markedAt === expected.markedAt) {
+              intactModelTargets.add(id)
+            }
+          }
+        }
         // A per-model refusal also learns when its own bucket reopens, which
         // the account-wide resolution below never reads.
         const modelUntil = model ? findModelCooldownReset(model.bucket, null, windows, now) : null
         if (model && modelUntil !== null) {
           const modelMeta = { markedAt: fetchedAt, buckets: [model.bucket], quota: true }
-          priorityExhaustion.markModel(profileId, model.family, modelUntil, "rate_limit_error", modelMeta)
-          for (const twin of sharedWith) priorityExhaustion.markModel(twin, model.family, modelUntil, "rate_limit_error", modelMeta)
-          claudeLog("priority.cooldown_refined", { profile: profileId, until: modelUntil, modelFamily: model.family, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
+          const refinedModelTargets: string[] = []
+          for (const id of targets) {
+            const expected = options?.expectedModelMarks?.get(id)
+            if (!expected) continue
+            if (priorityExhaustion.markModelIfMatching(id, model.family, expected, modelUntil, "rate_limit_error", modelMeta)) {
+              refinedModelTargets.push(id)
+            }
+          }
+          if (refinedModelTargets.length > 0) {
+            const refinedTwins = sharedWith.filter(id => refinedModelTargets.includes(id))
+            claudeLog("priority.cooldown_refined", {
+              profile: profileId,
+              until: modelUntil,
+              modelFamily: model.family,
+              source: "oauth_usage",
+              ...(refinedTwins.length > 0 ? { sharedWith: refinedTwins } : {}),
+            })
+          }
         }
         // Sentinel: resolveCooldownUntil falls back to `now + defaultMs` when
         // nothing is exhausted. Passing 0 makes that fallback identifiable, so
@@ -2108,9 +2148,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           .filter(w => (w.type === "seven_day" || w.type === "five_hour") && w.exhausted && (w.resetsAt ?? 0) > now)
           .map(w => w.type)
         const meta = { markedAt: fetchedAt, buckets: exhaustedBuckets, quota: true }
-        priorityExhaustion.mark(profileId, until, "rate_limit_error", meta)
-        for (const twin of sharedWith) priorityExhaustion.mark(twin, until, "rate_limit_error", meta)
-        claudeLog("priority.cooldown_refined", { profile: profileId, until, source: "oauth_usage", ...(sharedWith.length > 0 ? { sharedWith } : {}) })
+        const refinedProfileTargets: string[] = []
+        for (const id of targets) {
+          const expectedProfile = options?.expectedProfileMarks?.get(id)
+          if (expectedProfile) {
+            if (priorityExhaustion.markIfMatching(id, expectedProfile, until, "rate_limit_error", meta)) {
+              refinedProfileTargets.push(id)
+            }
+          } else if (model && intactModelTargets.has(id)) {
+            priorityExhaustion.mark(id, until, "rate_limit_error", meta)
+            refinedProfileTargets.push(id)
+          }
+        }
+        if (refinedProfileTargets.length > 0) {
+          const refinedTwins = sharedWith.filter(id => refinedProfileTargets.includes(id))
+          claudeLog("priority.cooldown_refined", {
+            profile: profileId,
+            until,
+            source: "oauth_usage",
+            ...(refinedTwins.length > 0 ? { sharedWith: refinedTwins } : {}),
+          })
+        }
       })
       .catch(err => {
         claudeLog("priority.cooldown_refine_failed", {
@@ -2237,18 +2295,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const until = findModelCooldownReset(bucket, spent.diagnosis.resetsAt, profileCooldownWindows(candidate), now)
         ?? now + PRIORITY_DEFAULT_COOLDOWN_MS
       const modelMeta = { markedAt: now, buckets: [bucket], quota: true }
-      priorityExhaustion.markModel(candidate, modelFamily, until, reason, modelMeta)
+      const expectedModelMarks = new Map<string, ExhaustionMarkIdentity>()
+      const expectedProfileMarks = new Map<string, ExhaustionMarkIdentity>()
+      const captureModelTarget = (id: string) => {
+        const existingProfile = priorityExhaustion.markIdentity(id)
+        if (existingProfile) expectedProfileMarks.set(id, existingProfile)
+        priorityExhaustion.markModel(id, modelFamily, until, reason, modelMeta)
+        const captured = priorityExhaustion.modelMarkIdentity(id, modelFamily)
+        if (captured) expectedModelMarks.set(id, captured)
+      }
+      captureModelTarget(candidate)
       // Clients read this to tell a model-only bench from a profile-wide one;
       // the diagnosis alone can name a bucket this refusal was not benched for.
       spent.modelFamily = modelFamily
       claudeLog("priority.exhausted", { profile: candidate, until, reason, modelFamily })
       const twins = await sharedQuotaTwins(candidate)
       for (const twin of twins) {
-        priorityExhaustion.markModel(twin, modelFamily, until, reason, modelMeta)
+        captureModelTarget(twin)
         sharedQuota.add(twin)
         claudeLog("priority.exhausted", { profile: twin, until, reason, modelFamily, sharedWith: candidate })
       }
-      refinePriorityCooldown(candidate, twins, { bucket, family: modelFamily })
+      refinePriorityCooldown(candidate, twins, {
+        model: { bucket, family: modelFamily },
+        expectedModelMarks,
+        expectedProfileMarks,
+      })
       return until
     }
     const cooldown = quotaRefusal
@@ -2256,16 +2327,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       : { until: now + PRIORITY_DEFAULT_COOLDOWN_MS, buckets: [] }
     const markMeta = { markedAt: now, buckets: cooldown.buckets, quota: quotaRefusal }
     const until = cooldown.until
+    const expectedProfileMarks = new Map<string, ExhaustionMarkIdentity>()
     priorityExhaustion.mark(candidate, until, reason, markMeta)
+    const candidateIdentity = priorityExhaustion.markIdentity(candidate)
+    if (candidateIdentity) expectedProfileMarks.set(candidate, candidateIdentity)
     claudeLog("priority.exhausted", { profile: candidate, until, reason })
     if (!quotaRefusal) return until
     const twins = await sharedQuotaTwins(candidate)
     for (const twin of twins) {
       priorityExhaustion.mark(twin, until, reason, markMeta)
+      const twinIdentity = priorityExhaustion.markIdentity(twin)
+      if (twinIdentity) expectedProfileMarks.set(twin, twinIdentity)
       sharedQuota.add(twin)
       claudeLog("priority.exhausted", { profile: twin, until, reason, sharedWith: candidate })
     }
-    refinePriorityCooldown(candidate, twins)
+    refinePriorityCooldown(candidate, twins, { expectedProfileMarks })
     return until
   }
 

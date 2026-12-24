@@ -9,7 +9,8 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach, setSystemTime, spyOn } from "bun:test"
-import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, oauthUserAgent, peekOAuthUsage, resetOAuthUsageCache, toUsageEntry, type OAuthUsageSnapshot } from "../proxy/oauthUsage"
+import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, OAUTH_USAGE_UPSTREAM_TIMEOUT_MS, oauthUserAgent, peekOAuthUsage, resetOAuthUsageCache, toUsageEntry, type OAuthUsageSnapshot } from "../proxy/oauthUsage"
+import { canClearQuotaMarkFromUsage } from "../proxy/routing"
 import { resetFollowedUsage, setFollowedUsageForTesting } from "../proxy/followUsage"
 import { startFollowPolling, stopFollowPolling } from "../proxy/followActive"
 import { bundledClaudeCodeVersion } from "../proxy/models"
@@ -1325,19 +1326,137 @@ describe("onFreshSnapshot observer (#1632)", () => {
       }
       setFollowedUsageForTesting(new Map([["work", snap]]), start)
       await fetchOAuthUsageResult({ profileId: "work", onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
-      expect(seen).toEqual([start])
+      expect(seen).toEqual([start - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS])
 
       // Repeated read with same fetchedAt must not notify again
       await fetchOAuthUsageResult({ profileId: "work", onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
-      expect(seen).toEqual([start])
+      expect(seen).toEqual([start - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS])
 
       // Stale followed copy must not notify
       setFollowedUsageForTesting(new Map([["work", { ...snap, fetchedAt: start + 10_000, stale: true }]]), start + 10_000)
       await fetchOAuthUsageResult({ profileId: "work", ttlMs: 0, onFreshSnapshot, store: makeStore("tok"), fetchImpl: async () => { throw new Error("must not fetch") } })
-      expect(seen).toEqual([start])
+      expect(seen).toEqual([start - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS])
     } finally {
       stopFollowPolling()
     }
+  })
+
+  test("bounds followed snapshot observedAt by the leader upstream fetch timeout", async () => {
+    const markedAt = 1_800_000_000_000
+    const mark = {
+      until: markedAt + 3 * 86_400_000,
+      reason: "rate_limit_error",
+      markedAt,
+      buckets: ["seven_day"],
+      quota: true,
+      nonQuotaUntil: null,
+      unidentifiedQuotaUntil: null,
+    }
+    process.env.MERIDIAN_FOLLOW_ACTIVE = "http://127.0.0.1:49999"
+    startFollowPolling({ host: "127.0.0.1", port: 3456 })
+    try {
+      const seen: number[] = []
+      const onFreshSnapshot = (_snapshot: OAuthUsageSnapshot, observedAt: number) => { seen.push(observedAt) }
+      const noFetch = async () => { throw new Error("must not fetch") }
+
+      // Within the upstream timeout window after markedAt -> rejected.
+      const withinWindow = markedAt + OAUTH_USAGE_UPSTREAM_TIMEOUT_MS
+      setSystemTime(withinWindow)
+      const nearSnap: OAuthUsageSnapshot = {
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: markedAt + 3 * 86_400_000 }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: withinWindow,
+      }
+      setFollowedUsageForTesting(new Map([["work", nearSnap]]), withinWindow)
+      await fetchOAuthUsageResult({ profileId: "work", ttlMs: 0, onFreshSnapshot, store: makeStore("tok"), fetchImpl: noFetch })
+      expect(seen).toEqual([markedAt])
+      expect(canClearQuotaMarkFromUsage({
+        mark,
+        modelScoped: false,
+        windows: nearSnap.windows,
+        observedAt: seen[0]!,
+        sdkEntries: [],
+        now: withinWindow,
+      })).toBe(false)
+
+      // Past the upstream timeout window after markedAt -> lifts cleanly.
+      const pastWindow = markedAt + OAUTH_USAGE_UPSTREAM_TIMEOUT_MS + 1_000
+      setSystemTime(pastWindow)
+      const freshSnap: OAuthUsageSnapshot = { ...nearSnap, fetchedAt: pastWindow }
+      setFollowedUsageForTesting(new Map([["work", freshSnap]]), pastWindow)
+      await fetchOAuthUsageResult({ profileId: "work", ttlMs: 0, onFreshSnapshot, store: makeStore("tok"), fetchImpl: noFetch })
+      expect(seen).toEqual([markedAt, pastWindow - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS])
+      expect(canClearQuotaMarkFromUsage({
+        mark,
+        modelScoped: false,
+        windows: freshSnap.windows,
+        observedAt: seen[1]!,
+        sdkEntries: [],
+        now: pastWindow,
+      })).toBe(true)
+
+      // Clock skew: fetchedAt ahead of follower's requestStartedAt clamps to requestStartedAt.
+      const skewedAt = pastWindow + 5_000
+      setSystemTime(skewedAt)
+      const skewedSnap: OAuthUsageSnapshot = { ...nearSnap, fetchedAt: skewedAt + 60_000 }
+      setFollowedUsageForTesting(new Map([["work", skewedSnap]]), skewedAt)
+      await fetchOAuthUsageResult({ profileId: "work", ttlMs: 0, onFreshSnapshot, store: makeStore("tok"), fetchImpl: noFetch })
+      expect(seen[2]).toBe(skewedAt - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS)
+    } finally {
+      stopFollowPolling()
+    }
+  })
+
+  test("notifies joining observers with the original requestStartedAt even when an observer-free caller started the fetch", async () => {
+    const start = 1_800_000_000_000
+    setSystemTime(start)
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<Response>()
+    let calls = 0
+    const fetchImpl = () => {
+      calls += 1
+      started.resolve()
+      return gate.promise
+    }
+    const initiator = fetchOAuthUsageResult({
+      store: makeStore("tok"),
+      profileId: "joined-obs",
+      force: true,
+      fetchImpl,
+    })
+    await started.promise
+
+    setSystemTime(start + 2_000)
+    let throwingCalled = false
+    const recorded: Array<{ utilization: number | null; observedAt: number }> = []
+    const throwingJoiner = fetchOAuthUsageResult({
+      store: makeStore("tok"),
+      profileId: "joined-obs",
+      fetchImpl,
+      onFreshSnapshot: () => {
+        throwingCalled = true
+        throw new Error("joiner boom")
+      },
+    })
+    const recordingJoiner = fetchOAuthUsageResult({
+      store: makeStore("tok"),
+      profileId: "joined-obs",
+      fetchImpl,
+      onFreshSnapshot: (snapshot, observedAt) => {
+        recorded.push({ utilization: snapshot.windows[0]?.utilization ?? null, observedAt })
+      },
+    })
+
+    setSystemTime(start + 5_000)
+    gate.resolve(ok())
+    const [r1, r2, r3] = await Promise.all([initiator, throwingJoiner, recordingJoiner])
+    expect(calls).toBe(1)
+    expect(r1.snapshot?.fetchedAt).toBe(start + 5_000)
+    expect(r2.error).toBeNull()
+    expect(r3.error).toBeNull()
+    expect(throwingCalled).toBe(true)
+    expect(recorded).toEqual([{ utilization: 0, observedAt: start }])
   })
 
   test("swallows observer errors without turning a valid usage read into a failure", async () => {
