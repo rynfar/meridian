@@ -272,15 +272,18 @@ export function setCredentialStorePlatformForTests(override: NodeJS.Platform | n
   credentialStorePlatformOverrideForTests = override
 }
 
+export function usesMacosCredentialStore(): boolean {
+  return (credentialStorePlatformOverrideForTests ?? platform()) === "darwin"
+}
+
 export function createPlatformCredentialStore(opts?: { claudeConfigDir?: string }): CredentialStore {
-  const currentPlatform = credentialStorePlatformOverrideForTests ?? platform()
   if (opts?.claudeConfigDir) {
-    if (currentPlatform === "darwin") {
+    if (usesMacosCredentialStore()) {
       return buildMacosStore(configDirToKeychainService(opts.claudeConfigDir))
     }
     return buildFileStore(configDirToCredentialsFile(opts.claudeConfigDir))
   }
-  return currentPlatform === "darwin" ? macosStore : fileStore
+  return usesMacosCredentialStore() ? macosStore : fileStore
 }
 
 /** Look up the appropriate file path for a profile (Linux convention even on macOS for inspection). */
