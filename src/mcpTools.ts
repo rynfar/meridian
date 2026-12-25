@@ -5,6 +5,7 @@ import * as path from "node:path"
 import { exec } from "node:child_process"
 import { promisify } from "node:util"
 import { glob as globLib } from "glob"
+import { runEditTool } from "./editTool"
 import { runGrepTool } from "./grepTool"
 
 const execAsync = promisify(exec)
@@ -88,30 +89,7 @@ export function createOpencodeMcpServer() {
         oldString: z.string().describe("The text to replace"),
         newString: z.string().describe("The replacement text")
       },
-      async (args) => {
-        try {
-          const filePath = path.isAbsolute(args.path)
-            ? args.path
-            : path.resolve(getCwd(), args.path)
-          const content = await fs.readFile(filePath, "utf-8")
-          if (!content.includes(args.oldString)) {
-            return {
-              content: [{ type: "text", text: `Error: oldString not found in file` }],
-              isError: true
-            }
-          }
-          const newContent = content.replace(args.oldString, args.newString)
-          await fs.writeFile(filePath, newContent, "utf-8")
-          return {
-            content: [{ type: "text", text: `Successfully edited ${args.path}` }]
-          }
-        } catch (error) {
-          return {
-            content: [{ type: "text", text: `Error editing file: ${error instanceof Error ? error.message : String(error)}` }],
-            isError: true
-          }
-        }
-      }
+      runEditTool
     ),
     
     tool(
