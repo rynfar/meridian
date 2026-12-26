@@ -1762,8 +1762,8 @@ async function loopbackReachable(probeUrl) {
   }
 }
 
-// The redirect flow's panel. It has no paste box on purpose — Claude comes
-// back to Meridian by itself — so it does not share renderOauthPanel's shape.
+// The redirect flow's panel. Claude comes back to Meridian by itself, so the
+// paste box is the second way out and it does not share renderOauthPanel's shape.
 function renderWaitingPanel(id, authorizeUrl, pasteUrl) {
   return '<div class="login-panel">'
     + '<div class="login-panel-title">Sign in as ' + esc(id) + '</div>'
