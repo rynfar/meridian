@@ -19,7 +19,13 @@ import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery" 
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
-import { fetchOAuthPlanFields, type OAuthPlanFields } from "./oauthPlan"
+import {
+  checkOAuthAccountIdentity,
+  fetchOAuthProfileFields,
+  type OAuthAccountIdentity,
+  type OAuthPlanFields,
+} from "./oauthPlan"
+import { organizationNames } from "./organizationName"
 import type { ProfileConfig } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { envBool } from "../env"
@@ -35,7 +41,7 @@ import {
 } from "./profileRename"
 import { getSetting, setSetting } from "../settings"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock, withProfileConfigLockSync } from "./profileConfigStore"
-import { createPlatformCredentialStore, type CredentialsFile } from "./tokenRefresh"
+import { createPlatformCredentialStore, type CredentialStore, type CredentialsFile } from "./tokenRefresh"
 import { noteAuthLogin } from "./authLifecycle"
 
 const OAUTH_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
@@ -337,11 +343,21 @@ export type OAuthExchangeFailureReason =
   | "http_error"
   | "invalid_response"
   | "missing_tokens"
+  | "account_mismatch"
+  | "account_unverified"
   | "write_failed"
 
 export type OAuthExchangeResult =
   | { ok: true }
-  | { ok: false; reason: OAuthExchangeFailureReason; status?: number; detail?: string }
+  | {
+      ok: false
+      reason: OAuthExchangeFailureReason
+      status?: number
+      detail?: string
+      /** For `account_mismatch`: the account the token belongs to, and the one expected. */
+      actualAccount?: OAuthAccountIdentity
+      expectedAccount?: Partial<OAuthAccountIdentity>
+    }
 
 export interface OAuthExchangeParams {
   /** Authorization code parsed out of the user's paste. */
@@ -362,8 +378,70 @@ export interface OAuthExchangeParams {
   redirectUri?: string
   /** Scopes recorded when the token response omits `scope`. */
   scopes?: string[]
+  /**
+   * The account this profile was last signed in to. When known, a grant for a
+   * different account is refused BEFORE the credential file is overwritten —
+   * a fresh browser sign-in into the wrong account must not silently replace
+   * the profile's account. Omitted for a brand-new profile.
+   */
+  expectedAccount?: Partial<OAuthAccountIdentity> | null
   /** Injectable for tests — defaults to global `fetch`. */
   fetchFn?: typeof fetch
+}
+
+/**
+ * Best-effort account identity the profile was last signed in to.
+ *
+ * Prefers Meridian's own record when it was read for the credential currently
+ * held by the platform store (file on Linux/Windows, Keychain on macOS — the
+ * same store `createPlatformCredentialStore` uses for requests); otherwise
+ * falls back to Claude Code's cached `oauthAccount` in `.claude.json`, then to
+ * Meridian's record alone. Undefined means the profile has never recorded an
+ * account and the guard cannot apply. Never rejects; a store read failure just
+ * leaves the credential mark unknown.
+ */
+export async function expectedAccountForProfile(
+  profileId: string,
+  claudeConfigDir: string,
+  options: { store?: CredentialStore } = {},
+): Promise<Partial<OAuthAccountIdentity> | undefined> {
+  const nonEmpty = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value.trim() : null
+  let fromClaudeJson: Partial<OAuthAccountIdentity> | undefined
+  try {
+    const parsed = JSON.parse(readFileSync(join(claudeConfigDir, ".claude.json"), "utf-8")) as {
+      oauthAccount?: Record<string, unknown> | null
+    }
+    const oauth = parsed.oauthAccount
+    if (oauth && typeof oauth === "object") {
+      const email = nonEmpty(oauth.emailAddress) ?? nonEmpty(oauth.email)
+      const accountUuid = nonEmpty(oauth.accountUuid)
+      const organizationUuid = nonEmpty(oauth.organizationUuid)
+      if (email || accountUuid || organizationUuid) {
+        fromClaudeJson = { ...(email ? { email } : {}), ...(accountUuid ? { accountUuid } : {}), ...(organizationUuid ? { organizationUuid } : {}) }
+      }
+    }
+  } catch {}
+
+  const record = organizationNames()[profileId]
+  const fromOrganization = record && (record.email || record.accountUuid)
+    ? {
+        ...(record.email ? { email: record.email } : {}),
+        ...(record.accountUuid ? { accountUuid: record.accountUuid } : {}),
+        ...(record.organizationUuid ? { organizationUuid: record.organizationUuid } : {}),
+      }
+    : undefined
+
+  let credentialMark: number | undefined
+  try {
+    const store = options.store ?? createPlatformCredentialStore({ claudeConfigDir })
+    const credentials = await store.read()
+    const expiresAt = credentials?.claudeAiOauth?.expiresAt
+    if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) credentialMark = expiresAt
+  } catch {}
+
+  if (fromOrganization && credentialMark !== undefined && record?.credentialMark === credentialMark) return fromOrganization
+  return fromClaudeJson ?? fromOrganization
 }
 
 /**
@@ -427,7 +505,38 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     return { ok: false, reason: "missing_tokens" }
   }
 
-  const plan = await fetchOAuthPlanFields(tokenData.access_token, fetchFn)
+  const profileFields = await fetchOAuthProfileFields(tokenData.access_token, fetchFn)
+  const plan = profileFields.plan
+  const identityCheck = checkOAuthAccountIdentity(params.expectedAccount, profileFields.identity)
+  if (identityCheck === "mismatch") {
+    claudeLog("auth.account_mismatch", {
+      expectedKnown: Boolean(params.expectedAccount?.accountUuid || params.expectedAccount?.email),
+      actualKnown: Boolean(profileFields.identity?.accountUuid || profileFields.identity?.email),
+    })
+    return {
+      ok: false,
+      reason: "account_mismatch",
+      status: 409,
+      actualAccount: profileFields.identity ?? undefined,
+      expectedAccount: params.expectedAccount ?? undefined,
+    }
+  }
+  if (identityCheck === "unverified") {
+    // The token exchange succeeded, but the new account cannot be proven to
+    // match the profile's last account (profile endpoint outage, malformed
+    // response, or no comparable fields). Refuse before overwriting the
+    // stored credential rather than failing open.
+    claudeLog("auth.account_unverified", {
+      identityAvailable: Boolean(profileFields.identity),
+      expectedKnown: Boolean(params.expectedAccount?.accountUuid || params.expectedAccount?.email),
+    })
+    return {
+      ok: false,
+      reason: "account_unverified",
+      status: 502,
+      expectedAccount: params.expectedAccount ?? undefined,
+    }
+  }
   const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
   const credentials = buildLoginCredentials({
     ...tokenData,
@@ -454,7 +563,10 @@ async function recordCliLogin(configDir: string | undefined): Promise<void> {
   await noteAuthLogin(store.refreshKey, { refreshTokenExpiresAt: oauth?.refreshTokenExpiresAt, refreshToken: oauth?.refreshToken })
 }
 
-async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
+async function completeManualOAuthLogin(
+  configDir: string,
+  expectedAccount?: Partial<OAuthAccountIdentity> | null,
+): Promise<boolean> {
   const session = createManualOAuthSession()
   console.log("\x1b[33m⚠ Headless OAuth login: open this URL in a browser:\x1b[0m")
   console.log()
@@ -475,6 +587,7 @@ async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
     sessionState: session.state,
     codeVerifier: session.codeVerifier,
     claudeConfigDir: configDir,
+    expectedAccount,
   })
   if (result.ok) return true
 
@@ -494,6 +607,20 @@ async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
       break
     case "missing_tokens":
       console.error("\x1b[31m✗ OAuth token response did not include the required tokens.\x1b[0m")
+      break
+    case "account_mismatch": {
+      const actual = result.actualAccount?.email
+      const expected = result.expectedAccount?.email
+      console.error(
+        "\x1b[31m✗ That Claude sign-in is for "
+        + (actual ? `\x1b[1m${actual}\x1b[0m` : "a different account")
+        + (expected ? `, not ${expected}` : "")
+        + ". Nothing was changed. Sign out (or use a private window) and sign in to the right account.\x1b[0m",
+      )
+      break
+    }
+    case "account_unverified":
+      console.error("\x1b[31m✗ Could not verify which Claude account that sign-in belongs to. Nothing was changed. Try again.\x1b[0m")
       break
     case "write_failed":
       console.error("\x1b[31m✗ Could not write credentials for this profile.\x1b[0m")
@@ -931,7 +1058,9 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
   console.log()
 
   if (options.headless) {
-    const success = await completeManualOAuthLogin(profile.claudeConfigDir ?? getProfileDir(id))
+    const configDir = profile.claudeConfigDir ?? getProfileDir(id)
+    const expectedAccount = await expectedAccountForProfile(id, configDir)
+    const success = await completeManualOAuthLogin(configDir, expectedAccount)
     if (!success) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)

@@ -206,6 +206,36 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   when it is a day old or when the stored token changes (login, re-login,
   renewal), and a finished Meridian sign-in reads it at once. The file is
   replaced atomically (temporary file + rename, owner-only).
+- **A sign-in cannot silently replace the profile's account.** Before writing
+  login credentials, the exchange compares the account behind the new token
+  (from the `/api/oauth/profile` read already done for the plan) against the
+  profile's last known account: Meridian's record when its credential mark
+  matches the credential read from the platform store (Keychain on macOS,
+  credential file elsewhere), else `.claude.json`'s `oauthAccount`, else the
+  record alone. Account and organization UUIDs decide when both sides carry
+  them; email decides only when the UUIDs are not comparable. The check is
+  fail-closed when a prior account is known: a mismatch returns
+  `account_mismatch` (409) with both emails named, and an unavailable,
+  malformed or non-comparable profile response returns `account_unverified`
+  (502). Both leave the stored credential byte-for-byte untouched and never
+  write the new tokens. A profile with no recorded account identity (for
+  example one created by `/profiles/add`) has no expected account, so an
+  unknown identity cannot block that legitimate first login.
+- **A browser sign-in survives a dead callback link.** Card login links are
+  re-minted on click when 4 minutes or less of their 10-minute TTL remains;
+  more than that uses the existing link, and a link that still expires before
+  completion falls into the code-login fallback. The automatic redirect panel
+  always carries the code/callback paste box, and accepts the localhost
+  callback URL whose redirect failed. A failed/expired/account-mismatched/
+  unverified automatic login mints a fresh code-display login and shows the
+  paste form automatically; a spent paste login offers a fresh sign-in instead
+  of a dead panel. A paste that loses the single-use completion race to the
+  loopback callback rechecks login status before showing failure, so a
+  completed or still-exchanging callback is followed to success. A status
+  check that throws, is non-OK, or reports an unrecognized status retains the
+  uncertain panel state and keeps polling; only a definitive failed (or
+  expired 410) status answer ends it. PKCE verifier custody, single-use
+  `state` checks and the 10-minute TTL are unchanged.
 - **Only a record read for the current token is trusted.** The shown email
   comes from that account read in preference to `claude auth status`, whose
   cached email still names the previous account after a Meridian sign-in; a

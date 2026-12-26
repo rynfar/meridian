@@ -1562,6 +1562,9 @@ var loginLinks = Object.create(null);
 var loopbackOk = null;
 // Set when the refusal is about the instance rather than a profile.
 var loginBlocked = null;
+// Re-mint a card link on click when less than this much of its TTL remains,
+// so the sign-in has the full window from the moment the user commits to it.
+var LOGIN_LINK_MIN_REMAINING_MS = 240000;
 // Cards whose link is being minted right now, so a render landing mid-mint
 // does not start a second login for the same card.
 var mintingLinks = Object.create(null);
@@ -1571,6 +1574,12 @@ var mintingLinks = Object.create(null);
 // before the poll noticed - and its state will not be honoured again. Drop it
 // so the card mints a fresh one rather than sending the next sign-in to a dead
 // state. A link already re-minted underneath the panel is left alone.
+//
+// A pre-minted link can also sit on screen longer than its server-side TTL if
+// the tab was backgrounded (the poll deliberately pauses while hidden). The
+// click handler therefore re-mints a link that is expired or close to it
+// before the browser opens the authorize URL; a dead state would only fail at
+// the callback after the user signed in.
 function retireLoginLink(login) {
   var link = loginLinks[login.profile];
   if (link && link.loginId === login.loginId) delete loginLinks[login.profile];
@@ -1673,6 +1682,10 @@ function showLoginMessage(id, text, kind) {
   if (msg) msg.textContent = text;
 }
 
+function loginLinkNeedsRefresh(link) {
+  return !link || !(link.expiresAt - Date.now() > LOGIN_LINK_MIN_REMAINING_MS);
+}
+
 function onLoginLinkClick(ev, id) {
   if (loginBlocked) {
     ev.preventDefault();
@@ -1680,9 +1693,14 @@ function onLoginLinkClick(ev, id) {
     return false;
   }
   var link = loginLinks[id];
-  if (!link) {
+  // An absent, expired or nearly-expired link would open an authorize URL whose
+  // server-side state is (or is about to be) gone. Refresh it in place and show
+  // the fresh link in the panel rather than letting the user authenticate only
+  // to hit "Login failed" at the callback. No scripted window: keeping the
+  // control a plain anchor preserves the browser's own context menu.
+  if (loginLinkNeedsRefresh(link)) {
     ev.preventDefault();
-    showLoginMessage(id, 'Preparing the sign-in link\\u2026', 'busy');
+    refreshStaleLoginLink(id);
     return false;
   }
   openLoginPanel(id, link);
@@ -1692,18 +1710,32 @@ function onLoginLinkClick(ev, id) {
   return true;
 }
 
+async function refreshStaleLoginLink(id) {
+  showLoginMessage(id, 'Refreshing the sign-in link\\u2026', 'busy');
+  var outcome = await mintLoginLink(id);
+  var fresh = loginLinks[id];
+  if (outcome !== 'ok' || !fresh) {
+    showLoginMessage(id, outcome === 'blocked' && loginBlocked ? loginBlocked : 'Could not prepare a sign-in link. Try again.', 'err');
+    return;
+  }
+  applyLoginHrefs();
+  openLoginPanel(id, fresh);
+  setLoginMsg('The previous sign-in link had expired, so a fresh one is ready. Open the Claude sign-in tab again to continue.', 'busy');
+}
+
 function openLoginPanel(id, link) {
   if (activeLogin && activeLogin.profile !== id) cancelLogin();
   var slot = loginSlot(id);
   if (!slot) return;
-  activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted };
-  if (loopbackOk && link.loopback) {
+  var redirect = Boolean(loopbackOk && link.loopback);
+  activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted, mode: redirect ? 'redirect' : 'paste', spent: false };
+  if (redirect) {
     slot.innerHTML = renderWaitingPanel(id, link.loopback, link.hosted);
   } else {
     slot.innerHTML = renderPastePanel(id, link.hosted,
       'This browser cannot be redirected back to Meridian, so paste the code instead.');
-    bindPasteInput(slot);
   }
+  bindPasteInput(slot);
   // Poll either way: the login can also be finished in another browser, and
   // then this panel should get out of the way.
   scheduleLoginPoll();
@@ -1730,24 +1762,32 @@ async function loopbackReachable(probeUrl) {
   }
 }
 
-// The redirect flow's panel. It has no paste box on purpose — Claude comes
-// back to Meridian by itself — so it does not share renderOauthPanel's shape.
+// The redirect flow's panel. Claude comes back to Meridian by itself, so the
+// paste box is the second way out and it does not share renderOauthPanel's shape.
 function renderWaitingPanel(id, authorizeUrl, pasteUrl) {
   return '<div class="login-panel">'
     + '<div class="login-panel-title">Sign in as ' + esc(id) + '</div>'
     + '<ol class="login-steps">'
     +   '<li>A Claude sign-in tab just opened — '
     +     '<a class="login-reopen" href="' + esc(authorizeUrl) + '" target="_blank" rel="noopener noreferrer">open it again</a>'
-    +     ' if it was blocked. Right-click either link to sign in from a private window or another browser.</li>'
+    +     ' if it was blocked. Right-click the button before opening it to use a private window or another browser if this one is signed into another Claude account.</li>'
     +   '<li>Make sure you are signed into the right Claude account for this profile.</li>'
-    +   '<li>That is all — Claude sends you back here and this page finishes the login itself.</li>'
+    +   '<li>Claude sends you back here and this page finishes the login itself. If the tab did not come back, open the code page instead and paste the code below.</li>'
     + '</ol>'
     + '<div class="login-row">'
+    // The paste box is always here, not only after a failure: the callback can
+    // fail (or land in a browser that cannot finish it), and the code in the
+    // already-open sign-in tab — or the localhost callback URL in its address
+    // bar — finishes the SAME login without opening a second one.
+    +   '<input class="login-input" type="text" ' + PROFILE_INPUT_ATTRS + ' aria-label="Authorization code or callback URL" placeholder="code, or the callback URL from the address bar">'
+    +   '<button class="login-btn login-submit" onclick="submitLogin()">Complete login</button>'
+    + '</div>'
+    + '<div class="login-row" style="margin-top:8px">'
     +   '<button class="switch-btn current login-cancel" style="margin-top:0" onclick="cancelLogin()">Cancel</button>'
     // Also a real link, and pointed at the hosted code page on purpose: it is
     // the one that still works from a browser on ANOTHER machine, where a
     // loopback redirect has nowhere to come back to.
-    +   '<a class="login-reopen" href="' + esc(pasteUrl || authorizeUrl) + '" target="_blank" rel="noopener noreferrer" onclick="switchToPaste();return true;">Paste a code instead</a>'
+    +   '<a class="login-reopen" href="' + esc(pasteUrl || authorizeUrl) + '" target="_blank" rel="noopener noreferrer" onclick="switchToPaste();return true;">Open the code page instead</a>'
     + '</div>'
     + '<div class="login-msg busy">Waiting for you to finish signing in\\u2026</div>'
     + '</div>';
@@ -1795,15 +1835,18 @@ function bindPasteInput(slot) {
   input.focus();
 }
 
-// Falls back WITHOUT restarting the login: both authorize URLs were minted from
-// the same challenge, so the one that shows a code completes the login already
-// in progress.
+// Falls back WITHOUT restarting the login while it is still open: both
+// authorize URLs were minted from the same challenge, so the code page
+// completes the login already in progress.
 function switchToPaste() {
   if (!activeLogin) return;
-  var slot = loginSlot(activeLogin.profile);
+  var id = activeLogin.profile;
+  if (activeLogin.spent) { startFreshPasteLogin(id, ''); return; }
+  var slot = loginSlot(id);
   if (!slot || !activeLogin.pasteUrl) return;
-  slot.innerHTML = renderPastePanel(activeLogin.profile, activeLogin.pasteUrl,
-    'Opened a second sign-in that ends on a page showing the code.');
+  activeLogin.mode = 'paste';
+  slot.innerHTML = renderPastePanel(id, activeLogin.pasteUrl,
+    'Opened the code page. Sign in there — it ends on a page showing a code. Paste the code or the whole callback URL below.');
   bindPasteInput(slot);
 }
 
@@ -1833,12 +1876,80 @@ async function checkLoginStatus() {
   // The login may have been cancelled or replaced while this was in flight.
   if (!activeLogin || activeLogin.loginId !== loginId) return;
 
-  if (res.ok && data.status === 'waiting') { scheduleLoginPoll(); return; }
-  if (res.ok && data.status === 'completed') { finishLogin(); return; }
+  var status = data && data.status;
+  if (res.ok && status === 'waiting') { scheduleLoginPoll(); return; }
+  if (res.ok && status === 'completed') { finishLogin(); return; }
+  if (res.ok && status === 'failed') {
+    applyTerminalLoginFailure(data.error || 'Login failed.');
+    return;
+  }
+  // Only the status route's definitive expired/unknown answer (410) is proof
+  // this login is over. A transient outage or an unrecognized 2xx body leaves
+  // the outcome uncertain, so keep polling instead of declaring failure.
+  if (!res.ok && res.status === 410) {
+    applyTerminalLoginFailure(data && data.error ? data.error : 'Login failed.');
+    return;
+  }
+  retainUncertainLogin('Waiting for the sign-in result\\u2026');
+}
 
-  setLoginMsg(data.error || 'Login failed.', 'err');
-  activeLogin.spent = true;
+function retainUncertainLogin(messageText) {
+  if (!activeLogin) return;
+  activeLogin.spent = false;
+  setLoginMsg(messageText, 'busy');
+  scheduleLoginPoll();
+}
+
+function applyTerminalLoginFailure(errorText) {
+  if (!activeLogin) return;
   stopLoginPoll();
+  activeLogin.spent = true;
+  // The automatic loopback path failed (expired state, callback error, wrong
+  // account, ...). Do not strand the user on a dead panel: mint a fresh login
+  // and show the code/paste box immediately. The server message explains why,
+  // and nothing was changed if it was an account mismatch.
+  if (activeLogin.mode === 'redirect') {
+    setLoginMsg(errorText + ' Preparing code sign-in\\u2026', 'err');
+    startFreshPasteLogin(activeLogin.profile, errorText);
+    return;
+  }
+  renderLoginRetryPanel(activeLogin.profile, errorText);
+}
+
+// A competing completion — normally the loopback callback arriving just as the
+// user submits a paste — can consume the single-use login first, so the paste
+// sees 'expired_login' even though the callback may have succeeded or still be
+// exchanging. Before abandoning the panel on a non-retryable completion error,
+// ask the status route what really happened to this login.
+async function reconcileFailedCompletion(loginId, fallbackError) {
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
+  var res, data;
+  try {
+    res = await fetch('/profiles/login/status?loginId=' + encodeURIComponent(loginId));
+    data = await res.json();
+  } catch (err) {
+    // The status check itself being unavailable proves nothing about the
+    // exchange: keep the panel in its uncertain state and retry the status.
+    if (activeLogin && activeLogin.loginId === loginId) {
+      retainUncertainLogin('Could not check the sign-in outcome yet \\u2014 retrying\\u2026');
+    }
+    return;
+  }
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
+  var status = data && data.status;
+  if (res.ok && status === 'completed') { finishLogin(); return; }
+  if (res.ok && status === 'waiting') {
+    retainUncertainLogin('Completing this sign-in in another tab\\u2026');
+    return;
+  }
+  if (res.ok && status === 'failed') {
+    applyTerminalLoginFailure(data.error || fallbackError);
+    return;
+  }
+  // Any other non-OK or unknown answer is uncertainty, not proof of failure.
+  // The scheduled status poll will retry and only a definitive failed/410
+  // answer there ends the panel.
+  retainUncertainLogin('Could not check the sign-in outcome yet \\u2014 retrying\\u2026');
 }
 
 function finishLogin() {
@@ -1855,7 +1966,9 @@ function finishLogin() {
 
 async function submitLogin() {
   if (!activeLogin || activeLogin.spent) return;
-  var slot = loginSlot(activeLogin.profile);
+  var loginId = activeLogin.loginId;
+  var profileId = activeLogin.profile;
+  var slot = loginSlot(profileId);
   var input = slot ? slot.querySelector('.login-input') : null;
   var value = input ? input.value.trim() : '';
   if (!value) { setLoginMsg('Paste the code first.', 'err'); return; }
@@ -1869,37 +1982,85 @@ async function submitLogin() {
     res = await fetch('/profiles/login/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ loginId: activeLogin.loginId, code: value })
+      body: JSON.stringify({ loginId: loginId, code: value })
     });
     data = await res.json();
   } catch (err) {
+    if (!activeLogin || activeLogin.loginId !== loginId) return;
     setLoginMsg('Could not reach Meridian.', 'err');
     for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
     return;
   }
 
+  // The panel may have been cancelled or replaced while the exchange ran.
+  if (!activeLogin || activeLogin.loginId !== loginId) return;
+
   if (!res.ok) {
-    setLoginMsg(data.error || 'Login failed.', 'err');
+    var errorText = data.error || 'Login failed.';
     var cancelBtn = slot ? slot.querySelector('.login-cancel') : null;
     if (cancelBtn) cancelBtn.disabled = false;
     // The server says whether the login survived: it does when the paste was
     // rejected before any code reached Anthropic. Otherwise the code is spent
     // and this panel cannot retry it.
     if (data.retryable) {
+      setLoginMsg(errorText, 'err');
       var submitBtn = slot ? slot.querySelector('.login-submit') : null;
       if (submitBtn) submitBtn.disabled = false;
       if (input) input.focus();
     } else {
-      // Keep the panel — and with it the paused poll — so the reason stays
-      // readable. render() rebuilds #content wholesale, so resuming here would
-      // erase the very message telling the user their code was spent. Cancel
-      // is the way out.
+      // A callback completing at the same moment can consume this login before
+      // the paste does. Check its actual status before showing a retry panel:
+      // the callback may have succeeded (or still be exchanging).
       activeLogin.spent = true;
+      stopLoginPoll();
+      await reconcileFailedCompletion(loginId, errorText);
     }
     return;
   }
 
   finishLogin();
+}
+
+// A fresh code-display login for a profile whose automatic (or earlier paste)
+// attempt failed or expired. The panel stays usable even when minting fails:
+// the retry button calls this again.
+async function startFreshPasteLogin(id, reason) {
+  delete loginLinks[id];
+  var outcome = await mintLoginLink(id);
+  if (!activeLogin || activeLogin.profile !== id) return;
+  var fresh = loginLinks[id];
+  if (outcome !== 'ok' || !fresh) {
+    renderLoginRetryPanel(id, (reason ? reason + ' ' : '') + 'Could not prepare a code sign-in.');
+    return;
+  }
+  activeLogin = { profile: id, loginId: fresh.loginId, pasteUrl: fresh.hosted, mode: 'paste', spent: false };
+  var slot = loginSlot(id);
+  if (!slot) return;
+  var note = (reason ? reason + ' ' : '')
+    + 'Code sign-in is ready: open the Claude sign-in tab, sign in to the right account, then paste the code it shows — or the whole callback URL — below.';
+  slot.innerHTML = renderPastePanel(id, fresh.hosted, note);
+  bindPasteInput(slot);
+  applyLoginHrefs();
+  scheduleLoginPoll();
+}
+
+function renderLoginRetryPanel(id, message) {
+  var slot = loginSlot(id);
+  if (!slot) return;
+  slot.innerHTML = '<div class="login-panel">'
+    + '<div class="login-panel-title">Sign in as ' + esc(id) + '</div>'
+    + '<div class="login-note">' + esc(message || 'The last sign-in did not complete.') + '</div>'
+    + '<div class="login-row">'
+    +   '<button class="login-btn login-retry" onclick="retryPasteLogin()">Try a fresh sign-in</button>'
+    +   '<button class="switch-btn current login-cancel" style="margin-top:0" onclick="cancelLogin()">Cancel</button>'
+    + '</div>'
+    + '<div class="login-msg"></div>'
+    + '</div>';
+}
+
+function retryPasteLogin() {
+  if (!activeLogin) return;
+  startFreshPasteLogin(activeLogin.profile, '');
 }
 
 function cancelLogin() {

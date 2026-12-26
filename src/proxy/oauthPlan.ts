@@ -27,11 +27,98 @@ import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 const OAUTH_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 
 interface OAuthProfileResponse {
+  account?: {
+    uuid?: string | null
+    email?: string | null
+    email_address?: string | null
+  } | null
   organization?: {
+    uuid?: string | null
+    name?: string | null
     organization_type?: string | null
     rate_limit_tier?: string | null
     seat_tier?: string | null
   } | null
+}
+
+/** The account an access token belongs to, from `/api/oauth/profile`. */
+export interface OAuthAccountIdentity {
+  email: string | null
+  accountUuid: string | null
+  organizationUuid: string | null
+}
+
+export interface OAuthProfileFields {
+  plan: OAuthPlanFields
+  /** Null when the profile endpoint failed, was non-2xx, or returned invalid JSON. */
+  identity: OAuthAccountIdentity | null
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null
+}
+
+export function extractAccountIdentity(profile: OAuthProfileResponse | null | undefined): OAuthAccountIdentity {
+  const account = profile?.account
+  const organization = profile?.organization
+  return {
+    email: nonEmpty(account?.email) ?? nonEmpty(account?.email_address),
+    accountUuid: nonEmpty(account?.uuid),
+    organizationUuid: nonEmpty(organization?.uuid),
+  }
+}
+
+export type OAuthAccountIdentityCheck = "match" | "mismatch" | "unverified"
+
+/**
+ * Decide whether a freshly minted login belongs to the account the profile was
+ * last signed in to.
+ *
+ * Anthropic's account identity is the account UUID plus the organization UUID;
+ * email is the fallback when either side predates the UUIDs. A changed email
+ * on matching UUIDs is not a mismatch. When a prior identity is known and the
+ * new one cannot be compared (profile endpoint outage, malformed response, or
+ * no matching fields), the answer is `unverified`: the caller must refuse the
+ * write rather than fail open and silently switch the profile's account.
+ */
+export function checkOAuthAccountIdentity(
+  expected: Partial<OAuthAccountIdentity> | null | undefined,
+  actual: OAuthAccountIdentity | null,
+): OAuthAccountIdentityCheck {
+  if (!expected) return "match"
+  if (!actual) return "unverified"
+  const expectedAccount = nonEmpty(expected.accountUuid)
+  const expectedOrganization = nonEmpty(expected.organizationUuid)
+  const expectedEmail = nonEmpty(expected.email)?.toLowerCase()
+  const actualAccount = nonEmpty(actual.accountUuid)
+  const actualOrganization = nonEmpty(actual.organizationUuid)
+  const actualEmail = nonEmpty(actual.email)?.toLowerCase()
+
+  const expectedUuidPair = Boolean(expectedAccount && expectedOrganization)
+  const actualUuidPair = Boolean(actualAccount && actualOrganization)
+  if (expectedUuidPair) {
+    if (actualUuidPair) {
+      return expectedAccount === actualAccount && expectedOrganization === actualOrganization ? "match" : "mismatch"
+    }
+    // A legacy response without UUIDs can still prove the account by email.
+    if (expectedEmail && actualEmail) return expectedEmail === actualEmail ? "match" : "mismatch"
+    return "unverified"
+  }
+
+  let compared = false
+  if (expectedAccount && actualAccount) {
+    if (expectedAccount !== actualAccount) return "mismatch"
+    compared = true
+  }
+  if (expectedOrganization && actualOrganization) {
+    if (expectedOrganization !== actualOrganization) return "mismatch"
+    compared = true
+  }
+  if (expectedEmail && actualEmail) {
+    if (expectedEmail !== actualEmail) return "mismatch"
+    compared = true
+  }
+  return compared ? "match" : "unverified"
 }
 
 export interface OAuthPlanFields {
@@ -102,7 +189,7 @@ export function planFieldsMissing(fields: OAuthPlanFields | null | undefined): b
  * fails its caller: a profile whose plan is unknown is strictly better than no
  * profile at all, and every consumer already treats it as optional.
  */
-export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof fetch = fetch): Promise<OAuthPlanFields> {
+export async function fetchOAuthProfileFields(accessToken: string, fetchFn: typeof fetch = fetch): Promise<OAuthProfileFields> {
   let response: Response
   try {
     response = await fetchFn(OAUTH_PROFILE_URL, {
@@ -116,13 +203,13 @@ export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof 
   } catch (err) {
     claudeLog("auth.profile_request_failed", { error: String(err) })
     console.warn(`[meridian] Could not read the account plan: ${err instanceof Error ? err.message : err}`)
-    return {}
+    return { plan: {}, identity: null }
   }
 
   if (!response.ok) {
     claudeLog("auth.profile_bad_response", { status: response.status })
     console.warn(`[meridian] Could not read the account plan (${response.status}).`)
-    return {}
+    return { plan: {}, identity: null }
   }
 
   let profile: OAuthProfileResponse
@@ -131,14 +218,19 @@ export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof 
   } catch (err) {
     claudeLog("auth.profile_parse_failed", { error: String(err) })
     console.warn(`[meridian] Account plan response was not valid JSON: ${err instanceof Error ? err.message : err}`)
-    return {}
+    return { plan: {}, identity: null }
   }
 
   const plan = extractPlanFields(profile)
+  const identity = extractAccountIdentity(profile)
   claudeLog("auth.profile_discovered", {
     fields: authFieldPaths(profile),
     payload: describeAuthFields(profile),
     plan,
   })
-  return plan
+  return { plan, identity }
+}
+
+export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof fetch = fetch): Promise<OAuthPlanFields> {
+  return (await fetchOAuthProfileFields(accessToken, fetchFn)).plan
 }
