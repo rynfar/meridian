@@ -2316,6 +2316,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   /**
+   * The Claude profiles in `ids` known to be logged out right now, read from
+   * the credential itself so a new login counts on the next request
+   * (profiles-routing spec, "Pool routing passes over a logged-out account").
+   * A credential that could not be read says nothing and is never listed.
+   */
+  async function loggedOutProfiles(ids: readonly string[]): Promise<Set<string>> {
+    const now = Date.now()
+    const loggedOut = await Promise.all(ids.map(async (id) => {
+      const store = credentialStoreForProfile(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
+      if (!store) return false
+      const stored = await readStoredCredentialSnapshot(store)
+      if (stored.presence === "unknown") return false
+      const lifecycle = observeCredentialInBackground(store.refreshKey, stored)
+      return stored.presence === "absent" || authLifecycleLoggedOut(lifecycle, stored.accessTokenExpiresAt, now)
+    }))
+    return new Set(ids.filter((_, i) => loggedOut[i]))
+  }
+
+  /**
    * Other Claude profiles signed in to `profileId`'s account right now: one
    * quota under several names (profiles-routing spec, "A quota refusal speaks
    * for every profile signed in to that account"). Only the account UUID AND
@@ -3809,8 +3828,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // The saved order lists ChatGPT seats as well; those are not typos.
             const unknown = notClaude.filter(id => !chatGptProfiles?.resolve(id))
             if (unknown.length > 0) claudeLog("priority.unknown_order_ids", { unknown })
+            // With everyone logged out nobody is passed over: the login error
+            // is then the answer the client needs.
+            const loggedOut = await loggedOutProfiles(configuredOrder)
+            if (loggedOut.size === configuredOrder.length) loggedOut.clear()
+            const signedIn = configuredOrder.filter(id => !loggedOut.has(id))
             const reserveHolds = currentWeeklyReserveHolds(configuredOrder)
-            const routable = configuredOrder.filter(id => !reserveHolds.has(id))
+            const routable = signedIn.filter(id => !reserveHolds.has(id))
             const allReserveHeld = routable.length === 0
             // A per-model weekly bench skips a profile only for requests of
             // that model; profile-wide marks skip it for every request.
@@ -3818,7 +3842,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const benched = (id: string) => priorityExhaustion.isExhausted(id, modelFamily)
             const extraUsagePolicy = getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage"))
             const extraUsage = orderForExtraUsage(
-              allReserveHeld ? configuredOrder : routable,
+              allReserveHeld ? signedIn : routable,
               extraUsagePolicy,
               profileDrawsExtraUsage,
               id => !benched(id),
@@ -4012,7 +4036,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   ...retryAfterBodyFields(retryAfter),
                 }, 429, retryAfterHeaders(retryAfter))
               }
-              const unavailable = (id: string) => benched(id) || reserveHolds.has(id) || extraUsage.lastResort.has(id)
+              const unavailable = (id: string) => benched(id) || reserveHolds.has(id) || extraUsage.lastResort.has(id) || loggedOut.has(id)
               let candidates: string[]
               if (routingMode === ACTIVE_PRIORITY) {
                 const activeId = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
@@ -4020,7 +4044,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   ? [retainOnlyProfile]
                   : [
                       ...chooseActivePriorityCandidates(activeId, order, unavailable, assignedProfile)
-                        .filter(id => !reserveHolds.has(id) && !extraUsage.lastResort.has(id)),
+                        .filter(id => !reserveHolds.has(id) && !extraUsage.lastResort.has(id) && !loggedOut.has(id)),
                       ...order.filter(id => extraUsage.lastResort.has(id) && !benched(id)),
                     ]
                 if (candidates.length === 0) candidates = [order[0]!]
