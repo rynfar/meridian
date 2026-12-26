@@ -5,9 +5,11 @@
  * No disk I/O in the hot path. Data resets on proxy restart.
  */
 
-import type { RequestMetric, TelemetrySummary, ITelemetryStore, TelemetryRetention } from "./types"
+import type { RequestMetric, TelemetryCostSummary, TelemetrySummary, ITelemetryStore, TelemetryRetention } from "./types"
 import { computeSummary, isCacheKeepaliveMetric } from "./percentiles"
+import { computeCostEstimate } from "./pricing"
 import { getPricingOverrides } from "./pricingStore"
+import { retentionTruncates } from "./timeseries"
 import { getSetting } from "../settings"
 
 const DEFAULT_CAPACITY = 1000
@@ -117,9 +119,26 @@ export class MemoryTelemetryStore implements ITelemetryStore {
    * @param windowMs - Time window in ms (default: 1 hour)
    */
   summarize(windowMs: number = 60 * 60 * 1000): TelemetrySummary {
-    const since = Date.now() - windowMs
+    const now = Date.now()
+    const since = now - windowMs
     const metrics = this.getRecent({ limit: this.capacity, since })
-    return computeSummary(metrics, windowMs, getPricingOverrides())
+    const truncated = retentionTruncates(this.describe(), since, now)
+    return computeSummary(metrics, windowMs, getPricingOverrides(), truncated)
+  }
+
+  /**
+   * Compute cost estimates over non-keepalive rows within `[now - windowMs, now]`.
+   */
+  summarizeCost(windowMs: number = 60 * 60 * 1000): TelemetryCostSummary {
+    const now = Date.now()
+    const since = now - windowMs
+    const metrics = this.getRecent({ limit: this.capacity, since, until: now + 1 })
+      .filter(metric => !isCacheKeepaliveMetric(metric) && metric.timestamp >= since && metric.timestamp <= now)
+    return {
+      windowMs,
+      truncated: retentionTruncates(this.describe(), since, now),
+      costEstimate: computeCostEstimate(metrics, getPricingOverrides()),
+    }
   }
 
   /** Clear all stored metrics. */

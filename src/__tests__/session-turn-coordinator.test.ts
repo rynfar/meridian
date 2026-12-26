@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { SessionTurnCoordinator } from "../proxy/session/turnCoordinator"
+import { SessionTurnCoordinator, SessionTurnFencedError } from "../proxy/session/turnCoordinator"
 
 describe("session turn coordinator", () => {
   test("serializes the same key but not different keys", async () => {
@@ -79,5 +79,52 @@ describe("session turn coordinator", () => {
     const next = await nextP
     next.release()
     expect(coordinator.size).toBe(0)
+  })
+
+  test("fencing rejects queued and new waiters immediately, preserves other keys, and clears on release", async () => {
+    const coordinator = new SessionTurnCoordinator()
+    const first = await coordinator.acquire("id:a")
+    const abortController = new AbortController()
+    const queued = coordinator.acquire("id:a", abortController.signal)
+
+    first.fence("evict_session_exception")
+    // Subsequent fence calls preserve the original cause.
+    first.fence("evict_session_failed")
+
+    expect(coordinator.isActive("id:a")).toBe(true)
+    expect(coordinator.getFenceReason("id:a")).toBe("evict_session_exception")
+
+    await expect(queued).rejects.toBeInstanceOf(SessionTurnFencedError)
+    await expect(queued).rejects.toMatchObject({ reason: "evict_session_exception" })
+
+    // Aborting the already-rejected waiter's signal must be a harmless no-op.
+    abortController.abort()
+
+    // New requests fail fast with the same fenced error.
+    await expect(coordinator.acquire("id:a")).rejects.toMatchObject({
+      name: "SessionTurnFencedError",
+      reason: "evict_session_exception",
+    })
+
+    // Already-aborted callers still surface AbortError even while fenced.
+    const alreadyAborted = new AbortController()
+    alreadyAborted.abort()
+    await expect(coordinator.acquire("id:a", alreadyAborted.signal)).rejects.toMatchObject({ name: "AbortError" })
+
+    // Other session keys remain unaffected.
+    const other = await coordinator.acquire("id:b")
+    other.release()
+
+    // Releasing after cleanup clears the fence and removes idle state.
+    first.release()
+    expect(coordinator.getFenceReason("id:a")).toBeUndefined()
+    expect(coordinator.isActive("id:a")).toBe(false)
+    expect(coordinator.size).toBe(0)
+
+    const recovered = await coordinator.acquire("id:a")
+    recovered.release()
+    // Fencing an already-released lease is a no-op.
+    recovered.fence("evict_session_failed")
+    expect(coordinator.getFenceReason("id:a")).toBeUndefined()
   })
 })

@@ -82,7 +82,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_NO_COMPACTION_NOTE` | — | unset | Set to `1` (or `true`) as a kill-switch to suppress `[meridian] Claude Code compacted …` notes even if `MERIDIAN_COMPACTION_NOTE=1` is set. Non-stream headers and logs stay. |
 | `MERIDIAN_TELEMETRY_PERSIST` | `CLAUDE_PROXY_TELEMETRY_PERSIST` | unset | Enable SQLite telemetry persistence. Data survives proxy restarts. |
 | `MERIDIAN_TELEMETRY_DB` | `CLAUDE_PROXY_TELEMETRY_DB` | `~/.config/meridian/telemetry.db` | SQLite database path (when persistence is enabled) |
-| `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `7` | Days to retain telemetry data before cleanup |
+| `MERIDIAN_TELEMETRY_RETENTION_DAYS` | `CLAUDE_PROXY_TELEMETRY_RETENTION_DAYS` | `30` | Days to retain telemetry data before cleanup. The home page's per-account cost is a 30-day total, so a shorter retention makes that figure partial. |
 | `MERIDIAN_TRANSCRIPT_RETENTION_DAYS` | `CLAUDE_PROXY_TRANSCRIPT_RETENTION_DAYS` | unset (off) | **Opt-in.** `1`-`3650` turns on Claude Code's own cleanup in request processes and the idle sweep, which deletes **all** of its files older than that many days in each profile's config directory, not only transcripts. `0` pins it off over a saved setting; any other value is ignored. Wins over `transcriptRetentionDays` in `settings.json` (or the `/settings` page). See [Transcript retention](#transcript-retention). |
 | `MERIDIAN_TRANSCRIPT_SWEEP_INTERVAL_MS` | `CLAUDE_PROXY_TRANSCRIPT_SWEEP_INTERVAL_MS` | `10800000` (3 hours) | Only with transcript retention on. How often Meridian looks for profile config directories Claude Code has not cleaned for a day and runs its cleanup there in an idle process. `0` turns the idle sweep off. See [Transcript retention](#transcript-retention). |
 | `MERIDIAN_DEFAULT_PROFILE` | — | *(first profile)* | Default profile ID when no header is sent |
@@ -568,6 +568,8 @@ it may still need to load chunks. Direct `bun run bin/cli.ts` execution is label
 builds retain the existing local-build display and cannot claim disk freshness.
 Unavailable Git before certification falls back to an uncertified archive build;
 failed build gates never fall back or consume a successful-build number.
+
+Provenance Git reads do not write back refreshed index data or take the checkout's optional index lock.
 
 **The update check is off by default.** Nothing contacts the registry until you
 turn it on, either in the **Updates** section of `/settings` or in

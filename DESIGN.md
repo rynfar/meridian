@@ -451,6 +451,13 @@ inside the Claude account view. Shared totals must label partial data. Use the
 existing blue active underline, neutral cards, violet endpoint/model literals,
 and semantic quota thresholds. The provider brands (§2) stay on account cards.
 
+`/` account cards show each account's last-30-day estimated API cost beside
+the quota bars. The figure is a list-price estimate, labeled `30d` only when
+persisted SQLite history covers the full 30 days without truncation, or
+`30d · partial` otherwise (`· stale` when a refresh fails over cached data).
+When no 30-day summary is available, cards show `—` and `30d cost unavailable`.
+The traffic strip below stays a 24-hour view.
+
 `/` and `/profiles` list every account in one grid, grouped by provider
 (Claude, then ChatGPT) under a heading for each. Chips above the grid show or
 hide a provider. All chips start on, the browser remembers the choice for both

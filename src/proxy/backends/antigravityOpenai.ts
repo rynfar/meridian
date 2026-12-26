@@ -62,7 +62,9 @@ const responsesSchema = z.object({
 }).strict()
 
 /** Provider-specific validation prevents generic converters silently dropping unsupported fields. */
-export async function agOpenai(request: Request, raw: unknown, responses: boolean, messages: (request: Request) => Promise<Response>, store: AgResponseStore, jobs?: AgResponseJobs, execution?: { id?: string; background?: boolean; countTokens?: boolean }): Promise<Response> {
+export async function agOpenai(request: Request, raw: unknown, responses: boolean, messages: (request: Request) => Promise<Response>, store: AgResponseStore, jobs?: AgResponseJobs, execution?: { id?: string; background?: boolean; countTokens?: boolean; maxRequestMiB?: number }): Promise<Response> {
+  const maxRequestMiB = execution?.maxRequestMiB ?? 8
+  const maxRequestBytes = maxRequestMiB * 1024 * 1024
   const parsed = responses ? responsesSchema.safeParse(raw) : chatSchema.safeParse(raw)
   if (!parsed.success) throw new AntigravityError('Unsupported OpenAI request: ' + parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '))
   const data = parsed.data
@@ -89,7 +91,11 @@ export async function agOpenai(request: Request, raw: unknown, responses: boolea
     // Only input/output items carry forward. Instructions, tools and controls
     // belong to this request, matching Responses API continuation semantics.
     const input = [...prefix, ...incoming]
-    if (Buffer.byteLength(JSON.stringify(input)) > 8 * 1024 * 1024) throw new AntigravityError('Expanded Responses history exceeds 8 MiB; send compacted full input without previous_response_id', 413)
+    if (responseRequest.previous_response_id) {
+      if (Buffer.byteLength(JSON.stringify(input)) > maxRequestBytes) throw new AntigravityError(`Expanded Responses history exceeds ${maxRequestMiB} MiB; send compacted full input without previous_response_id or raise MERIDIAN_AGY_MAX_REQUEST_MIB`, 413)
+    } else if (Buffer.byteLength(JSON.stringify(responseRequest.input)) > maxRequestBytes) {
+      throw new AntigravityError(`Request exceeds ${maxRequestMiB} MiB; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB`, 413)
+    }
     responseRequest.input = responsesSchema.shape.input.parse(input)
     savedInput = structuredClone(input)
   }
@@ -161,7 +167,7 @@ export async function agOpenai(request: Request, raw: unknown, responses: boolea
     if (!jobs) throw new AntigravityError('Background response service unavailable', 503)
     if (responseRequest.store === false) throw new AntigravityError('Background responses require store: true')
     const rawObject = json.parse(raw)
-    const queued = jobs.start(scope, savedInput, data.model, (signal, id) => agOpenai(new Request(request.url, { method: 'POST', headers: request.headers, signal }), { ...rawObject, background: false, stream: true }, true, messages, store, jobs, { id, background: true }))
+    const queued = jobs.start(scope, savedInput, data.model, (signal, id) => agOpenai(new Request(request.url, { method: 'POST', headers: request.headers, signal }), { ...rawObject, background: false, stream: true }, true, messages, store, jobs, { id, background: true, maxRequestMiB }))
     return data.stream ? jobs.stream(String(queued.id), scope, -1, request.signal) : Response.json(queued)
   }
   const upstream = await messages(new Request(request.url, { method: 'POST', headers: request.headers, body: JSON.stringify(body), signal: request.signal }))

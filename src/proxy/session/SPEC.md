@@ -271,6 +271,66 @@ reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
 
+## Session turn fence recovery
+
+When a resumed or published turn fails mandatory durable cleanup — a failed
+priority rollback or `evictSession` return, an exception thrown by either, or a
+`BookkeepingCommitUncertainError` from transcript publication — `finishRequest`
+retains both the in-process `SessionTurnLease` and the cross-process turn lock
+so no later turn can resume a transcript whose durable mapping may have drifted.
+
+While fenced:
+
+- **Diagnostic logging.** Each retained fence records its cause
+  (`priority_rollback_failed`, `evict_session_failed`,
+  `priority_rollback_exception`, `evict_session_exception`, or
+  `publication_commit_uncertain`), a strictly allowlisted detail (safe error
+  class name, optional OS/SQLite error code, or controlled reason tag such as
+  `expected_generation_mismatch` or `same_transcript_generation_changed` —
+  never raw `error.message` text, paths, tokens, or prompts), truncated session
+  key, and expected generation. The server emits both
+  `session.turn_fenced_after_cleanup_failure` and the `plog` line naming that
+  cause and controlled detail, and validates the cause against the closed union
+  before logging or returning HTTP `409`.
+- **Fail-fast waiters.** `SessionTurnLease.fence(reason)` keeps the key active
+  (so profile-copy pruning also skips it), rejects any already-queued waiters
+  synchronously with `SessionTurnFencedError`, and causes new arrivals on that
+  session key to return HTTP `409` (`conflict_error`) with `Retry-After` in the
+  endpoint's error envelope (`/v1/messages`, `/messages`, `/v1/chat/completions`,
+  and `/v1/responses` via `relayInnerError`). Other sessions are unaffected.
+- **Bounded exponential-backoff recovery.** `TurnFenceRecoveryRegistry`
+  (`turnFenceRecovery.ts`) retries every recorded mandatory durable cleanup on
+  exponential backoff (`SESSION_TURN_FENCE_RETRY_MS`, default 1 s, doubling to
+  `SESSION_TURN_FENCE_RETRY_MAX_MS`, default 60 s, repeating the cap). An
+  in-process and cross-process lease remain held until every cleanup succeeds
+  or an authoritative store lookup proves the mapping is absent (with no legacy
+  row) or replaced by a genuinely distinct SDK transcript
+  (`claudeSessionId !== poisonedClaudeSessionId`). A generation bump on the
+  same poisoned transcript identity (for example from a metadata update) keeps
+  the fence held and evicts using the newly observed generation until the
+  mapping is gone or replaced by another transcript. Read errors, unknown
+  transcript identities, and thrown errors keep the fence held. For
+  `priority_rollback_*` and priority `publication_commit_uncertain`, recovery
+  never releases based on a session-mapping lookup alone: it retries atomic
+  priority rollback (`recoverPriorityPublicationRollback`, restoring mapping,
+  priority assignment, and rollback protection while blocking any still-pending
+  attempt owned by the publication's `attemptOwnerToken`, or accepting an
+  already-settled attempt while rejecting foreign live owners) and otherwise
+  authoritatively inspects every affected durable record together
+  (`lookupPriorityRecoveryState`) — failing closed if any record cannot be
+  verified absent, restored, or safely superseded. For non-committed priority
+  uncertain publications whose pending attempt still holds `attemptOwnerToken`,
+  recovery blocks that attempt before releasing. For
+  `publication_commit_uncertain`, pins on the uncertain transcript locator
+  remain retained while recovery cleans up any landed poisoned mapping and
+  priority state. Once all cleanups settle, both leases are released and the
+  next turn proceeds without stale resume.
+- **Shutdown.** `beginDrain()` / `closeBackend()` stops future retry timers,
+  stops cross-process lock heartbeats without releasing locks or dropping live
+  tokens, and joins any retry attempt currently in flight before closing
+  bookkeeping so shutdown leaks no timers or unhandled rejections and never
+  releases a fence whose cleanup did not succeed.
+
 ## Abandoned lifecycle and store locks
 
 The same failure wedges the session-lifecycle lock (`session-gc.json.lock`,

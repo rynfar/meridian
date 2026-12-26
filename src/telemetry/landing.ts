@@ -2,10 +2,11 @@
  * Meridian landing page.
  *
  * The at-a-glance dashboard: a short how-it-works intro, per-account cards
- * (usage + est. cost, click to switch the active profile), and a compact
- * 24h traffic strip. Site chrome (logo, nav, status) lives in the shared
- * header from profileBar.ts. Fetches /health, /telemetry/summary,
- * /v1/usage/quota/all, /profiles/list and /settings/api/routing client-side for live data.
+ * (usage + last-30-day est. cost, click to switch the active profile), and a
+ * compact 24h traffic strip. Site chrome (logo, nav, status) lives in the shared
+ * header from profileBar.ts. Fetches /health, /telemetry/summary (24h and
+ * 30d ?view=cost), /telemetry/retention, /v1/usage/quota/all, /profiles/list
+ * and /settings/api/routing client-side for live data.
  */
 
 import { profileBarCss, profileBarHtml, profileBarJs, themeCss } from "./profileBar"
@@ -19,6 +20,7 @@ import { FADE_FROM, GENERAL_WINDOW_TYPES, SPENT_AT, isUnusableJs } from "./profi
 import { freeResetView } from "./freeResets"
 import { domPatchJs } from "./domPatch"
 import { profileCardStatusCss, profileCardStatusJs } from "./profileCardStatus"
+import { monthCostLabelJs } from "./monthCostLabel"
 import { textSelectionJs } from "./textSelection"
 
 export const landingHtml = `<!DOCTYPE html>
@@ -482,14 +484,14 @@ function pastUsage(byProfile,cards){
   return rows;
 }
 
-function pastUsageSection(rows){
+function pastUsageSection(rows,label){
   if(rows.length===0)return '';
   var items='';
   for(var i=0;i<rows.length;i++){var r=rows[i];
     items+='<div class="past-row"><span class="past-id">'+(r.id==='default'?'unattributed <span class="past-note">(served by no account)</span>':esc(r.id))+'</span>'
       +'<span class="past-req">'+r.requests+' request'+(r.requests===1?'':'s')+'</span><span class="past-cost">'+usd(r.estimatedUsd)+'</span></div>';
   }
-  return '<div class="section"><div class="section-title">Past usage · not a configured account · 24h</div><div class="past-usage">'+items+'</div></div>';
+  return '<div class="section"><div class="section-title">Past usage · not a configured account · '+(label||costWindowLabel())+'</div><div class="past-usage">'+items+'</div></div>';
 }
 
 function introSection(h,pl){
@@ -519,7 +521,16 @@ function introSection(h,pl){
 }
 
 // A renamed profile's traffic from before the rename is filed under its former
-// names, so the 24h line sums every name the profile has answered to.
+// names, so the cost line sums every name the profile has answered to.
+var MONTH_MS=30*86400000;
+var lastMonthStats=null;
+var lastMonthAt=0;
+var lastRetention=null;
+var monthLoadError=false;
+${monthCostLabelJs}
+function costWindowLabel(){
+  return describeMonthCostWindow(lastRetention,lastMonthStats,Date.now(),monthLoadError).label;
+}
 function profileCost(byProfile,p){
   var ids=[p.id].concat((p.entry&&p.entry.aliases)||[]);var sum=null;
   for(var i=0;i<ids.length;i++){var c=byProfile[ids[i]];if(!c)continue;if(!sum)sum={requests:0,estimatedUsd:0};sum.requests+=c.requests||0;sum.estimatedUsd+=c.estimatedUsd||0}
@@ -556,7 +567,9 @@ function infoPopOpen(){
 }
 
 function profileSection(q,s,pl,h){
-  var byProfile=(s&&s.costEstimate&&s.costEstimate.byProfile)||{};
+  var costState=describeMonthCostWindow(lastRetention,lastMonthStats,Date.now(),monthLoadError);
+  var costSummary=costState.available?lastMonthStats:null;
+  var byProfile=(costSummary&&costSummary.costEstimate&&costSummary.costEstimate.byProfile)||{};
   var quotaByProfile={};
   var spentByProfile={};
   if(q&&Array.isArray(q.profiles))for(var i=0;i<q.profiles.length;i++){var qid=q.profiles[i].id||q.profiles[i].profile||'default';quotaByProfile[qid]=q.profiles[i];if(q.profiles[i].spent)spentByProfile[qid]=q.profiles[i].spent}
@@ -727,6 +740,10 @@ function profileSection(q,s,pl,h){
       :spend.fraction!=null&&spend.fade>0?' title="'+Math.round(spend.fraction*100)+'% of this '+(chat?'seat\u2019s allowance':'account\u2019s 5h / 7d allowance')+' is used"':'';
     // A provider's only card has nowhere to move, so it gets no handle.
     var draggable=reorderable&&p.configured&&slot.size>1;
+    var costText=costState.available?usd(cost?cost.estimatedUsd:0):'—';
+    var costSub=costState.available
+      ?(cost?cost.requests+' request'+(cost.requests===1?'':'s')+' · est. API value · '+costState.label:'no traffic · '+costState.label)
+      :costState.label;
     cards+='<div class="profile-card provider-'+esc(slot.provider)+(showsActive?' active':'')+(switchable?' switchable':'')+spendClass+(updating?' updating" aria-busy="true':'')+'"'+spendStyle+spendTip
       +' data-key="card:'+esc(p.id)+'"'
       +' data-group="'+esc(slot.provider)+'" data-login-state="'+esc(loginStates[i])+'"'+(cardHidden?' hidden':'')
@@ -734,8 +751,8 @@ function profileSection(q,s,pl,h){
       +(switchable?' data-profile="'+esc(p.id)+'" role="button" tabindex="0"':'')+'>'
       +cardStrip
       +'<div class="profile-head"><span class="profile-name">'+(draggable?meridianReorder.handleHtml(p.id,pos,slot.place,slot.size):'')+'<span class="prof-dot"></span>'+(p.entry?infoIcon(p.entry,p.type):'')+''+esc(p.label||p.id)+' '+meridianProviders.badgeHtml(slot.provider,'provider-pill')+badge+'</span>'
-      +'<span class="profile-cost">'+usd(cost?cost.estimatedUsd:0)+'</span></div>'
-      +'<div class="profile-sub">'+(cost?cost.requests+' request'+(cost.requests===1?'':'s')+' · est. API value · 24h':'no traffic · 24h')+'</div>'
+      +'<span class="profile-cost">'+costText+'</span></div>'
+      +'<div class="profile-sub">'+costSub+'</div>'
       +meridianCardStatus.updateHtml(update)+rows+'</div>';
     if(p.configured)pos++;
   }
@@ -759,14 +776,37 @@ function strip(items){
 async function refresh(){
   if(infoPopOpen())return;
   try{
-    const [health,stats,quota,profiles,routing]=await Promise.all([
+    // Account cards show a 30-day cost total. Reused for a minute on success,
+    // and retried on the next poll when unavailable or stale.
+    var needMonth=!lastMonthStats||monthLoadError||Date.now()-lastMonthAt>60000;
+    const [health,stats,monthResult,retention,quota,profiles,routing]=await Promise.all([
       fetch('/health').then(r=>r.json()),
       fetch('/telemetry/summary?window=86400000').then(r=>r.json()),
+      needMonth
+        ?fetch('/telemetry/summary?window='+MONTH_MS+'&view=cost')
+          .then(function(r){return r&&r.ok?r.json():null})
+          .then(function(d){return isValidMonthCostSummary(d)?{ok:true,data:d}:{ok:false}})
+          .catch(function(){return {ok:false}})
+        :Promise.resolve({ok:true,data:lastMonthStats}),
+      fetch('/telemetry/retention')
+        .then(function(r){return r&&r.ok?r.json():null})
+        .then(function(d){return isValidRetention(d)?d:null})
+        .catch(function(){return null}),
       fetch('/v1/usage/quota/all').then(r=>r.json()).catch(function(){return null}),
       fetch('/profiles/list').then(r=>r.json()).catch(function(){return null}),
       fetch('/settings/api/routing').then(r=>r.json()).catch(function(){return null})
     ]);
     if(infoPopOpen())return;
+    if(needMonth){
+      if(monthResult&&monthResult.ok){
+        lastMonthStats=monthResult.data;
+        lastMonthAt=Date.now();
+        monthLoadError=false;
+      }else{
+        monthLoadError=true;
+      }
+    }
+    lastRetention=retention;
     meridianReorder.adopt(routing);
     render(health,stats,quota,profiles);
   }catch(e){if(!infoPopOpen())document.getElementById('content').innerHTML='<div style="color:var(--red);padding:40px;text-align:center">Could not connect</div>'}
@@ -801,7 +841,11 @@ function render(h,s,q,pl){
   ];
   if(s.envelopeViolationCount>0)items.push(['Envelope',String(s.envelopeViolationCount),'red','wire-contract violations']);
   o+='<div class="section"><div class="section-title">Last 24 Hours</div>'+strip(items)+'</div>';
-  o+=pastUsageSection(pastUsage((s.costEstimate&&s.costEstimate.byProfile)||{},accounts.shown));
+  var monthState=describeMonthCostWindow(lastRetention,lastMonthStats,Date.now(),monthLoadError);
+  if(monthState.available){
+    var monthCost=(lastMonthStats&&lastMonthStats.costEstimate)||{};
+    o+=pastUsageSection(pastUsage(monthCost.byProfile||{},accounts.shown),monthState.label);
+  }
 
   o+='<div class="footer">Meridian · <a href="https://github.com/rynfar/meridian">GitHub</a> · Built on the <a href="https://github.com/anthropics/claude-agent-sdk-typescript">Claude Agent SDK</a></div>';
   // Patched in place: a find-in-page highlight, a selection and scroll survive.

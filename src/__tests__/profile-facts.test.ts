@@ -455,7 +455,8 @@ describe("expiry fact focus survives automatic refresh", () => {
           + "function adoptChatGpt() {}\nfunction noticeNewChatGptSeats() {}\n"
           + profilePageHtml.slice(profilePageHtml.indexOf("function detailFactFocused()"),
             profilePageHtml.indexOf("function esc(s)", profilePageHtml.indexOf("function detailFactFocused()")))
-        : landingHtml.slice(landingHtml.indexOf("function infoPopOpen(){"), landingHtml.indexOf("function profileSection(q,s,pl,h)"))
+        : "var MONTH_MS=30*86400000,lastMonthStats=null,lastMonthAt=0,lastRetention=null,monthLoadError=false;\n"
+          + landingHtml.slice(landingHtml.indexOf("function infoPopOpen(){"), landingHtml.indexOf("function profileSection(q,s,pl,h)"))
           + landingHtml.slice(landingHtml.indexOf("async function refresh(){"), landingHtml.indexOf("function tokens(v)"))
       const refresh = new Function("document", "fetch", "render", "meridianReorder",
         source + "\nreturn refresh;")(document, fetch, () => { renders++ }, { adopt: () => {} }) as () => Promise<void>

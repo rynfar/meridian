@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
-import { progressBody, PROGRESS_FIRST_PROMPT, PROGRESS_PROMPT, PROGRESS_WORK } from "./fixtures/claude-code-progress"
+import { ADVISOR_CAPTION, ADVISOR_OPT_OUT, ADVISOR_REMOVAL_TURN, progressNotesBody, progressBody, PROGRESS_FIRST_PROMPT, PROGRESS_PROMPT, PROGRESS_WORK } from "./fixtures/claude-code-progress"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -984,6 +984,48 @@ describe("SDK and Session concurrency coordination", () => {
       if (original === undefined) delete process.env.DISABLE_PROMPT_CACHING
       else process.env.DISABLE_PROMPT_CACHING = original
     }
+  })
+
+  it("resumes the subagent session after a caption that opts out of the advisor", async () => {
+    await expectCaptionLeavesSubagentSession(
+      PROGRESS_WORK,
+      [...progressBody().messages.slice(0, -1),
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: "ALPHA" }, ADVISOR_CAPTION, ADVISOR_OPT_OUT] },
+        ADVISOR_REMOVAL_TURN],
+      [...PROGRESS_WORK, { role: "assistant", content: "ok" }, { role: "user", content: "continue" }],
+    )
+  })
+
+  it("answers a notes label beside the subagent's running turn and keeps its session", async () => {
+    process.env.MERIDIAN_MAX_CONCURRENT = "2"
+    resetProcessSdkSemaphoreForTests()
+    const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
+    const sessionId = `claude-code-notes-${crypto.randomUUID()}`
+    const agentId = "progress-agent"
+    const key = claudeCodeSubagentKey(sessionId, agentId)
+    const turnP = app.fetch(claudeCodeSubagentRequest(PROGRESS_WORK, sessionId, agentId))
+    const turnControl = await waitForControl(0)
+    const labelP = app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "claude-cli/2.1.357", "x-claude-code-agent-id": agentId },
+      body: JSON.stringify(progressNotesBody(sessionId)),
+    }))
+    // The label reaches the SDK while the turn still runs.
+    ;(await waitForControl(1)).release()
+    const label = await labelP
+    expect(label.status).toBe(200)
+    expect(await label.text()).toContain("message_stop")
+    expect(readSessionStoreSnapshot()[key]).toBeUndefined()
+    turnControl.release()
+    expect((await turnP).status).toBe(200)
+    expect(readSessionStoreSnapshot()[key]?.messageCount).toBe(PROGRESS_WORK.length)
+
+    const nextP = app.fetch(claudeCodeSubagentRequest([
+      ...PROGRESS_WORK, { role: "assistant", content: "ok" }, { role: "user", content: "continue" },
+    ], sessionId, agentId))
+    ;(await waitForControl(2)).release()
+    expect((await nextP).status).toBe(200)
+    expect(capturedParams[2]?.options?.resume).toBe(capturedParams[0]?.options?.sessionId)
   })
 
   it("does not queue a progress summary behind its subagent's running turn", async () => {

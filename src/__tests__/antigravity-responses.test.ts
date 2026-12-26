@@ -66,6 +66,19 @@ describe('Antigravity Responses translation and persistence', () => {
     await expect(agOpenai(request(), { model: 'fixture-model', input: 'hello', previous_response_id: 'large' }, true, messages, store)).rejects.toThrow('8 MiB')
     expect(calls).toBe(0)
   })
+  it('applies execution.maxRequestMiB to expanded history and fresh direct callers without wrapper false positives', async () => {
+    const store = new AgResponseStore()
+    let calls = 0
+    const messages = async () => { calls++; return Response.json(response) }
+    store.put('one-mib', scope, [{ role: 'user', content: 'x'.repeat(1024 * 1024) }], value)
+    await expect(agOpenai(request(), { model: 'fixture-model', input: 'hello', previous_response_id: 'one-mib' }, true, messages, store, undefined, { maxRequestMiB: 1 })).rejects.toThrow(/Expanded Responses history exceeds 1 MiB.*MERIDIAN_AGY_MAX_REQUEST_MIB/)
+    await expect(agOpenai(request(), { model: 'fixture-model', input: 'x'.repeat(1024 * 1024 + 1) }, true, messages, store, undefined, { maxRequestMiB: 1 })).rejects.toThrow(/^Request exceeds 1 MiB; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB$/)
+    expect(calls).toBe(0)
+    // String input just under 1 MiB exceeds 1 MiB once wrapped as [{role,content}].
+    const nearLimit = await agOpenai(request(), { model: 'fixture-model', input: 'x'.repeat(1024 * 1024 - 10) }, true, messages, store, undefined, { maxRequestMiB: 1 })
+    expect(nearLimit.status).toBe(200)
+    expect(calls).toBe(1)
+  })
   it('stores original HTTPS image URLs, not temporary translation placeholders', async () => {
     const store = new AgResponseStore()
     const result = await (await agOpenai(request(), { model: 'fixture-model', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/image.png' }] }] }, true, async () => Response.json(response), store)).json() as Record<string, unknown>

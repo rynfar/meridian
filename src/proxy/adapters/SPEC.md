@@ -72,6 +72,15 @@ Management*; per-client setup is in `docs/agents.md`.
   without wiring them into `getParentSessionId` (subtree cancellation) or
   `getRootSessionId` (account routing), and without recording side-call limits
   against the parent (#1450).
+- **Pi 0.87+ own User-Agent matches ahead of `x-session-affinity`.** Pi 0.87
+  stopped mimicking `claude-cli/` and sends `pi (<system>; <arch>)` (older
+  shapes also used `pi/<version>`). `detect.ts` matches `/^pi(?:\/|\s*\()/`
+  right after the other unambiguous User-Agent rules and ahead of the generic
+  `x-session-affinity` fallback so Pi traffic — including requests carrying an
+  affinity header — reaches the Pi adapter instead of falling through to
+  OpenCode's transforms, while longer prefixes like `pixie/` or `ping (` do
+  not match and older `claude-cli/`-mimicking Pi/pylon traffic retains the
+  `MERIDIAN_DEFAULT_AGENT` tiebreaker.
 - **`<thinking>` stripping is opt-in** (`MERIDIAN_STRIP_THINKING=1`, global, not
   per adapter): silently deleting user-authored prompt text is worse than
   echoing a stray tag. `thinking` is no longer an orchestration tag; scoping

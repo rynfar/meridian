@@ -334,6 +334,7 @@ src/
 │   │   ├── fingerprint.ts     ← Conversation fingerprinting, client CWD extraction
 │   │   ├── cache.ts           ← LRU session caches, lookup/store operations
 │   │   ├── turnCoordinator.ts ← Process-wide serialization for reliable session IDs
+│   │   ├── turnFenceRecovery.ts ← Bounded retry and diagnostics for fenced session turns
 │   │   ├── crossProcessTurnCoordinator.ts ← Durable coordination across proxy processes
 │   │   ├── processIncarnation.ts ← Process/host identity for lock ownership
 │   │   ├── liveLockTokens.ts  ← Lock tokens this process holds; tells its leaked locks from live ones

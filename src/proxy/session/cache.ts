@@ -15,6 +15,7 @@ import {
   storeSharedSession,
   storeSharedSessionAndPriorityAssignment,
   rollbackSharedSessionAndPriorityAssignment,
+  recoverPriorityPublicationRollback,
   finalizeSharedSessionAndPriorityAssignment,
   clearSharedSessions,
   evictSharedSession,
@@ -63,6 +64,7 @@ export interface PrioritySessionPublication {
     readonly previousAssignment: DurablePriorityAssignment | null
     publishedMappingGeneration: StoredSessionGeneration
     publishedAssignmentGeneration: PriorityAssignmentGeneration
+    publishedClaudeSessionId: string
   }
 }
 
@@ -335,6 +337,62 @@ export function rollbackPrioritySessionPublication(
         if (restored.restoredMapping) fingerprintCache.set(fingerprint, stateFromSharedSession(restored.restoredMapping))
         else fingerprintCache.delete(fingerprint)
       }
+    }, epoch)
+    return restored.mappingGeneration
+  })
+}
+
+/**
+ * Atomically recover a fenced priority publication (failed rollback or landed
+ * uncertain commit), restoring mapping + assignment + rollback marker and
+ * blocking any still-pending attempt owned by `attemptOwnerToken`.
+ */
+export function recoverPrioritySessionPublicationRollback(
+  sessionId: string | undefined,
+  messages: Array<{ role: string; content: unknown }>,
+  workingDirectory: string | undefined,
+  target: {
+    readonly key: string
+    readonly routeKey: string
+    readonly expectedMappingGeneration: StoredSessionGeneration
+    readonly expectedAssignmentGeneration: PriorityAssignmentGeneration
+    readonly previousMapping: StoredSession | null
+    readonly previousAssignment: DurablePriorityAssignment | null
+    readonly attemptOwnerToken: string
+    readonly publication?: PrioritySessionPublication
+  },
+): StoredSessionGeneration | false | Promise<StoredSessionGeneration | false> {
+  const epoch = cacheEpoch
+  const fingerprint = !sessionId ? getConversationFingerprint(messages, workingDirectory) : null
+  return mapStoreMutation(recoverPriorityPublicationRollback({
+    key: target.key,
+    routeKey: target.routeKey,
+    expectedMappingGeneration: target.expectedMappingGeneration,
+    expectedAssignmentGeneration: target.expectedAssignmentGeneration,
+    previousMapping: target.previousMapping,
+    previousAssignment: target.previousAssignment,
+    attemptOwnerToken: target.attemptOwnerToken,
+    settlePendingAttempt: "block",
+  }), restored => {
+    if (!restored) return false
+
+    afterSessionStoreCommit(() => {
+      if (target.publication) {
+        target.publication.expectedAssignmentGeneration = restored.assignmentGeneration
+        if (target.publication.rollback?.publishedMappingGeneration === target.expectedMappingGeneration) {
+          target.publication.rollback = undefined
+        }
+      }
+    })
+    afterSessionCacheCommit(() => {
+      if (sessionId) {
+        if (restored.restoredMapping) sessionCache.set(sessionId, stateFromSharedSession(restored.restoredMapping))
+        else sessionCache.delete(sessionId)
+      } else if (fingerprint) {
+        if (restored.restoredMapping) fingerprintCache.set(fingerprint, stateFromSharedSession(restored.restoredMapping))
+        else fingerprintCache.delete(fingerprint)
+      }
+      interruptedTurns.delete(target.key)
     }, epoch)
     return restored.mappingGeneration
   })
@@ -730,6 +788,7 @@ export function storeSession(
           previousAssignment: rollback?.previousAssignment ?? published.previousAssignment,
           publishedMappingGeneration: published.mappingGeneration,
           publishedAssignmentGeneration: published.assignmentGeneration,
+          publishedClaudeSessionId: claudeSessionId,
         }
         priorityPublication.expectedAssignmentGeneration = published.assignmentGeneration
       })

@@ -68,6 +68,7 @@ export function computeSummary(
   allMetrics: RequestMetric[],
   windowMs: number,
   pricingOverrides?: Record<string, ModelPricing>,
+  truncated: boolean = false,
 ): TelemetrySummary {
   // Keepalive beats are not requests: counted, costed and reported apart.
   const metrics = allMetrics.filter(metric => !isCacheKeepaliveMetric(metric))
@@ -76,6 +77,7 @@ export function computeSummary(
     const emptyPhase: PhaseTiming = { p50: 0, p95: 0, p99: 0, min: 0, max: 0, avg: 0 }
     return {
       windowMs,
+      truncated,
       totalRequests: 0,
       errorCount: 0,
       envelopeViolationCount: 0,
@@ -157,6 +159,7 @@ export function computeSummary(
 
   return {
     windowMs,
+    truncated,
     totalRequests: metrics.length,
     errorCount,
     envelopeViolationCount,

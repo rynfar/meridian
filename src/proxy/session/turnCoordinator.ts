@@ -10,7 +10,22 @@ export interface SessionTurnLease {
   markCommitted(scopeKey: string): void
   /** Undo this lease's commit after an exact durable rollback restores arrival state. */
   markRolledBack(scopeKey: string): void
+  /**
+   * Fence this session key after mandatory durable cleanup failed. Keeps the
+   * lease held and immediately rejects queued and future waiters until the
+   * lease is released after cleanup succeeds.
+   */
+  fence(reason: string): void
   release(): void
+}
+
+export class SessionTurnFencedError extends Error {
+  readonly reason: string
+  constructor(reason: string, message?: string) {
+    super(message ?? `Session turn is fenced pending durable cleanup recovery (${reason})`)
+    this.name = "SessionTurnFencedError"
+    this.reason = reason
+  }
 }
 
 interface SessionTurnWaiter {
@@ -24,6 +39,8 @@ interface SessionTurnWaiter {
 
 interface SessionTurnState {
   held: boolean
+  /** Set while the current holder keeps the key fenced pending cleanup recovery. */
+  fencedReason?: string
   /** Commit counter per profile-scoped session key sharing this client id. */
   versions: Map<string, number>
   waiters: SessionTurnWaiter[]
@@ -50,10 +67,18 @@ export class SessionTurnCoordinator {
     return this.turns.has(key)
   }
 
+  /** Reason the key is currently fenced pending durable cleanup recovery, if any. */
+  getFenceReason(key: string): string | undefined {
+    return this.turns.get(key)?.fencedReason
+  }
+
   acquire(key: string, signal?: AbortSignal): Promise<SessionTurnLease> {
     if (signal?.aborted) return Promise.reject(cancellationError(signal.reason))
 
     let state = this.turns.get(key)
+    if (state?.fencedReason !== undefined) {
+      return Promise.reject(new SessionTurnFencedError(state.fencedReason))
+    }
     if (!state) {
       state = { held: false, versions: new Map(), waiters: [] }
       this.turns.set(key, state)
@@ -118,9 +143,22 @@ export class SessionTurnCoordinator {
         if (current <= 1) state.versions.delete(scopeKey)
         else state.versions.set(scopeKey, current - 1)
       },
+      fence: (reason: string) => {
+        if (released) return
+        state.fencedReason ??= reason
+        state.held = true
+        const queued = state.waiters.splice(0)
+        for (const waiter of queued) {
+          if (waiter.abortListener && waiter.signal) {
+            waiter.signal.removeEventListener("abort", waiter.abortListener)
+          }
+          waiter.reject(new SessionTurnFencedError(state.fencedReason))
+        }
+      },
       release: () => {
         if (released) return
         released = true
+        state.fencedReason = undefined
         state.held = false
         while (state.waiters.length > 0) {
           const waiter = state.waiters.shift()!

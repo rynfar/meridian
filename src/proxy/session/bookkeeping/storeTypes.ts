@@ -15,6 +15,22 @@ export type PriorityAssignmentLookupResult =
   | { status: "missing"; generation: PriorityAssignmentGeneration; attempt?: DurablePriorityAttempt }
   | { status: "error"; error: Error }
 
+export interface PriorityRollbackMarker {
+  mappingKey: string
+  mappingGeneration: StoredSessionGeneration
+}
+
+export type PriorityRecoveryStateLookupResult =
+  | {
+      status: "ok"
+      mapping: SharedSessionLookupResult
+      rollbackMapping?: SharedSessionLookupResult
+      assignment: PriorityAssignmentLookupResult
+      rollbackMarker: PriorityRollbackMarker | null
+      mappingRollbackProtected: boolean
+    }
+  | { status: "error"; error: Error }
+
 export interface PriorityAttemptTurn { turnId: string; issuedAt: number }
 export interface PriorityAttemptClaim { ownerToken: string }
 
@@ -69,6 +85,10 @@ export interface RollbackSharedSessionAndPriorityAssignmentOptions {
   previousMapping: StoredSession | null
   previousAssignment: DurablePriorityAssignment | null
   attemptOwnerToken?: string
+}
+export interface RecoverPriorityPublicationRollbackOptions extends RollbackSharedSessionAndPriorityAssignmentOptions {
+  /** Atomically block a still-pending attempt owned by attemptOwnerToken; accept already-settled attempts. */
+  settlePendingAttempt?: "block"
 }
 export interface RollbackSharedSessionAndPriorityAssignmentResult {
   mappingGeneration: StoredSessionGeneration

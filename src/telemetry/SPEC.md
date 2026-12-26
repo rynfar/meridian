@@ -47,6 +47,27 @@ Record what Meridian did and show it to the operator:
 ## Decisions
 
 - **Persistent metrics and diagnostic logs prefer a rollback journal** (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Startup converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch leaves the database in its existing mode so an older connection can keep it open through an upgrade; a later uncontended open completes the conversion. Other mode-switch failures follow the existing startup fallback to memory.
+- **Home-page account cards show the last 30 days of estimated cost.** Each
+  card's dollar figure and request count come from
+  `/telemetry/summary?window=2592000000&view=cost`, not the 24-hour traffic
+  strip below. The figure is still an API list-price estimate. On SQLite,
+  `view=cost` aggregates every non-keepalive row in the window inside SQLite
+  (`GROUP BY` profile, model, request model, resolved model, and prompt-token
+  tier bucket from `costPromptTierThresholds`) with no row cap, and passes the
+  grouped totals to `computeCostEstimateFromGroups` for exact parity with
+  `computeCostEstimate`. Default `/telemetry/summary` keeps its 100,000-row
+  SQLite bound and reports `truncated: boolean` (true when that bound is
+  exceeded or retention may have dropped rows inside the window). Query errors
+  in `summarizeCost()` propagate so the route returns `503` instead of a fake
+  `$0`. The card labels the window `30d` only when retention is SQLite with
+  `retentionDays >= 30`, a numeric `oldestTimestamp` at least 30 full days
+  before `asOf` (with no grace fudge), and `truncated !== true`; otherwise it
+  labels `30d · partial`. A failed refresh after valid data appends
+  `· stale` and retries on the next poll; when no valid 30-day summary has
+  loaded, cards show `—` and `30d cost unavailable` and past usage is omitted.
+  Past usage for ids that are not configured accounts uses the same window
+  and label. Default SQLite retention is 30 days so a persisted store can fill
+  that window; a shorter explicit retention still wins.
 - **`/` and `/profiles` update in place.** Their polls patch `#content` from
   the fresh markup (`domPatch.ts`) instead of replacing it: nodes are matched
   by `data-key`/`id` (cards by profile id) or by position among unkeyed
@@ -157,7 +178,9 @@ Record what Meridian did and show it to the operator:
   `unpricedRequests` labels a partial figure (an empty bucket costs `0`).
   Ranges over 31 days or 1,000 buckets are refused, which bounds the response;
   the read goes through `getRecent` with an exclusive `until`, so rows after
-  `end` do not spend the 100,000-row bound (summary's SQLite bound).
+  `end` do not spend the 100,000-row bound shared with default
+  `/telemetry/summary` (whereas `view=cost` aggregates all matching SQLite
+  rows in SQL with no row cap).
   `truncated` is set when that bound is hit, when a full memory ring's oldest
   row is newer than `start`, or when `start` reaches past SQLite retention and
   the oldest held row is newer than it. A ring that is not full has dropped

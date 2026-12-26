@@ -296,23 +296,25 @@ describe("terminal publication under a stalled lifecycle lock", () => {
     })
 
     it(`does not deliver ${stream ? "stream" : "non-stream"} success when durable invalidation fails`, async () => {
-      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+      const proxy = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
       const key = `publication-invalidation-failed-${stream}`
-      expect((await app.fetch(turn(key, FIRST_TURN, false))).status).toBe(200)
+      expect((await proxy.app.fetch(turn(key, FIRST_TURN, false))).status).toBe(200)
       const before = lookupSharedSession(`personal:${key}`)!
       const publication = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => { throw stalled() })
       const invalidation = spyOn(sessionStore, "evictSharedSession").mockImplementation(() => {
         throw new Error("controlled durable invalidation failure")
       })
       try {
-        const response = await app.fetch(turn(key, SECOND_TURN, stream))
+        const response = await proxy.app.fetch(turn(key, SECOND_TURN, stream))
         const text = await response.text()
         expectFailedPublication(response.status, text, stream)
-        expect(text).toContain("controlled durable invalidation failure")
+        expect(text).toContain("session turn fenced after cleanup failure (Error)")
+        expect(text).not.toContain("controlled durable invalidation failure")
         expect(lookupSharedSession(`personal:${key}`)?.claudeSessionId).toBe(before.claudeSessionId)
       } finally {
         publication.mockRestore()
         invalidation.mockRestore()
+        await proxy.closeBackend?.()
       }
     })
 

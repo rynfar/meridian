@@ -132,7 +132,7 @@ describe("telemetry settings routes", () => {
     await put({ telemetryRetentionDays: null })
     const body = await get()
     expect(body.saved.telemetryRetentionDays).toBeNull()
-    expect(body.wanted.retentionDays).toBe(7)
+    expect(body.wanted.retentionDays).toBe(30)
   })
 
   it("rejects values outside the advertised limits, with the limits in the message", async () => {
@@ -299,6 +299,7 @@ describe("telemetry config precedence", () => {
   it("falls back to the default when neither env nor a setting is present", () => {
     expect(resolveTelemetryConfig().persist).toBe(false)
     expect(resolveTelemetryConfig().telemetrySize).toBe(1000)
+    expect(resolveTelemetryConfig().retentionDays).toBe(30)
   })
 
   it("uses the saved setting when no env var is set", () => {
