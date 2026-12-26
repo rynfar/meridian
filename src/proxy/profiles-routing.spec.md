@@ -263,6 +263,18 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   "Renewal refused, stops in …" next to the access-token countdown. Only
   after that expiry, or for a cleared credential, is the account logged out
   (`loggedIn: false`, "Logged out … ago").
+- **Pool routing passes over a logged-out account.** An authentication error
+  is not a failover error, so one logged-out candidate used to end the
+  dispatch: its login error replaced the refusal that started the failover,
+  and the healthy accounts behind it were never asked. Each pool request now
+  reads the stored Claude credentials of the pool and drops the accounts
+  *Login history* counts as logged out, so a login is used on the very next
+  request. Anything short of that is still tried: a credential that could not
+  be read, an expired access token nobody refused to renew, a refused renewal
+  whose access token still works. With every account logged out nothing is
+  dropped, because the login error is then the answer. A request pinned to an
+  account, or retained on its durable route without authority to move, still
+  goes to that account.
 - **Duplicate badges are informational.** `duplicateOf` /
   `duplicateBasis` on `/profiles/list` name profiles holding one account: a
   Claude account is account UUID **and** organization UUID (email **and**
@@ -429,6 +441,11 @@ When `MERIDIAN_API_KEY` is configured:
   polls `/profiles/list` (any open Meridian page does). On an instance with no
   page open, the busy twin has usually renewed, so the request still tries it
   once and hears the same refusal, as it did before.
+- An account whose credential file or Keychain entry is missing altogether
+  reads as unknown, not logged out, so pool routing still tries it and its
+  login error still ends the dispatch.
+- Pool routing reads one credential per Claude account on every request. On
+  macOS each read is a `security` call, run in parallel.
 - **No failover after content streams.** A rate limit arriving after the first
   real SSE frame is relayed to the client instead of failing over —
   deliberately, so a stream the client is consuming is never yanked.

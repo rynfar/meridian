@@ -2052,6 +2052,7 @@ curl -s -X PUT -H 'Content-Type: application/json' -d '{"checkForUpdates":false}
 | E80 | [Claude Code in-process teammate session isolation](#e80-claude-code-in-process-teammate-session-isolation) | **Automated, needs the `claude` CLI and `tmux`**: `bun scripts/e2e-claude-code-teammate-session.mjs` — real proxy + SDK, the REAL interactive Claude Code CLI (agent teams on) spawning two named teammates. Asserts the teammates' `name@team` agent ids each get their own session key, every teammate and parent turn after the first resumes, nothing collides, and no flow waits on another's session lease. **Run before releases touching session keys or Claude Code detection** | 2026-11-10 |
 | E81 | [Abandoned turn lock after a failed release](#e81-abandoned-turn-lock-after-a-failed-release) | **Automated, needs the `claude` CLI, non-root**: `bash scripts/e2e-abandoned-turn-lock.sh` — real proxy + SDK, the REAL Claude Code CLI and model. Makes the turn-lock directory read-only while turn 1 streams so the lock release fails, restores it, then asserts turn 2 continues the conversation promptly and no lock is left. **Run before releases touching the cross-process turn coordinator** | 2026-11-13 |
 | E82 | [Torn turn lock after a host crash](#e82-torn-turn-lock-after-a-host-crash) | **Automated, needs the `claude` CLI, Linux**: `bash scripts/e2e-torn-turn-lock.sh` — real proxy + SDK, the REAL Claude Code CLI and model. Leaves the conversation's turn lock as a host crash left it (an `owner.json` of NUL bytes, dated before the current boot) between turn 1 and turn 2, then asserts turn 2 continues promptly and no lock is left. **Run before releases touching the cross-process turn coordinator** | 2026-11-15 |
+| E83 | [Logged-out account in the pool](#e83-logged-out-account-in-the-pool) | **Automated, real SDK/CLI with a local API fixture**: `bun scripts/e2e-logged-out-failover.mjs`. A refused account fails over past a logged-out one to the healthy account behind it | - |
 
 | P1 | [Profile: List & Auth Status](#p1-profile-list--auth-status) | `/profiles/list` returns profiles with emails, login status, auth timestamps | - |
 | P2 | [Profile: Switch via API](#p2-profile-switch-via-api) | `POST /profiles/active` switches profile; health endpoint reflects new email | - |
@@ -7743,6 +7744,21 @@ Baseline `main` (`3a48b0d`, same coordinator as 1.91.0): FAIL. Turn 2 hung until
 its 120s client timeout and the lock remained. Branch: PASS. The proxy logged
 the reclaim, turn 2 continued the conversation in 8s (`lineage=continuation`)
 and no lock was left.
+
+## E83: Logged-out account in the pool
+
+**What it proves:** with `priority` and `active+priority`, JSON and streaming, a
+refused account fails over past a logged-out one to the healthy account behind
+it, and the logged-out account is not asked. The login error is the real CLI's;
+the other two accounts answer from a local Messages API, so no account is
+needed and no model is called.
+
+```bash
+bun scripts/e2e-logged-out-failover.mjs
+E2E_MERIDIAN_ROOT=<checkout before the fix> bun scripts/e2e-logged-out-failover.mjs   # fails: the login error ends the request
+```
+
+**Pass criteria:** four lines with `"pass":true`, then `"result":"PASS"`.
 
 ## Concurrent transcript publication
 
