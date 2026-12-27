@@ -324,6 +324,22 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     generation.
   - Existing entries retain their lifetime. A turn that makes a five-minute
     write stops keepalive tracking for its session.
+- **Cacheable fresh replay** (`replay.ts` `layoutReplayBlocks`, `cacheTtl.ts`
+  `replayCacheTtl`). A client that edits what it already sent, such as
+  dropping a finished turn's tool rounds, replays fresh on every turn. As one
+  string that replay rewrites the whole history each time.
+  - When the client put a breakpoint on any message, the same text goes out as
+    one SDK input split into blocks, with one breakpoint at the end of the
+    reusable prefix. The next replay reads up to it. Without a client
+    breakpoint, with loaded setting files, with caching disabled, or with
+    media in the replay, nothing changes.
+  - *One lifetime per request.* The API rejects a longer-lived breakpoint
+    after a shorter one, and the CLI places its own before and after the
+    replay's. `replayCacheTtl` picks the lifetime in the CLI's order
+    (`FORCE_PROMPT_CACHING_5M`, `CLAUDE_CODE_PROMPT_CACHE_TTL`,
+    `ENABLE_PROMPT_CACHING_1H`, then one hour on plan allowance and five
+    minutes otherwise) and pins the CLI to it for that request, fallback
+    queries included.
 - **Prompt-cache keepalive** (#1193, contributed by @XInTheDark, redesigned
   with the owner 2026-10-26; `cacheKeepalive.ts` schedules, pure;
   `cacheKeepaliveRunner.ts` sends one beat).

@@ -1,5 +1,6 @@
 /** Pure rendering of client tool history for SDK replay. */
 import { createHash } from "node:crypto"
+import type { CacheTtl } from "./cacheTtl"
 import { sanitizeAssistantText } from "./sanitize"
 import { describeToolCall, MULTIMODAL_TYPES, REPLAY_CONTEXT_OPEN, REPLAY_CONTEXT_CLOSE, type ToolCallInfo } from "./messages"
 
@@ -148,7 +149,7 @@ export interface ReplayPart {
 export interface ReplayTextBlock {
   type: "text"
   text: string
-  cache_control?: { type: "ephemeral" }
+  cache_control?: { type: "ephemeral"; ttl?: CacheTtl }
 }
 
 /**
@@ -173,8 +174,10 @@ export interface ReplayTextBlock {
  * marker the history choice applies; without history no breakpoint is added
  * and the caller keeps the plain replay. The final block always keeps the
  * breakpoint the SDK adds itself.
+ *
+ * `ttl` must match the lifetime of the CLI's own breakpoints (`replayCacheTtl`).
  */
-export function layoutReplayBlocks(turns: Array<{ role: string; parts: ReplayPart[] }>): ReplayTextBlock[] {
+export function layoutReplayBlocks(turns: Array<{ role: string; parts: ReplayPart[] }>, ttl: CacheTtl = "5m"): ReplayTextBlock[] {
   const nonEmpty = turns
     .map(turn => ({ role: turn.role, parts: turn.parts.filter(part => part.text) }))
     .filter(turn => turn.parts.length > 0)
@@ -196,7 +199,7 @@ export function layoutReplayBlocks(turns: Array<{ role: string; parts: ReplayPar
   const historyEnd = blocks.findLastIndex(block => block.turn <= lastAssistant)
   const marker = live ?? (history >= 0 ? history : historyEnd)
   return blocks.map(({ turn: _turn, clientMarked: _marked, ...block }, index) =>
-    index === marker && index < lastBlock ? { ...block, cache_control: { type: "ephemeral" as const } } : block)
+    index === marker && index < lastBlock ? { ...block, cache_control: { type: "ephemeral" as const, ...(ttl === "1h" ? { ttl } : {}) } } : block)
 }
 
 /** Keep completed calls as context, including their exact identity and input.

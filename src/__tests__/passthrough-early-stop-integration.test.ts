@@ -1674,10 +1674,16 @@ describe("Integration: passthrough early stop", () => {
           if (revised) {
             expect(query.options.resume).toBeUndefined()
             expect(query.options.resumeSessionAt).toBeUndefined()
-            expect(typeof query.prompt).toBe("string")
-            expect(query.prompt).toContain("<conversation_history>")
-            expect(query.prompt).toContain("Durable B.")
-            expect(query.prompt).not.toContain("Durable A.")
+            // The client marked its messages, so the replay keeps a breakpoint.
+            const replayed = []
+            for await (const message of query.prompt) replayed.push(message)
+            expect(replayed).toHaveLength(1)
+            const blocks = replayed[0].message.content
+            expect(blocks.filter((block: { cache_control?: unknown }) => block.cache_control)).toHaveLength(1)
+            const text = blocks.map((block: { text: string }) => block.text).join("")
+            expect(text).toContain("<conversation_history>")
+            expect(text).toContain("Durable B.")
+            expect(text).not.toContain("Durable A.")
           } else {
             expect(query.options.resume).toBe(capturedQueryParamsAll[0].options.sessionId)
             expect(query.options.resumeSessionAt).toBe(firstTurn.uuid)

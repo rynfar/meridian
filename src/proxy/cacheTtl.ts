@@ -20,6 +20,30 @@ export function cacheTtlFromHeader(value: string | undefined): CacheTtlRequest {
   return { ok: false }
 }
 
+/** A lifetime the API accepts on a cache breakpoint. */
+export type CacheTtl = "5m" | "1h"
+
+/**
+ * The lifetime of the breakpoint a fresh replay carries, and the env that
+ * holds the CLI to the same one.
+ *
+ * The API rejects a longer-lived breakpoint after a shorter one, and the CLI
+ * puts its own on both sides of the replay's. The order follows the CLI's:
+ * the 5-minute pin, the operator's choice, then the default for the billing.
+ */
+export function replayCacheTtl(
+  env: Record<string, string | undefined>,
+  onPlanAllowance: boolean,
+): { ttl: CacheTtl; env: Record<string, string> } {
+  const on = (name: string) => ["1", "true", "yes", "on"].includes((env[name] ?? "").trim().toLowerCase())
+  if (on("FORCE_PROMPT_CACHING_5M")) return { ttl: "5m", env: {} }
+  const chosen = env.CLAUDE_CODE_PROMPT_CACHE_TTL
+  const ttl: CacheTtl = chosen === "5m" || chosen === "1h"
+    ? chosen
+    : on("ENABLE_PROMPT_CACHING_1H") || onPlanAllowance ? "1h" : "5m"
+  return { ttl, env: { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl } }
+}
+
 /** The answer to a request whose header asks for a lifetime this proxy does not offer. */
 export function invalidCacheTtlResponse(): Response {
   return new Response(JSON.stringify({

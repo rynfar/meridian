@@ -412,6 +412,95 @@ describe("fresh-session replay envelope (#619)", () => {
  * message. Without a classification test AND this one, a future change to the
  * fallback could restore the data loss while the lineage tests stayed green.
  */
+describe("cacheable replay of a history the client edited", () => {
+  const envKeys = ["CLAUDE_CODE_PROMPT_CACHE_TTL", "ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M", "ANTHROPIC_API_KEY"]
+  let savedEnv: Array<string | undefined> = []
+  beforeEach(async () => {
+    savedEnv = envKeys.map(key => process.env[key])
+    for (const key of envKeys) delete process.env[key]
+    await clearSessionCache()
+    capturedPrompts = []
+    capturedPromptTexts = []
+    capturedOptions = []
+    overflowFailures = 0
+  })
+  afterEach(() => {
+    envKeys.forEach((key, index) => {
+      if (savedEnv[index] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[index]
+    })
+    overflowFailures = 0
+  })
+
+  type Block = { type: string; text: string; cache_control?: { type: string; ttl?: string } }
+  const blocksOf = (index: number): Block[] => {
+    const inputs = JSON.parse(capturedPromptTexts[index]!)
+    expect(inputs).toHaveLength(1)
+    return inputs[0].message.content
+  }
+  const live = (text: string) => ({ role: "user", content: [{ type: "text", text, cache_control: { type: "ephemeral" } }] })
+  // The client keeps each question and answer, and sends a per-question notice
+  // that its next request leaves out.
+  const turn = (n: number, notice = true) => [
+    ...Array.from({ length: n }, (_, i) => [
+      { role: "user", content: `question ${i}` },
+      { role: "assistant", content: `answer ${i}` },
+    ]).flat(),
+    { role: "user", content: [...live(`question ${n}`).content, ...(notice ? [{ type: "text", text: "3 tool calls left" }] : [])] },
+  ]
+  const session = { "x-opencode-session": "edited-history" }
+
+  it("marks the end of the history and keeps that prefix on the next question", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    for (const n of [2, 3]) expect((await post(app, turn(n), session)).status).toBe(200)
+    const [first, second] = [blocksOf(0), blocksOf(1)]
+    const at = first.findIndex(block => block.cache_control)
+    expect(first.filter(block => block.cache_control)).toHaveLength(1)
+    expect(first[at]!.text).toContain("answer 1")
+    const text = (blocks: Block[]) => blocks.map(block => block.text)
+    expect(text(second).slice(0, at + 1)).toEqual(text(first).slice(0, at + 1))
+    expect(second.find(block => block.cache_control)!.text).toContain("answer 2")
+    expect(text(second).at(-1)).toContain("3 tool calls left")
+  })
+
+  it("gives the breakpoint and the CLI one lifetime", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const marker = (index: number) => blocksOf(index).find(block => block.cache_control)!.cache_control
+    await post(app, turn(2), { "x-opencode-session": "ttl-default" })
+    expect(marker(0)).toEqual({ type: "ephemeral", ttl: "1h" })
+    expect(capturedOptions[0].env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe("1h")
+
+    await post(app, turn(2), { "x-opencode-session": "ttl-header", "x-meridian-cache-ttl": "5m" })
+    expect(marker(1)).toEqual({ type: "ephemeral" })
+    expect(capturedOptions[1].env.FORCE_PROMPT_CACHING_5M).toBe("1")
+
+    process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m"
+    await post(app, turn(2), { "x-opencode-session": "ttl-operator" })
+    expect(marker(2)).toEqual({ type: "ephemeral" })
+    expect(capturedOptions[2].env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe("5m")
+  })
+
+  it("keeps the lifetime when the replay is retried after an overflow", async () => {
+    overflowFailures = 1
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    // Long enough for the retry to have something to drop.
+    const long = turn(8).map(m => m.role === "assistant" ? { ...m, content: "я".repeat(20_000) } : m)
+    expect((await post(app, long, session)).status).toBe(200)
+    expect(capturedOptions).toHaveLength(2)
+    for (const index of [0, 1]) {
+      expect(blocksOf(index).find(block => block.cache_control)!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+      expect(capturedOptions[index].env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe("1h")
+    }
+  })
+
+  it("keeps the plain replay when the client marks no message", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, [...turn(2).slice(0, -1), { role: "user", content: "question 2" }], session)
+    expect(typeof capturedPrompts[0]).toBe("string")
+    expect(capturedOptions[0].env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBeUndefined()
+  })
+})
+
 describe("stateless client with a trailing injected block (#712)", () => {
   const INJECTED_ASSISTANT = { role: "assistant", content: "[post-history instructions]" }
   const PREFILL = { role: "user", content: "思考已结束。" }

@@ -221,7 +221,7 @@ import { inspectExecutionHistory } from "./executionHistory"
 import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
-import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
+import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse, replayCacheTtl } from "./cacheTtl"
 import { authKeepaliveTargets, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, type ResolvedProfile } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
@@ -4138,7 +4138,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // below). Other requests may also opt in to the same pin with
         // x-meridian-cache-ttl.
         const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
-        const requestEnvOverrides = cacheTtlEnv
+        let requestEnvOverrides = cacheTtlEnv
           ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
         // A cold side-call fork resumes without the 5-minute pin (forkCold).
@@ -5768,21 +5768,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const resumeDelta = promptTurns.map((t: { text: string }) => t.text).filter(Boolean).join("\n\n") || ""
           textPrompt = isResume ? resumeDelta : frameReplayTurns(promptTurns)
           // An auxiliary request that is not forked replays fresh, often every
-          // few seconds over the same growing history. The same text split into
+          // few seconds over the same growing history. So does every new turn
+          // of a conversation whose client edits what it already sent, such as
+          // dropping a finished turn's tool rounds; there the client's own
+          // message breakpoints ask for caching. The same text split into
           // blocks, with one breakpoint at the client's reusable prefix, lets
           // the next one read that prefix from cache instead of rewriting it.
           // One SDK input: several would be answered as several turns.
-          if (!isResume && independentCause === "auxiliary-request" && !promptCachingDisabled({ ...profileEnv, ...envOverrides })
+          const cacheableReplay = independentCause === "auxiliary-request"
+            || (independentCause === undefined && replayMessages.some((m: { content: any }) =>
+              Array.isArray(m.content) && m.content.some((block: any) => Boolean(block?.cache_control))))
+          if (!isResume && cacheableReplay && !promptCachingDisabled({ ...profileEnv, ...envOverrides })
             // Loaded settings files can set the same switch through their
             // `env`, which only the CLI resolves; skip the breakpoint then.
             && settingSources.length === 0) {
+            const replayTtl = replayCacheTtl(
+              { ...profileEnv, ...envOverrides },
+              profile.type === "claude-max" && !profileDrawsExtraUsage(profile.id),
+            )
             const blocks = layoutReplayBlocks(replayMessages.map((m: { role: string; content: any }) => {
               if (m.role !== "assistant") return { role: m.role, parts: flattenUserContentParts(m.content, sanitizeOpts, toolIndex, renderReplayToolName) }
               const assistantText = flattenAssistantContent(m.content, renderReplayToolName)
               const clientMarked = Array.isArray(m.content) && m.content.some((block: any) => Boolean(block?.cache_control))
               return { role: "assistant", parts: assistantText ? [{ text: `[Assistant: ${assistantText}]`, clientMarked }] : [] }
-            }))
+            }), replayTtl.ttl)
             if (blocks.some((block) => block.cache_control)) {
+              // Fallback queries reuse this prompt with the request's env.
+              requestEnvOverrides = { ...requestEnvOverrides, ...replayTtl.env }
+              envOverrides = { ...envOverrides, ...replayTtl.env }
               structuredMessages = [{ type: "user", message: { role: "user", content: blocks }, parent_tool_use_id: null }]
             }
           }

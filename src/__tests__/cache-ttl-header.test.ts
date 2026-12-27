@@ -10,7 +10,7 @@ import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
 import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
 
-const { cacheTtlFromHeader, CACHE_TTL_HEADER } = await import("../proxy/cacheTtl")
+const { cacheTtlFromHeader, replayCacheTtl, CACHE_TTL_HEADER } = await import("../proxy/cacheTtl")
 
 describe("cacheTtlFromHeader", () => {
   it("adds nothing without a value", () => {
@@ -27,6 +27,27 @@ describe("cacheTtlFromHeader", () => {
     expect(cacheTtlFromHeader("1h")).toEqual({ ok: false })
     expect(cacheTtlFromHeader("300")).toEqual({ ok: false })
     expect(cacheTtlFromHeader("5m, 5m")).toEqual({ ok: false })
+  })
+})
+
+describe("replayCacheTtl", () => {
+  const pinned = (ttl: "5m" | "1h") => ({ ttl, env: { CLAUDE_CODE_PROMPT_CACHE_TTL: ttl } })
+
+  it("follows the billing when nothing chooses a lifetime", () => {
+    expect(replayCacheTtl({}, true)).toEqual(pinned("1h"))
+    expect(replayCacheTtl({}, false)).toEqual(pinned("5m"))
+  })
+
+  it("keeps a five-minute pin over everything else", () => {
+    expect(replayCacheTtl({ FORCE_PROMPT_CACHING_5M: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, true))
+      .toEqual({ ttl: "5m", env: {} })
+  })
+
+  it("keeps the operator's choice, and ignores a value the CLI would ignore", () => {
+    expect(replayCacheTtl({ CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", ENABLE_PROMPT_CACHING_1H: "1" }, true)).toEqual(pinned("5m"))
+    expect(replayCacheTtl({ CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, false)).toEqual(pinned("1h"))
+    expect(replayCacheTtl({ ENABLE_PROMPT_CACHING_1H: "true" }, false)).toEqual(pinned("1h"))
+    expect(replayCacheTtl({ CLAUDE_CODE_PROMPT_CACHE_TTL: "2h" }, false)).toEqual(pinned("5m"))
   })
 })
 

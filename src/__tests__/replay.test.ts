@@ -358,6 +358,14 @@ describe("cache-friendly replay layout", () => {
     }
   })
 
+  it("gives the breakpoint the lifetime it is told, and none by default", () => {
+    const turns = [{ role: "user", parts: [part("q1")] }, { role: "assistant", parts: [part("a1")] }, { role: "user", parts: [part("q2")] }]
+    const control = (ttl?: "5m" | "1h") => layoutReplayBlocks(turns, ttl).find(b => b.cache_control)?.cache_control
+    expect(control()).toEqual({ type: "ephemeral" })
+    expect(control("5m")).toEqual({ type: "ephemeral" })
+    expect(control("1h")).toEqual({ type: "ephemeral", ttl: "1h" })
+  })
+
   it("falls back to the end of the history without client markers, and to no marker without history", () => {
     const turns = [{ role: "user", parts: [part("q1")] }, { role: "assistant", parts: [part("a1")] }, { role: "user", parts: [part("caption")] }]
     expect(marked(layoutReplayBlocks(turns))).toEqual([1])
