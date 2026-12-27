@@ -758,7 +758,7 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
     })).toBe(false)
   })
 
-  it("enforces weeklyReserve on seven_day marks and blocks on newer/unrelated/overage SDK rejections", () => {
+  it("enforces weeklyReserve on seven_day marks and blocks on newer/unrelated SDK rejections", () => {
     const now = T0 + 10_000
     const observedAt = T0 + 5_000
     const base = { mark: weeklyMark, modelScoped: false, observedAt, sdkEntries: [], now }
@@ -790,12 +790,6 @@ describe("quota mark recovery metadata and eligibility (#1632)", () => {
       ...base,
       windows,
       sdkEntries: [{ rateLimitType: "five_hour", status: "rejected", utilization: 1, resetsAt: T0 + 3600_000, observedAt: T0 }],
-    })).toBe(false)
-    // Live overage rejection blocks profile-wide mark
-    expect(canClearQuotaMarkFromUsage({
-      ...base,
-      windows,
-      sdkEntries: [{ rateLimitType: "seven_day", status: "allowed", overageStatus: "rejected", overageResetsAt: T0 + 3 * DAY, observedAt: T0 }],
     })).toBe(false)
     // Expired SDK rejection is ignored
     expect(canClearQuotaMarkFromUsage({

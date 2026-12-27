@@ -4431,6 +4431,40 @@ describe("external quota reset recovery (#1632)", () => {
     }
   }, 20_000)
 
+  it("lifts a weekly bench on an account whose Extra Usage is unavailable", async () => {
+    const start = Date.now()
+    const weeklyReset = start + 3 * 24 * 60 * 60_000
+    const nowSpy = spyOn(Date, "now").mockReturnValue(start)
+    try {
+      rateLimitStore.record("work", {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        utilization: 1,
+        resetsAt: weeklyReset,
+        overageStatus: "rejected",
+        overageDisabledReason: "org_level_disabled",
+      }, start)
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      expect((await post(app, {}, "conv-overage-unavailable")).status).toBe(200)
+      await waitForRefinement()
+      expect((await health(app)).exhausted.map(e => e.id)).toEqual(["work"])
+
+      const later = start + 60 * 60_000
+      nowSpy.mockReturnValue(later)
+      __setFetchOAuthUsageOverride(async () => ({
+        windows: [{ type: "seven_day", utilization: 0, resetsAt: weeklyReset }],
+        extraUsage: null,
+        bankedResets: null,
+        fetchedAt: later,
+      }))
+      await app.fetch(new Request("http://localhost/v1/usage/quota/all"))
+      expect((await health(app)).exhausted).toEqual([])
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
   it("lifts a weekly bench via GET /v1/usage/quota/all and preserves unrelated profiles", async () => {
     const start = Date.now()
     const weeklyReset = start + 3 * 24 * 60 * 60_000

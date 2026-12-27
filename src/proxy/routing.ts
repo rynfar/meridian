@@ -567,8 +567,6 @@ export interface QuotaRecoverySdkEntry {
   status?: string
   utilization?: number | null
   resetsAt?: number
-  overageStatus?: string
-  overageResetsAt?: number
   observedAt: number
 }
 
@@ -639,13 +637,10 @@ export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boole
     const isMarkedBucket = entryType !== undefined && mark.buckets.includes(entryType)
     const liveWindowRejection = (entry.status === "rejected" || (entry.utilization ?? 0) >= 1)
       && (entry.resetsAt === undefined || entry.resetsAt > now)
-    const liveOverageRejection = entry.overageStatus === "rejected"
-      && (entry.overageResetsAt === undefined || entry.overageResetsAt > now)
     if (modelScoped) {
       if (isMarkedBucket && liveWindowRejection && entry.observedAt >= observedAt) return false
       continue
     }
-    if (liveOverageRejection) return false
     if (!liveWindowRejection) continue
     if (!isMarkedBucket || entry.observedAt >= observedAt) return false
   }
