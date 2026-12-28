@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { resetPendingLogins } from "../proxy/profileLogin"
@@ -67,12 +67,17 @@ describe("profile login routes", () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  function stubTokenEndpoint(makeResponse: () => Response) {
+  function stubTokenEndpoint(
+    makeResponse: () => Response,
+    profileBody: Record<string, unknown> = {
+      organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+    },
+  ) {
     const requests: Array<Record<string, unknown>> = []
     globalThis.fetch = Object.assign(
       async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         if (String(_input) === "https://api.anthropic.com/api/oauth/profile") {
-          return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          return Response.json(profileBody)
         }
         expect(String(_input)).toBe("https://platform.claude.com/v1/oauth/token")
         requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
@@ -284,6 +289,33 @@ describe("profile login routes", () => {
     expect(raw).not.toContain("already redeemed")
   })
 
+  it("429s a rate-limited exchange, keeps the login open, and accepts the retry", async () => {
+    const started = await post("/profiles/login/start", { profile: "personal" })
+    const { loginId } = await started.json() as { loginId: string }
+
+    const requests = stubTokenEndpoint(() => new Response(
+      JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "60" } },
+    ))
+
+    const res = await post("/profiles/login/complete", { loginId, code: "abc123" })
+    expect(res.status).toBe(429)
+    expect(res.headers.get("retry-after")).toBe("60")
+    const body = await res.json() as { code: string; retryable?: boolean; retryAfterSeconds?: number; error: string }
+    expect(body).toMatchObject({ code: "rate_limited", retryable: true, retryAfterSeconds: 60 })
+    expect(body.error).toContain("rate-limited")
+    expect(body.error).not.toMatch(/expire/i)
+    expect(body.error).not.toContain("Rate limited. Please try again later.")
+    expect(requests).toHaveLength(1)
+
+    stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }))
+    const retry = await post("/profiles/login/complete", { loginId, code: "abc123" })
+    expect(retry.status).toBe(200)
+  })
+
   // The three /profiles/* routes inherit requireAuth from the prefix rather
   // than registering it themselves — asserted rather than assumed. /callback
   // deliberately does not; see the next test.
@@ -417,6 +449,107 @@ describe("profile login routes", () => {
       const status = await get(`/profiles/login/status?loginId=${encodeURIComponent(loginId)}`)
       expect(status.status).toBe(200)
       expect(await status.json()).toEqual({ status: "completed", profileId: "personal" })
+    })
+
+    it.skipIf(skipOnDarwin)("429s a throttled callback, keeps the login waiting, and finishes on reload", async () => {
+      const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
+      const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
+      const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+
+      stubTokenEndpoint(() => new Response(
+        JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "60" } },
+      ))
+
+      const res = await get(`/callback?code=redirect-code&state=${encodeURIComponent(state)}`)
+      expect(res.status).toBe(429)
+      expect(res.headers.get("retry-after")).toBe("60")
+      const html = await res.text()
+      expect(html).toContain("rate-limited")
+      expect(html).not.toContain("redirect-code")
+      expect(html).not.toContain("Rate limited. Please try again later.")
+
+      const status = await get(`/profiles/login/status?loginId=${encodeURIComponent(loginId)}`)
+      expect(await status.json()).toMatchObject({ status: "waiting", profileId: "personal" })
+
+      stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }))
+      const retried = await get(`/callback?code=redirect-code&state=${encodeURIComponent(state)}`)
+      expect(retried.status).toBe(200)
+      expect((await get(`/profiles/login/status?loginId=${encodeURIComponent(loginId)}`)).status).toBe(200)
+    })
+
+    it.skipIf(skipOnDarwin)("refuses a callback sign-in for a different Claude account without changing credentials", async () => {
+      const dir = join(tempDir, "personal")
+      writeFileSync(join(dir, ".claude.json"), JSON.stringify({
+        oauthAccount: { emailAddress: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1" },
+      }))
+      writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+        claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 },
+      }))
+      const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
+      const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
+      const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+      stubTokenEndpoint(
+        () => new Response(JSON.stringify(TOKEN_RESPONSE), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+        {
+          account: { uuid: "acct-wrong", email: "wrong@example.com" },
+          organization: { uuid: "org-1", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
+        },
+      )
+
+      const res = await get(`/callback?code=wrong-account-code&state=${encodeURIComponent(state)}`)
+      expect(res.status).toBe(409)
+      const html = await res.text()
+      expect(html).toContain("Login failed")
+      expect(html).toContain("wrong@example.com")
+      expect(html).toContain("right@example.com")
+      expect(html).not.toContain("wrong-account-code")
+      expect(JSON.parse(readFileSync(join(dir, ".credentials.json"), "utf-8")).claudeAiOauth.accessToken)
+        .toBe("old-access")
+      const status = await get(`/profiles/login/status?loginId=${encodeURIComponent(loginId)}`)
+      expect(await status.json()).toMatchObject({ status: "failed", code: "account_mismatch" })
+    })
+
+    it.skipIf(skipOnDarwin)("refuses a callback login when the account identity cannot be verified, keeping credentials", async () => {
+      const dir = join(tempDir, "personal")
+      writeFileSync(join(dir, ".claude.json"), JSON.stringify({
+        oauthAccount: { emailAddress: "right@example.com", accountUuid: "acct-right", organizationUuid: "org-1" },
+      }))
+      writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+        claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 0 },
+      }))
+      const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
+      const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
+      const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+      globalThis.fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return new Response("upstream unavailable", { status: 503 })
+          }
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: originalFetch.preconnect },
+      )
+
+      const res = await get(`/callback?code=unverified-code&state=${encodeURIComponent(state)}`)
+      expect(res.status).toBe(502)
+      const html = await res.text()
+      expect(html).toContain("Login failed")
+      expect(html).toContain("could not verify")
+      expect(html).not.toContain("unverified-code")
+      expect(JSON.parse(readFileSync(join(dir, ".credentials.json"), "utf-8")).claudeAiOauth.accessToken)
+        .toBe("old-access")
+      const status = await get(`/profiles/login/status?loginId=${encodeURIComponent(loginId)}`)
+      expect(await status.json()).toMatchObject({ status: "failed", code: "account_unverified" })
     })
 
     it("renders an error page, not a success one, when the redirect brings a refusal", async () => {

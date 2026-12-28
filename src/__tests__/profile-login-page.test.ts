@@ -192,3 +192,212 @@ test("an older /profiles/list answer landing after a newer one is not drawn", as
   expect(drawn).toEqual(["newer"])
   expect(page.last()?.tag).toBe("newer")
 })
+
+
+// The real page's login panel and fallback functions, run against fixtures so
+// the waiting panel, click freshness check and fresh-paste fallback cannot
+// regress without the rendered page breaking.
+test("the automatic sign-in waiting panel keeps a paste box and a fresh code-page link", () => {
+  const value = runInNewContext(
+    [pageFunction("renderWaitingPanel"),
+      "renderWaitingPanel('socials', 'https://claude.example/loopback', 'https://claude.example/code')"].join("\n"),
+    { esc: (text: unknown) => String(text), PROFILE_INPUT_ATTRS: 'autocomplete="off"' },
+  )
+  expect(value).toContain('aria-label="Authorization code or callback URL"')
+  expect(value).toContain('onclick="submitLogin()"')
+  expect(value).toContain("Waiting for you to finish signing in")
+  expect(value).toContain('href="https://claude.example/code"')
+  expect(value).toContain('onclick="switchToPaste();return true;"')
+})
+
+test("a stale pre-minted link is refreshed on click instead of opening a dead state", () => {
+  const result = runInNewContext(
+    [pageDictionary("loginLinks"),
+      "var LOGIN_LINK_MIN_REMAINING_MS = 240000; var loginBlocked = null; var calls = [];",
+      pageFunction("loginLinkNeedsRefresh"),
+      "var refreshStaleLoginLink = () => calls.push('fresh');",
+      "loginLinks.socials = { loginId: 'stale', expiresAt: Date.now() - 1 };",
+      pageFunction("onLoginLinkClick"),
+      `var handled = onLoginLinkClick({ preventDefault: () => calls.push('prevented') }, 'socials');
+       ({ handled, calls });`].join("\n"),
+    { Date },
+  )
+  expect(result).toEqual({ handled: false, calls: ["prevented", "fresh"] })
+})
+
+test("a fresh link lets the browser follow its href and opens the waiting panel", () => {
+  const slot = { innerHTML: "" }
+  const context: Record<string, unknown> = {
+    loginSlot: () => slot,
+    cancelLogin() {},
+    bindPasteInput() {},
+    scheduleLoginPoll() {},
+    showLoginMessage() {},
+    refreshStaleLoginLink() { throw new Error("must not refresh a fresh link") },
+    esc: (text: unknown) => String(text),
+    PROFILE_INPUT_ATTRS: "",
+    Date,
+  }
+  const result = runInNewContext(
+    [pageDictionary("loginLinks"),
+      "var loopbackOk = true; var loginBlocked = null; var activeLogin = null;",
+      "var LOGIN_LINK_MIN_REMAINING_MS = 240000;",
+      "loginLinks.socials = { loginId: 'live', expiresAt: Date.now() + 600000, hosted: 'https://claude.example/code', loopback: 'https://claude.example/loopback' };",
+      pageFunction("loginLinkNeedsRefresh"), pageFunction("renderWaitingPanel"),
+      pageFunction("renderPastePanel"), pageFunction("renderOauthPanel"),
+      pageFunction("openLoginPanel"), pageFunction("onLoginLinkClick"),
+      "var handled = onLoginLinkClick({ preventDefault() { throw new Error('prevented'); } }, 'socials'); ({ handled, activeLogin });"].join("\n"),
+    context,
+  )
+  expect(result).toMatchObject({ handled: true, activeLogin: { profile: "socials", loginId: "live", mode: "redirect" } })
+  expect(slot.innerHTML).toContain('onclick="submitLogin()"')
+  expect(slot.innerHTML).toContain("https://claude.example/loopback")
+})
+
+test("a failed automatic sign-in falls back to a fresh code login with an explanatory note", async () => {
+  const slot = { innerHTML: "" }
+  const context: Record<string, unknown> = {
+    loginSlot: () => slot,
+    bindPasteInput() {},
+    applyLoginHrefs() {},
+    scheduleLoginPoll() {},
+    esc: (text: unknown) => String(text),
+    PROFILE_INPUT_ATTRS: "",
+    Date,
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        mode: "paste",
+        loginId: "fresh-login",
+        pasteAuthorizeUrl: "https://claude.example/new-code-page",
+        expiresAt: Date.now() + 600000,
+      }),
+    }),
+  }
+  const result = await runInNewContext(
+    [pageDictionary("loginLinks"), pageDictionary("mintingLinks"),
+      "var loginBlocked = null; var loopbackOk = null; var activeLogin = null;",
+      "activeLogin = { profile: 'socials', loginId: 'old', pasteUrl: 'https://old', mode: 'redirect', spent: true };",
+      pageFunction("renderOauthPanel"), pageFunction("renderPastePanel"),
+      pageFunction("mintLoginLink"), pageFunction("startFreshPasteLogin"),
+      "startFreshPasteLogin('socials', 'That sign-in is for the wrong account.').then(() => activeLogin);"].join("\n"),
+    context,
+  )
+  expect(result).toMatchObject({ profile: "socials", loginId: "fresh-login", mode: "paste", spent: false })
+  expect(slot.innerHTML).toContain("That sign-in is for the wrong account.")
+  expect(slot.innerHTML).toContain("https://claude.example/new-code-page")
+  expect(slot.innerHTML).toContain('onclick="submitLogin()"')
+})
+
+
+test("a paste losing the race to a completing callback follows the callback instead of stranding the panel", async () => {
+  const calls: string[] = []
+  const slot = {
+    querySelector(selector: string) {
+      return selector === ".login-input" ? { value: "pasted-code", focus() {} } : null
+    },
+    querySelectorAll() { return [] },
+  }
+  const context = {
+    activeLogin: { profile: "socials", loginId: "shared", mode: "paste", spent: false },
+    loginSlot: () => slot,
+    setLoginMsg: (text: string, kind: string) => calls.push(kind + ":" + text),
+    stopLoginPoll: () => calls.push("stopPoll"),
+    scheduleLoginPoll: () => calls.push("schedulePoll"),
+    finishLogin: () => calls.push("finishLogin"),
+    applyTerminalLoginFailure: (text: string) => calls.push("terminal:" + text),
+    fetch: async (url: string) => {
+      calls.push(String(url))
+      if (String(url).includes("/profiles/login/complete")) {
+        return { ok: false, json: async () => ({ code: "expired_login", error: "This login is no longer open." }) }
+      }
+      return { ok: true, json: async () => ({ status: "completed", profileId: "socials" }) }
+    },
+  }
+  await runInNewContext([
+    pageFunction("submitLogin"), pageFunction("reconcileFailedCompletion"), "submitLogin();",
+  ].join("\n"), context)
+  expect(calls).toContain("finishLogin")
+  expect(calls.some(call => call.startsWith("terminal:"))).toBe(false)
+  expect(calls.some(call => call.includes("/profiles/login/status"))).toBe(true)
+})
+
+test("a paste that loses to a callback still exchanging waits for its outcome", async () => {
+  const calls: string[] = []
+  const context = {
+    activeLogin: { profile: "socials", loginId: "shared", mode: "paste", spent: true },
+    setLoginMsg: (text: string, kind: string) => calls.push(kind + ":" + text),
+    scheduleLoginPoll: () => calls.push("schedulePoll"),
+    finishLogin: () => calls.push("finishLogin"),
+    applyTerminalLoginFailure: (text: string) => calls.push("terminal:" + text),
+    fetch: async () => ({ ok: true, json: async () => ({ status: "waiting", profileId: "socials" }) }),
+  }
+  await runInNewContext([
+    pageFunction("retainUncertainLogin"), pageFunction("reconcileFailedCompletion"),
+    "reconcileFailedCompletion('shared', 'This login is no longer open.');",
+  ].join("\n"), context)
+  expect(context.activeLogin.spent).toBe(false)
+  expect(calls).toContain("schedulePoll")
+  expect(calls.some(call => call.startsWith("busy:Completing"))).toBe(true)
+  expect(calls).not.toContain("finishLogin")
+})
+
+
+// Runs the real reconcile + poll functions when the immediate paste completion
+// failed, the status check is unavailable, and a later poll sees success.
+async function reconcileThenComplete(firstStatus: () => Promise<unknown>) {
+  const observed = { calls: [] as string[], finished: false, phase: 0 }
+  const context = {
+    activeLogin: null,
+    fetch: async () => {
+      if (observed.phase === 0) {
+        observed.phase = 1
+        return await firstStatus()
+      }
+      return { ok: true, status: 200, json: async () => ({ status: "completed", profileId: "socials" }) }
+    },
+    setLoginMsg: (text: string, kind: string) => observed.calls.push(kind + ":" + text),
+    scheduleLoginPoll: () => observed.calls.push("schedulePoll"),
+    stopLoginPoll: () => observed.calls.push("stopPoll"),
+    finishLogin: () => { observed.calls.push("finishLogin"); observed.finished = true },
+    applyTerminalLoginFailure: (text: string) => observed.calls.push("terminal:" + text),
+    renderLoginRetryPanel: () => observed.calls.push("retryPanel"),
+  }
+  const result = await runInNewContext([
+    pageFunction("reconcileFailedCompletion"), pageFunction("retainUncertainLogin"),
+    pageFunction("applyTerminalLoginFailure"), pageFunction("checkLoginStatus"),
+    "var activeLogin = { profile: 'socials', loginId: 'shared', mode: 'paste', spent: true };",
+    "reconcileFailedCompletion('shared', 'This login is no longer open.').then(async () => {",
+    "  var uncertain = { spent: activeLogin.spent, calls: observed.calls.slice() };",
+    "  await checkLoginStatus();",
+    "  return { uncertain, finished: observed.finished, activeLogin, calls: observed.calls.slice() };",
+    "});",
+  ].join("\n"), { ...context, observed })
+  return result as { uncertain: { spent: boolean; calls: string[] }; finished: boolean; calls: string[] }
+}
+
+test("an unavailable status check after a lost paste race keeps polling and finishes when the callback completes", async () => {
+  const result = await reconcileThenComplete(async () => { throw new Error("network down") })
+  expect(result.uncertain.spent).toBe(false)
+  expect(result.uncertain.calls.some(call => call.startsWith("terminal:"))).toBe(false)
+  expect(result.uncertain.calls.some(call => call === "schedulePoll")).toBe(true)
+  expect(result.uncertain.calls.some(call => call.startsWith("busy:"))).toBe(true)
+  expect(result.finished).toBe(true)
+  expect(result.calls).toContain("finishLogin")
+})
+
+for (const [label, firstStatus] of [
+  ["non-OK", async () => ({ ok: false, status: 502, json: async () => ({ error: "Bad gateway" }) })],
+  ["non-OK 410", async () => ({ ok: false, status: 410, json: async () => ({ error: "Login is no longer open" }) })],
+  ["malformed", async () => ({ ok: true, status: 200, json: async () => null })],
+  ["unknown status", async () => ({ ok: true, status: 200, json: async () => ({ status: "something-new" }) })],
+] as const) {
+  test(`a ${label} status response after a lost paste race keeps polling and finishes when the callback completes`, async () => {
+    const result = await reconcileThenComplete(firstStatus)
+    expect(result.uncertain.spent).toBe(false)
+    expect(result.uncertain.calls.some(call => call.startsWith("terminal:"))).toBe(false)
+    expect(result.uncertain.calls.some(call => call === "schedulePoll")).toBe(true)
+    expect(result.finished).toBe(true)
+    expect(result.calls).toContain("finishLogin")
+  })
+}

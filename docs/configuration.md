@@ -417,7 +417,7 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `POST /profiles/active` | Switch the active profile |
 | `POST /profiles/login/start` | Begin an OAuth login for a profile — returns the authorize URL (see [Re-authenticating from the web UI](profiles.md#from-the-web-ui-re-authenticate-a-profile-without-a-terminal)) |
 | `GET /profiles/login/status` | Poll a started login: `waiting`, `completed` or `failed` |
-| `POST /profiles/login/complete` | Finish that login with the code the user pasted back |
+| `POST /profiles/login/complete` | Finish that login with the code the user pasted back; refuses `409 account_mismatch` without changing credentials when the grant belongs to a different Claude account |
 | `GET /callback` | Anthropic's OAuth redirect target. **Not** behind `MERIDIAN_API_KEY` — the redirect carries no key; acts only on a single-use `state` minted by `/profiles/login/start` |
 | `GET /login`, `POST /login` | Admin browser sign-in when `MERIDIAN_API_KEY` is set: verifies the key once on a same-origin `POST` and issues an opaque revocable `meridian_session` cookie (admin UI routes only, never `/v1/messages` or `/antigravity/*`), redirecting to `next` (same-origin paths only); see [Signing in from a browser](#signing-in-from-a-browser) |
 | `POST /logout` | Revokes the active server-side admin session and clears the session cookie (same-origin `POST`) |

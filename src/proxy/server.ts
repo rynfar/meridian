@@ -13417,7 +13417,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         error: result.message,
         code: result.code,
         ...(result.retryable ? { retryable: true } : {}),
-      }, result.status as 400)
+        ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      }, result.status as 400, retryAfterHeaders(result.retryAfterSeconds ?? null))
     }
     // The auth-status cache holds a 60s "not logged in" answer for this profile;
     // drop it so /profiles/list reflects the login on the UI's next poll.
@@ -13452,7 +13453,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // credentials for this login.
       claudeLog("profile.login_failed", { reason: result.code, via: "callback" })
       plog(`[PROXY] Profile login callback failed: ${result.code}`)
-      return c.html(renderLoginCallbackPage({ ok: false, message: result.message }), result.status as 400)
+      return c.html(
+        renderLoginCallbackPage({ ok: false, message: result.message }),
+        result.status as 400,
+        retryAfterHeaders(result.retryAfterSeconds ?? null),
+      )
     }
     expireAuthStatusCache()
     clearStaleProfileHealth(result.profileId)
@@ -13516,7 +13521,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         error: result.message,
         code: result.code,
         ...(result.retryable ? { retryable: true } : {}),
-      }, result.status as 400)
+        ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      }, result.status as 400, retryAfterHeaders(result.retryAfterSeconds ?? null))
     }
     invalidateDiskProfileCache()
     // A profile that did not exist a moment ago has no cached auth answer, but

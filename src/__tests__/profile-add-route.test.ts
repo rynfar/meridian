@@ -271,6 +271,33 @@ describe("profile add routes", () => {
     expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
   })
 
+  it("429s a rate-limited exchange without leaking its body, and keeps the add retryable", async () => {
+    const { addId } = await startAdd("work")
+    const requests = stubTokenEndpoint(() => new Response(
+      JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "60" } },
+    ))
+
+    const res = await post("/profiles/add/complete", { addId, code: "abc123" })
+    expect(res.status).toBe(429)
+    expect(res.headers.get("retry-after")).toBe("60")
+    const body = await res.json() as { code: string; retryable?: boolean; retryAfterSeconds?: number; error: string }
+    expect(body).toMatchObject({
+      code: "rate_limited",
+      retryable: true,
+      retryAfterSeconds: 60,
+    })
+    expect(body.error).toContain("rate-limited")
+    expect(body.error).not.toMatch(/expire/i)
+    expect(body.error).not.toContain("Rate limited. Please try again later.")
+    expect(requests).toHaveLength(1)
+    expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+
+    stubOkToken()
+    const retry = await post("/profiles/add/complete", { addId, code: "abc123" })
+    expect(retry.status).toBe(200)
+  })
+
   // Both routes sit under the /profiles/* prefix, so they inherit requireAuth
   // rather than needing their own registration — asserted rather than assumed.
   it("requires the API key on both routes when one is configured", async () => {

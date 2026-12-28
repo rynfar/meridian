@@ -340,6 +340,123 @@ describe("profileAdd", () => {
       expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
     })
 
+    it("retries a rate-limited token exchange and finishes with the same code", async () => {
+      const { addId } = start("work")
+      const requests: Array<{ body: TokenRequest; headers: Headers }> = []
+      let calls = 0
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          requests.push({
+            body: JSON.parse(String(init?.body ?? "{}")) as TokenRequest,
+            headers: new Headers(init?.headers),
+          })
+          calls++
+          if (calls === 1) {
+            return new Response(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited." } }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "0" },
+            })
+          }
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+
+      const result = await completeProfileAdd({ addId, input: "abc123", fetchFn })
+      expect(result.ok).toBe(true)
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.body).toEqual(requests[0]!.body)
+      // The token endpoint request carries the Claude Code OAuth client identity.
+      expect(requests[0]!.headers.get("anthropic-beta")).toBe("oauth-2025-04-20")
+      expect(requests[0]!.headers.get("user-agent")).toContain("external, cli")
+      expect(profilesJson().map(p => p.id)).toEqual(["work"])
+      expect(pendingAddCount()).toBe(0)
+    })
+
+    it("keeps the pending creation open when Anthropic keeps rate-limiting, then accepts the same add id", async () => {
+      const { addId } = start("work")
+      const requests: TokenRequest[] = []
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          if (requests.length > 0) {
+            expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+          }
+          requests.push(JSON.parse(String(init?.body ?? "{}")) as TokenRequest)
+          return new Response(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited." } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+      // A long Retry-After must be reported, not slept through inside the request.
+      const result = await completeProfileAdd({
+        addId,
+        input: "abc123",
+        fetchFn,
+        sleepFn: async () => { throw new Error("must not sleep for a long Retry-After") },
+      })
+      expect(result).toMatchObject({
+        ok: false,
+        code: "rate_limited",
+        status: 429,
+        retryable: true,
+        retryAfterSeconds: 120,
+      })
+      if (result.ok) throw new Error("expected a throttle")
+      expect(result.message).toContain("rate-limited")
+      expect(result.message).not.toMatch(/expire/i)
+      expect(requests).toHaveLength(1)
+      expect(pendingAddCount()).toBe(1)
+      expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+
+      const retry = await completeProfileAdd({ addId, input: "abc123", fetchFn: okTokenFetch().fetchFn })
+      expect(retry.ok).toBe(true)
+      expect(pendingAddCount()).toBe(0)
+      expect(profilesJson().map(p => p.id)).toEqual(["work"])
+    })
+
+    it("bounds rate-limit retries and reports the default wait instead of burning the sign-in", async () => {
+      const { addId } = start("work")
+      let calls = 0
+      const delays: number[] = []
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          calls++
+          return new Response(JSON.stringify({ error: "rate_limit_error" }), { status: 429 })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+      const result = await completeProfileAdd({
+        addId,
+        input: "abc123",
+        fetchFn,
+        sleepFn: async ms => { delays.push(ms) },
+      })
+      expect(result).toMatchObject({
+        ok: false,
+        code: "rate_limited",
+        status: 429,
+        retryable: true,
+        retryAfterSeconds: 60,
+      })
+      expect(calls).toBe(4)
+      expect(delays).toEqual([500, 1000, 2000])
+      expect(pendingAddCount()).toBe(1)
+    })
+
     it.skipIf(skipOnDarwin)("creates the profile from a bare code", async () => {
       const { addId } = start("work")
       const { fetchFn, requests } = okTokenFetch()

@@ -2063,6 +2063,7 @@ curl -s -X PUT -H 'Content-Type: application/json' -d '{"checkForUpdates":false}
 | P8 | [Profile: Settings Persistence](#p8-profile-settings-persistence) | `settings.json` updated on switch; CLI `meridian profile list` reflects state | - |
 | P9 | [Profile: Health Reflects Active](#p9-profile-health-reflects-active) | `/health` email changes when active profile changes | - |
 | P10 | [Profile: Telemetry Records After Switch](#p10-profile-telemetry-records-after-switch) | Requests on both profiles appear in `/telemetry/requests` | - |
+| P11 | [Profile: Browser Login](#p11-profile-browser-login) | **Automated**: `node scripts/e2e-browser-login.mjs` — built server, real Chromium, local stand-in for Anthropic. Another account never replaces a profile's login; a failed redirect finishes on the code page | - |
 
 ---
 
@@ -4911,6 +4912,22 @@ print(f'Modes seen: {modes}  PASS')
 **Pass criteria:**
 - At least 2 new telemetry request records after the two requests
 - Both streaming and non-streaming modes recorded
+
+---
+
+## P11: Profile Browser Login
+
+**Verifies:** **Log in from browser** on `/profiles` finishes through the redirect, falls back to the code page when the redirect cannot finish, and never stores a sign-in for a different or unverifiable account.
+
+```bash
+npm run build
+node scripts/e2e-browser-login.mjs                                # --chrome=<path> when none is found
+node scripts/e2e-browser-login.mjs --baseline-root=<built 1.101.0> # also shows the login being replaced there
+```
+
+No account is needed: the browser and the server both reach a local stand-in that checks the PKCE verifier and the redirect URI. To check against Anthropic itself, start a built Meridian with an empty `MERIDIAN_CONFIG_DIR`, sign a new profile in, then sign in again as a second account.
+
+**Pass criteria:** every line starts with `ok`. Live, the second sign-in says which account was expected and `.credentials.json` keeps its bytes.
 
 ---
 
