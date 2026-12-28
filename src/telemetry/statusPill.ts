@@ -8,6 +8,8 @@
  *
  * Shutdown and offline status retain authority. Native-Claude transport
  * observations apply only to Claude, including on combined-provider instances.
+ * A plain Offline/Degraded pill carries `/health`'s string `error` as its
+ * detail; see the telemetry-ui spec for precedence.
  */
 
 export interface StatusPillView {
@@ -32,12 +34,9 @@ export function statusPillView(health: unknown): StatusPillView {
 
   if (!isRecord(health)) return { tone: "unhealthy", text: "Offline", title: "", alert: null }
   const tone = health.status === "healthy" ? "healthy" : health.status === "degraded" ? "degraded" : "unhealthy"
-  const plain: StatusPillView = {
-    tone,
-    text: tone === "healthy" ? "Operational" : tone === "degraded" ? "Degraded" : "Offline",
-    title: "",
-    alert: null,
-  }
+  const text = tone === "healthy" ? "Operational" : tone === "degraded" ? "Degraded" : "Offline"
+  const reason = tone !== "healthy" && typeof health.error === "string" ? health.error.trim() : ""
+  const plain: StatusPillView = { tone, text, title: reason ? text + ": " + reason : "", alert: null }
   if (health.status === "draining") {
     return { tone: "unhealthy", text: "Draining", title: "Meridian is shutting down; route new requests to another instance.", alert: null }
   }

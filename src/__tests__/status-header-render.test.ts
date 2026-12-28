@@ -89,6 +89,20 @@ describe("shared status rendering at phone width", () => {
     expect(f.panel.hidden).toBe(true)
   })
 
+  it("opens a plain Offline pill to the instance's reason as text", () => {
+    const f = fixture()
+    f.render({ status: "unhealthy", error: "Not logged in. Run: claude login" })
+    expect(f.text.textContent).toBe("Offline")
+    expect(f.button.disabled).toBe(false)
+    expect(f.button.attributes.get("aria-label")).toBe("Offline; status details")
+    f.button.dispatchEvent(new Event("click"))
+    expect(f.panel.hidden).toBe(false)
+    expect(f.panel.textContent).toBe("Offline: Not logged in. Run: claude login")
+    f.render({ status: "healthy" })
+    expect(f.button.disabled).toBe(true)
+    expect(f.panel.hidden).toBe(true)
+  })
+
   it("does not let stale health overwrite the current status or opt-in hostname", () => {
     const f = fixture()
     f.render({ status: "draining", hostname: "current.example" }, 2, 2)

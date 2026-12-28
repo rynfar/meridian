@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from "bun:test"
 import { statusPillView } from "../telemetry/statusPill"
+import { chatGptVerdict, combineBackendVerdicts } from "../proxy/chatgpt/health"
 
 const UNREACHABLE = {
   state: "unreachable",
@@ -102,5 +103,44 @@ describe("status pill provider and shutdown composition", () => {
       lastErrorKind: { toString: null, valueOf: null } } } })
     expect(malformed.title).toContain("Last error: connection")
     expect(statusPillView([ { status: "healthy" } ]).text).toBe("Offline")
+  })
+})
+
+describe("status pill reason from /health error", () => {
+  const DRAINING = "Meridian is shutting down; route new requests to another instance."
+
+  it("gives a plain Offline or Degraded pill the instance's own reason", () => {
+    expect(statusPillView({ status: "unhealthy", error: "Not logged in. Run: claude login" }))
+      .toEqual({ tone: "unhealthy", text: "Offline", title: "Offline: Not logged in. Run: claude login", alert: null })
+    expect(statusPillView({ status: "degraded", upstream: { claude: { ...UNREACHABLE, state: "ok" } }, error: "Could not verify auth status" }))
+      .toEqual({ tone: "degraded", text: "Degraded", title: "Degraded: Could not verify auth status", alert: null })
+    const pool = combineBackendVerdicts({
+      claude: { status: "healthy" },
+      chatgpt: chatGptVerdict({ mode: "owned", serving: true, accounts: 2, eligible: 2, ready: 0, unavailable: {} }),
+    })
+    expect(statusPillView({ status: pool.status, error: pool.error }).title).toBe("Degraded: " + pool.error)
+  })
+
+  it("keeps draining and Claude transport detail ahead of the reason", () => {
+    expect(statusPillView({ status: "draining", error: "Not logged in. Run: claude login" }).title).toBe(DRAINING)
+    for (const state of ["unreachable", "probing"]) {
+      const view = statusPillView({ status: "degraded", backend: "combined", upstream: { claude: { ...UNREACHABLE, state } }, error: "ChatGPT: reason" })
+      expect(view.alert).not.toBeNull()
+      expect(view.title).not.toContain("ChatGPT: reason")
+    }
+  })
+
+  it("adds nothing to a healthy pill or to an error that is not display text", () => {
+    expect(statusPillView({ status: "healthy", error: "stale reason" })).toEqual({ tone: "healthy", text: "Operational", title: "", alert: null })
+    expect(statusPillView({ status: "degraded", error: "  " }).title).toBe("")
+    for (const error of [5, ["a"], null]) expect(statusPillView({ status: "unhealthy", error }).title).toBe("")
+    // The Antigravity backend's /health failure body nests a raw exception message.
+    const failure = statusPillView({ type: "error", error: { type: "api_error", message: "spawn agy ENOENT /private/path" } })
+    expect(failure).toEqual({ tone: "unhealthy", text: "Offline", title: "", alert: null })
+  })
+
+  it("carries the reason through the serialized header copy", () => {
+    const rebuilt = new Function(`return (${statusPillView.toString()})`)() as typeof statusPillView
+    expect(rebuilt({ status: "unhealthy", error: "Not logged in. Run: claude login" }).title).toBe("Offline: Not logged in. Run: claude login")
   })
 })
