@@ -154,8 +154,10 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `markedAt`, it lifts the mark through the shared health-clear path when every
   offending bucket is explicitly observed below 100% (and below any configured
   `weeklyReserve` threshold for `seven_day`), no live account-wide window is
-  still exhausted, and no live blocking SDK or overage rejection remains
-  (ignoring pre-reading SDK entries for the cleared bucket). Overlapping
+  still exhausted, and no live blocking SDK rejection remains (ignoring
+  pre-reading SDK entries for the cleared bucket). `overageStatus` is not
+  considered: `rejected` only says that Extra Usage is unavailable, not that the
+  plan allowance is spent. Overlapping
   unidentified quota refusals (merged in either order) keep
   `unidentifiedQuotaUntil` live and block both usage-based lifting and
   benched-profile refresh until that expiry passes; expired
