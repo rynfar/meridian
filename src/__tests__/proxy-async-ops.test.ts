@@ -137,6 +137,59 @@ describe("proxy async ops", () => {
     expect(errors.some((line) => line.includes("Could not verify Claude auth status"))).toBe(true)
   })
 
+  it.skipIf(process.platform === "win32").each([0, 1])("serves unhealthy status and Profiles when Claude reports logout with exit %i", async (authExit) => {
+    const claude = join(configDir, "claude")
+    writeFileSync(claude, `#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = auth ] && [ "$2" = status ] || exit 2
+printf '%s\\n' '{"loggedIn":false}'
+exit ${authExit}
+`, { mode: 0o700 })
+    const preload = join(configDir, "file-credentials.ts")
+    writeFileSync(preload, `import { setCredentialStorePlatformForTests } from ${JSON.stringify(new URL("../proxy/tokenRefresh.ts", import.meta.url).href)}
+setCredentialStorePlatformForTests("linux")
+`)
+    const cli = join(import.meta.dir, "../../bin/cli.ts")
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--preload", preload, cli], {
+      cwd: configDir,
+      env: {
+        HOME: configDir, PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: configDir,
+        MERIDIAN_CONFIG_DIR: configDir, MERIDIAN_SESSION_DIR: join(configDir, "sessions"),
+        MERIDIAN_CLAUDE_PATH: claude, MERIDIAN_CREDENTIALS_READONLY: "1", MERIDIAN_NO_UPDATE_CHECK: "1",
+        MERIDIAN_HOST: "127.0.0.1", MERIDIAN_PORT: "0",
+      },
+      stdout: "pipe", stderr: "pipe", timeout: 10_000, killSignal: "SIGKILL",
+    })
+    const stderr = child.stderr.text()
+    const stdout = child.stdout.pipeThrough(new TextDecoderStream()).getReader()
+    let warnings: string
+    try {
+      let output = ""
+      let origin: string | undefined
+      while (!origin) {
+        const { done, value } = await stdout.read()
+        if (done) throw new Error(`Meridian exited before listening (exit ${await child.exited}):\n${await stderr}`)
+        output += value
+        origin = /^Meridian running at (http:\/\/127\.0\.0\.1:\d+)\r?\n/m.exec(output)?.[1]
+      }
+      const options = { redirect: "manual", signal: AbortSignal.timeout(6_000) } as const
+      const health = await fetch(new URL("/health", origin), options)
+      expect(health.status).toBe(503)
+      expect(await health.json()).toMatchObject({ auth: { loggedIn: false } })
+
+      const profiles = await fetch(new URL("/profiles", origin), options)
+      expect(profiles.status).toBe(200)
+      expect(profiles.headers.get("content-type")).toContain("text/html")
+      await profiles.body?.cancel()
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+      await child.exited
+      stdout.releaseLock()
+      warnings = await stderr
+    }
+    expect(warnings).toContain("claude login")
+    expect(warnings).not.toContain("Could not verify Claude auth status")
+  }, 15_000)
+
   it("skips the CLI pre-flight auth check when profiles are configured", async () => {
     writeFileSync(join(configDir, "profiles.json"), JSON.stringify([{ id: "p", claudeConfigDir: join(configDir, "p") }]))
 
