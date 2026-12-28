@@ -19,6 +19,8 @@ import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery" 
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
+import { oauthUserAgent } from "./oauthUsage"
+import { parseRetryAfterMs, retryAfterSeconds } from "./retryAfter"
 import {
   checkOAuthAccountIdentity,
   fetchOAuthProfileFields,
@@ -68,6 +70,45 @@ const OAUTH_SCOPES = [
   "user:mcp_servers",
   "user:file_upload",
 ]
+
+/**
+ * Token-exchange retry policy.
+ *
+ * Anthropic's OAuth token endpoint documents 429 and 5xx as retryable with
+ * backoff, and a 429 arrives before the single-use code is redeemed — so
+ * failing the login immediately both wastes a still-valid code and sends the
+ * user through another browser round-trip from the same rate-limited address.
+ * The cap keeps one HTTP request bounded; a longer Retry-After is reported to
+ * the caller instead of holding the request open for it.
+ */
+export const OAUTH_EXCHANGE_MAX_ATTEMPTS = 4
+export const OAUTH_EXCHANGE_RETRY_BASE_DELAY_MS = 500
+export const OAUTH_EXCHANGE_RETRY_MAX_DELAY_MS = 8_000
+const OAUTH_TOKEN_BETA_HEADER = "oauth-2025-04-20"
+
+export function oauthRateLimitWaitText(seconds: number | undefined): string {
+  const total = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+    ? Math.ceil(seconds)
+    : 60
+  if (total >= 120) {
+    const minutes = Math.ceil(total / 60)
+    return `${minutes} minute${minutes === 1 ? "" : "s"}`
+  }
+  return `${total} second${total === 1 ? "" : "s"}`
+}
+
+function isRetryableOAuthExchangeStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599 && status !== 501)
+}
+
+function rateLimitedExchangeResult(status: number, retryAfterHeader: string | null): OAuthExchangeResult {
+  return {
+    ok: false,
+    reason: "rate_limited",
+    status,
+    retryAfterSeconds: retryAfterSeconds({ status: 429, upstreamRetryAfter: retryAfterHeader }) ?? 60,
+  }
+}
 
 function profilesConfigFile(): string {
   return configPath("profiles.json")
@@ -341,6 +382,7 @@ export type OAuthExchangeFailureReason =
   | "state_mismatch"
   | "request_failed"
   | "http_error"
+  | "rate_limited"
   | "invalid_response"
   | "missing_tokens"
   | "account_mismatch"
@@ -354,6 +396,8 @@ export type OAuthExchangeResult =
       reason: OAuthExchangeFailureReason
       status?: number
       detail?: string
+      /** For `rate_limited`: how long Anthropic's Retry-After asks the caller to wait. */
+      retryAfterSeconds?: number
       /** For `account_mismatch`: the account the token belongs to, and the one expected. */
       actualAccount?: OAuthAccountIdentity
       expectedAccount?: Partial<OAuthAccountIdentity>
@@ -387,6 +431,8 @@ export interface OAuthExchangeParams {
   expectedAccount?: Partial<OAuthAccountIdentity> | null
   /** Injectable for tests — defaults to global `fetch`. */
   fetchFn?: typeof fetch
+  /** Injectable for tests — defaults to a real timer. */
+  sleepFn?: (ms: number) => Promise<void>
 }
 
 /**
@@ -466,29 +512,67 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
   }
 
   const fetchFn = params.fetchFn ?? fetch
-  let response: Response
-  try {
-    response = await fetchFn(OAUTH_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        client_id: OAUTH_CLIENT_ID,
-        code: params.code,
-        redirect_uri: params.redirectUri ?? OAUTH_REDIRECT_URI,
-        code_verifier: params.codeVerifier,
-        state: params.returnedState ?? params.sessionState,
-      }),
-      signal: AbortSignal.timeout(30_000),
-    })
-  } catch (err) {
-    return { ok: false, reason: "request_failed", detail: err instanceof Error ? err.message : String(err) }
-  }
+  const sleepFn = params.sleepFn ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const requestBody = JSON.stringify({
+    grant_type: "authorization_code",
+    client_id: OAUTH_CLIENT_ID,
+    code: params.code,
+    redirect_uri: params.redirectUri ?? OAUTH_REDIRECT_URI,
+    code_verifier: params.codeVerifier,
+    state: params.returnedState ?? params.sessionState,
+  })
 
-  if (!response.ok) {
-    const body = await response.text().catch(() => "")
-    return { ok: false, reason: "http_error", status: response.status, detail: body.slice(0, 300) || undefined }
+  let response: Response | undefined
+  for (let attempt = 1; ; attempt++) {
+    let current: Response
+    try {
+      current = await fetchFn(OAUTH_TOKEN_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json, text/plain, */*",
+          "anthropic-beta": OAUTH_TOKEN_BETA_HEADER,
+          "User-Agent": oauthUserAgent(),
+        },
+        body: requestBody,
+        signal: AbortSignal.timeout(30_000),
+      })
+    } catch (err) {
+      return { ok: false, reason: "request_failed", detail: err instanceof Error ? err.message : String(err) }
+    }
+
+    if (current.ok) {
+      response = current
+      break
+    }
+
+    const status = current.status
+    const body = await current.text().catch(() => "")
+    const retryAfterHeader = current.headers.get("retry-after")
+    if (!isRetryableOAuthExchangeStatus(status)) {
+      return { ok: false, reason: "http_error", status, detail: body.slice(0, 300) || undefined }
+    }
+    if (attempt >= OAUTH_EXCHANGE_MAX_ATTEMPTS) {
+      return status === 429
+        ? rateLimitedExchangeResult(status, retryAfterHeader)
+        : { ok: false, reason: "http_error", status, detail: body.slice(0, 300) || undefined }
+    }
+    const hintedMs = parseRetryAfterMs(retryAfterHeader)
+    const delayMs = hintedMs ?? Math.min(
+      OAUTH_EXCHANGE_RETRY_MAX_DELAY_MS,
+      OAUTH_EXCHANGE_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
+    )
+    if (delayMs > OAUTH_EXCHANGE_RETRY_MAX_DELAY_MS) {
+      // Announcing the wait is useful; sleeping through a long rate-limit
+      // window inside one request is not. The caller keeps the sign-in open.
+      return status === 429
+        ? rateLimitedExchangeResult(status, retryAfterHeader)
+        : { ok: false, reason: "http_error", status, detail: body.slice(0, 300) || undefined }
+    }
+    claudeLog("auth.token_exchange_retry", { attempt, status, delayMs })
+    if (delayMs > 0) await sleepFn(delayMs)
   }
+  if (!response) return { ok: false, reason: "request_failed" }
 
   let tokenData: OAuthTokenResponse
   try {
@@ -601,6 +685,12 @@ async function completeManualOAuthLogin(
     case "http_error":
       console.error(`\x1b[31m✗ OAuth token exchange failed (${result.status}).\x1b[0m`)
       if (result.detail) console.error(`  ${result.detail}`)
+      break
+    case "rate_limited":
+      console.error(
+        `\x1b[31m✗ Anthropic rate-limited the sign-in (HTTP 429). `
+        + `Wait ${oauthRateLimitWaitText(result.retryAfterSeconds)} and try again.\x1b[0m`,
+      )
       break
     case "invalid_response":
       console.error(`\x1b[31m✗ OAuth token response was invalid: ${result.detail}\x1b[0m`)

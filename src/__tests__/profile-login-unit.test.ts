@@ -307,6 +307,91 @@ describe("profileLogin", () => {
       expect(pendingLoginCount()).toBe(1)
     })
 
+    it.skipIf(skipOnDarwin)("retries a rate-limited paste within the request and finishes the same login", async () => {
+      const started = startProfileLogin({ profiles, profileId: "personal" })
+      if (!started.ok) throw new Error("expected success")
+      let calls = 0
+      const requests: TokenRequest[] = []
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+          requests.push(JSON.parse(String(init?.body ?? "{}")) as TokenRequest)
+          calls++
+          if (calls === 1) {
+            return new Response(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited." } }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "0" },
+            })
+          }
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+
+      const result = await completeProfileLogin({ loginId: started.loginId, input: "abc123", fetchFn })
+      expect(result).toMatchObject({ ok: true, profileId: "personal" })
+      expect(requests).toHaveLength(2)
+      expect(requests[1]).toEqual(requests[0]!)
+      expect(pendingLoginCount()).toBe(0)
+    })
+
+    it("keeps a rate-limited login open and lets the same paste finish it after the wait", async () => {
+      const started = startProfileLogin({ profiles, profileId: "personal" })
+      if (!started.ok) throw new Error("expected success")
+      let calls = 0
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+          calls++
+          if (calls === 1) {
+            return new Response(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited." } }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "90" },
+            })
+          }
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+
+      const throttled = await completeProfileLogin({
+        loginId: started.loginId,
+        input: "abc123",
+        fetchFn,
+        sleepFn: async () => { throw new Error("must not sleep for a long Retry-After") },
+      })
+      expect(throttled).toMatchObject({
+        ok: false,
+        code: "rate_limited",
+        status: 429,
+        retryable: true,
+        retryAfterSeconds: 90,
+      })
+      if (throttled.ok) throw new Error("expected a throttle")
+      expect(throttled.message).toContain("rate-limited")
+      expect(throttled.message).not.toMatch(/expire/i)
+      expect(pendingLoginCount()).toBe(1)
+      expect(getProfileLoginStatus(started.loginId)).toMatchObject({ status: "waiting", profileId: "personal" })
+      expect(existsSync(join(tempDir, "personal", ".credentials.json"))).toBe(false)
+
+      const finished = await completeProfileLogin({ loginId: started.loginId, input: "abc123", fetchFn })
+      expect(finished).toMatchObject({ ok: true, profileId: "personal" })
+      expect(pendingLoginCount()).toBe(0)
+      expect(credentialsAt(join(tempDir, "personal")).accessToken).toBe("web-login-access-token")
+    })
+
     it("reports an upstream rejection without echoing the token endpoint's body", async () => {
       const started = startProfileLogin({ profiles, profileId: "personal" })
       if (!started.ok) throw new Error("expected success")
@@ -836,6 +921,51 @@ describe("profileLogin", () => {
 
       expect(result).toMatchObject({ ok: false, code: "no_code" })
       expect(requests).toHaveLength(0)
+    })
+
+    it.skipIf(skipOnDarwin)("keeps a rate-limited callback login open so a reload can finish it", async () => {
+      const started = startProfileLogin({ profiles, profileId: "personal", hostHeader: "127.0.0.1:3457" })
+      if (!started.ok) throw new Error("expected success")
+      const state = new URL(started.authorizeUrl).searchParams.get("state") ?? ""
+      let calls = 0
+      const fetchFn: typeof fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(input) === "https://api.anthropic.com/api/oauth/profile") {
+            return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          }
+          expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token")
+          calls++
+          if (calls === 1) {
+            return new Response(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limited." } }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "60" },
+            })
+          }
+          return new Response(JSON.stringify(TOKEN_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      )
+
+      const throttled = await completeProfileLoginFromCallback({ state, code: "redirect-code", fetchFn })
+      expect(throttled).toMatchObject({
+        ok: false,
+        code: "rate_limited",
+        status: 429,
+        retryable: true,
+        retryAfterSeconds: 60,
+      })
+      if (throttled.ok) throw new Error("expected a throttle")
+      expect(throttled.message).toContain("rate-limited")
+      expect(pendingLoginCount()).toBe(1)
+      expect(getProfileLoginStatus(started.loginId)).toMatchObject({ status: "waiting", profileId: "personal" })
+
+      const retried = await completeProfileLoginFromCallback({ state, code: "redirect-code", fetchFn })
+      expect(retried).toMatchObject({ ok: true, profileId: "personal" })
+      expect(pendingLoginCount()).toBe(0)
+      expect(credentialsAt(join(tempDir, "personal")).accessToken).toBe("web-login-access-token")
     })
 
     it.skipIf(skipOnDarwin)("is single-use — the same redirect replayed finds nothing", async () => {

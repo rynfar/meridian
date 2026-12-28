@@ -28,6 +28,7 @@ import {
   createProfileSlotAsync,
   exchangeAuthorizationCodeForCredentials,
   isValidProfileId,
+  oauthRateLimitWaitText,
   parseAuthorizationCodeInput,
   profileConfigDirFor,
   loadProfileIds,
@@ -65,6 +66,7 @@ export type AddErrorCode =
   | "expired_add"
   | "no_code"
   | "state_mismatch"
+  | "rate_limited"
   | "exchange_failed"
   | "write_failed"
   | "create_failed"
@@ -76,11 +78,14 @@ export interface AddFailure {
   message: string
   /**
    * The pending creation is still open — paste again, no second sign-in.
-   * Set exactly when the paste was rejected locally, before any code reached
-   * Anthropic. Same contract as `LoginFailure.retryable`, read by the same
+   * True when the paste was rejected locally before any code reached
+   * Anthropic, or when Anthropic rate-limited the request before redeeming
+   * the code. Same contract as `LoginFailure.retryable`, read by the same
    * page code.
    */
   retryable?: boolean
+  /** For a throttle: how long Anthropic's Retry-After asks the caller to wait. */
+  retryAfterSeconds?: number
 }
 
 export interface StartAddSuccess {
@@ -108,6 +113,8 @@ export interface CompleteAddParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  /** Injectable for tests — forwarded to the token-exchange retry loop. */
+  sleepFn?: (ms: number) => Promise<void>
 }
 
 function prune(now: number): void {
@@ -272,6 +279,7 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
     codeVerifier: pending.codeVerifier,
     claudeConfigDir,
     fetchFn: params.fetchFn,
+    sleepFn: params.sleepFn,
   })
 
   if (!exchange.ok) {
@@ -286,6 +294,20 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
         status: 400,
         message: "OAuth state did not match this sign-in. Paste the code from the tab this sign-in opened.",
         retryable: true,
+      }
+    }
+    if (exchange.reason === "rate_limited") {
+      // A 429 is answered before the single-use code is redeemed. Keep the
+      // reservation open so the same code can be retried after the wait.
+      pendingAdds.set(params.addId, pending)
+      return {
+        ok: false,
+        code: "rate_limited",
+        status: 429,
+        retryable: true,
+        retryAfterSeconds: exchange.retryAfterSeconds,
+        message: `Anthropic rate-limited this sign-in (HTTP 429). Wait ${oauthRateLimitWaitText(exchange.retryAfterSeconds)} `
+          + "and try again — nothing was created yet, and the same code can be tried again.",
       }
     }
     if (exchange.reason === "write_failed") {
@@ -303,7 +325,9 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
       code: "exchange_failed",
       status: 502,
       message: exchange.status
-        ? `Anthropic rejected the authorization code (HTTP ${exchange.status}). Codes expire quickly — start again.`
+        ? (exchange.status >= 500
+          ? `Anthropic's sign-in service answered HTTP ${exchange.status}. Wait a moment and start again.`
+          : `Anthropic rejected the authorization code (HTTP ${exchange.status}). Codes expire quickly — start again.`)
         : "Could not reach Anthropic to exchange the authorization code. Start again.",
     }
   }

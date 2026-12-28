@@ -34,6 +34,7 @@ import {
   createOAuthPkce,
   exchangeAuthorizationCodeForCredentials,
   expectedAccountForProfile,
+  oauthRateLimitWaitText,
   parseAuthorizationCodeInput,
   OAUTH_LOOPBACK_CALLBACK_PATH,
   OAUTH_REDIRECT_URI,
@@ -124,6 +125,7 @@ export type LoginErrorCode =
   | "login_denied"
   | "account_mismatch"
   | "account_unverified"
+  | "rate_limited"
   | "exchange_failed"
   | "write_failed"
 
@@ -135,12 +137,14 @@ export interface LoginFailure {
   /**
    * The login is still open — paste again, no second sign-in.
    *
-   * Set exactly when the paste was rejected locally, before any code reached
-   * Anthropic. The client reads this instead of matching on `code`, because
-   * only this module knows whether the session survived the attempt; a client
-   * re-deriving it from the code list would drift the moment a code is added.
+   * True when the paste was rejected locally before any code reached
+   * Anthropic, or when Anthropic rate-limited the request before redeeming
+   * the code (HTTP 429). The client reads this instead of matching on `code`,
+   * because only this module knows whether the session survived the attempt.
    */
   retryable?: true
+  /** For a throttle: how long Anthropic's Retry-After asks the caller to wait. */
+  retryAfterSeconds?: number
 }
 
 /** How the browser is expected to finish this login. */
@@ -210,6 +214,8 @@ export interface CompleteLoginParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  /** Injectable for tests — forwarded to the token-exchange retry loop. */
+  sleepFn?: (ms: number) => Promise<void>
 }
 
 export interface CallbackParams {
@@ -220,6 +226,8 @@ export interface CallbackParams {
   errorDescription?: string
   now?: number
   fetchFn?: typeof fetch
+  /** Injectable for tests — forwarded to the token-exchange retry loop. */
+  sleepFn?: (ms: number) => Promise<void>
 }
 
 export interface LoginStatusReport {
@@ -605,6 +613,7 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     redirectUri,
     expectedAccount: await pending.expectedAccount,
     fetchFn: params.fetchFn,
+    sleepFn: params.sleepFn,
   })
 
   if (result.ok) {
@@ -624,6 +633,14 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
       retryable: true,
       message: "OAuth state did not match this login. Paste the code from the tab this login opened.",
     }
+  }
+
+  if (result.reason === "rate_limited") {
+    // Anthropic throttles the token endpoint before redeeming the code. Keep
+    // the login open so the user can retry the same paste after the wait
+    // instead of repeating the browser sign-in from the same throttled host.
+    restore(params.loginId, pending)
+    return exchangeFailure(result, pending.profileId)
   }
 
   const failure = exchangeFailure(result, pending.profileId)
@@ -693,11 +710,20 @@ export async function completeProfileLoginFromCallback(
     redirectUri: pending.loopbackRedirectUri,
     expectedAccount: await pending.expectedAccount,
     fetchFn: params.fetchFn,
+    sleepFn: params.sleepFn,
   })
 
   if (result.ok) {
     finish(loginId, pending.profileId, now)
     return { ok: true, profileId: pending.profileId }
+  }
+
+  if (result.reason === "rate_limited") {
+    // The callback URL still carries the code; keeping the login open lets a
+    // reload after the wait finish it, or the Profiles page retry the same
+    // loopback URL from its paste box.
+    restore(loginId, pending)
+    return exchangeFailure(result, pending.profileId)
   }
 
   const failure = exchangeFailure(result, pending.profileId)
@@ -746,6 +772,17 @@ function exchangeFailure(
       message: `Signed in, but the credentials for "${profileId}" could not be written.`,
     }
   }
+  if (result.reason === "rate_limited") {
+    return {
+      ok: false,
+      code: "rate_limited",
+      status: 429,
+      retryable: true,
+      retryAfterSeconds: result.retryAfterSeconds,
+      message: `Anthropic rate-limited this sign-in (HTTP 429). Wait ${oauthRateLimitWaitText(result.retryAfterSeconds)} `
+        + "and try again — the sign-in is still open and the code has not been used.",
+    }
+  }
   // The token endpoint's own error body is deliberately not forwarded — it is
   // one-time-credential-adjacent and belongs nowhere near a rendered page.
   return {
@@ -753,7 +790,9 @@ function exchangeFailure(
     code: "exchange_failed",
     status: 502,
     message: result.status
-      ? `Anthropic rejected the authorization code (HTTP ${result.status}). Codes expire quickly — start the login again.`
+      ? (result.status >= 500
+        ? `Anthropic's sign-in service answered HTTP ${result.status}. Wait a moment and start the login again.`
+        : `Anthropic rejected the authorization code (HTTP ${result.status}). Codes expire quickly — start the login again.`)
       : "Could not reach Anthropic to exchange the authorization code. Start the login again.",
   }
 }

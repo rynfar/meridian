@@ -236,6 +236,19 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   uncertain panel state and keeps polling; only a definitive failed (or
   expired 410) status answer ends it. PKCE verifier custody, single-use
   `state` checks and the 10-minute TTL are unchanged.
+- **A throttled token exchange keeps the sign-in open.** Token-exchange
+  requests carry the Claude Code OAuth client identity
+  (`anthropic-beta: oauth-2025-04-20` and the bundled
+  `claude-cli/<version> (external, cli)` User-Agent) and retry HTTP 429 and
+  retryable 5xx responses with bounded backoff (4 attempts, exponential
+  backoff, honoring a `Retry-After` up to 8s; a longer hint stops retrying so
+  no request sleeps through a long window). An exhausted or long-throttled
+  exchange returns `rate_limited` (429) with the wait in seconds and restores
+  the pending login or add reservation; no credential or profile is written.
+  A 429 is answered before the single-use code is redeemed, so the same code
+  or callback URL may be retried after the wait. Terminal errors such as 400
+  `invalid_grant` are not retried and still consume the reservation. The HTTP
+  routes also send `Retry-After` when a wait is known.
 - **Only a record read for the current token is trusted.** The shown email
   comes from that account read in preference to `claude auth status`, whose
   cached email still names the previous account after a Meridian sign-in; a
