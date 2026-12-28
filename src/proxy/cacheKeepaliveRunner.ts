@@ -29,21 +29,28 @@ import {
   type CacheTierUsage,
 } from "./cacheKeepalive"
 import type { SemaphoreLease } from "./concurrency"
+import type { sharedPassthroughMcpServer } from "./passthroughTools"
 import { rateLimitStore } from "./rateLimitStore"
 import type { TokenUsage } from "./session/lineage"
 import type { TranscriptLocator } from "./sessionLifecycle"
 import { lookupSharedSessionResult } from "./sessionStore"
 import { computeCacheHitRate } from "./tokenUsage"
 
-/** What a beat needs to repeat a session's latest real request shape. */
+/**
+ * What a beat needs to repeat a session's latest real request shape.
+ *
+ * It outlives its request by hours, so it holds no function made in the
+ * request handler: that would keep the whole request in memory with it.
+ */
 export interface CacheKeepaliveRecipe {
   /** Durable mapping key; each beat resumes its current SDK session. */
   mappingKey: string
   /** Options of the latest real request, without per-attempt fields. */
   options: Options
-  /** A private MCP server for the beat. A server instance takes one
-   *  transport connection, and the session's next turn builds its own. */
-  createMcpServers: () => NonNullable<Options["mcpServers"]>
+  /** The turn's client tools, when it had any. Each beat takes a server of
+   *  its own from them: an instance serves one transport connection, and the
+   *  session's next turn builds its own. */
+  passthroughMcp?: Pick<ReturnType<typeof sharedPassthroughMcpServer>, "serverName" | "createServer">
   adapterName: string
   /** The account the mapping was published under. Beats never fail over. */
   profileId: string
@@ -124,6 +131,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
     const blocked = deps.accountBlock(recipe)
     if (blocked) return skip(blocked, "retry")
 
+    const { passthroughMcp } = recipe
     const abort = new AbortController()
     // Built before the permit is taken: nothing may throw between taking it
     // and handing it to the gated query, which releases it.
@@ -134,7 +142,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
         // A transcript near the context limit must not turn a beat into a
         // summarization request; the next real turn decides that.
         env: { ...recipe.options.env, DISABLE_AUTO_COMPACT: "1" },
-        mcpServers: recipe.createMcpServers(),
+        mcpServers: passthroughMcp ? { [passthroughMcp.serverName]: passthroughMcp.createServer() } : {},
         abortController: abort,
         resume: sessionId,
         forkSession: true,

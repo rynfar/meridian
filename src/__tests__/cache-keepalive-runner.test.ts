@@ -30,7 +30,6 @@ afterEach(() => {
 const recipe: CacheKeepaliveRecipe = {
   mappingKey: "ses_runner",
   options: { cwd },
-  createMcpServers: () => ({}),
   adapterName: "opencode",
   profileId: "default",
   profileType: "claude-max",
