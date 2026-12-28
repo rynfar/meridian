@@ -6021,15 +6021,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // subagent source under the primary key, which must keep its schedule.
       if (cacheKeepaliveKey && !isIndependentSession && !isSubagentRequest) {
         if (passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
-          const keepaliveMcp = passthroughMcp
           requestMeta.cacheKeepalive = {
             key: cacheKeepaliveKey,
             recipe: {
               mappingKey: profileSessionId,
-              createMcpServers: () => {
-                if (!keepaliveMcp) return {}
-                return { [keepaliveMcp.serverName]: keepaliveMcp.createServer() }
-              },
+              passthroughMcp,
               adapterName: adapter.name,
               profileId: profile.id,
               profileType: profile.type,
