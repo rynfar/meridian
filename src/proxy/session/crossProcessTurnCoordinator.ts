@@ -66,6 +66,12 @@ export interface CrossProcessTurnCoordinatorOptions {
   releaseRetryDelaysMs?: readonly number[]
   /** Wall-clock instant the host booted. Injected by tests. */
   bootTimeMs?: () => number
+  /**
+   * Disable filesystem cross-process turn locks for single-instance
+   * deployments where in-process SessionTurnCoordinator already serializes all
+   * turns on the shared session directory. Defaults to false.
+   */
+  disabled?: boolean
 }
 
 export interface CrossProcessTurnLease {
@@ -456,10 +462,14 @@ export class CrossProcessTurnCoordinator {
   private readonly retryDelayMs: number
   private readonly releaseRetryDelaysMs: readonly number[]
   private readonly recoveryPolicy: RecoveryPolicy
+  private readonly disabled: boolean
+  private rootInitialized = false
+  private rootInitPromise: Promise<void> | undefined
 
   constructor(root: string, options: CrossProcessTurnCoordinatorOptions = {}) {
     if (!root) throw new TypeError("root must not be empty")
     this.root = root
+    this.disabled = options.disabled === true
     this.acquireTimeoutMs = positiveFinite(
       options.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS,
       "acquireTimeoutMs",
@@ -489,14 +499,32 @@ export class CrossProcessTurnCoordinator {
 
   /** Whether any process holds the turn lock for key, or left it behind stale. */
   isHeld(key: string): boolean {
+    if (this.disabled) return false
     return existsSync(join(this.root, lockName(key)))
   }
 
   /** Try once without waiting or recovering a busy/dead lock. Used by maintenance. */
   async tryAcquireIdle(key: string): Promise<CrossProcessTurnLease | undefined> {
+    if (this.disabled) {
+      return { waitedMs: 0, stopHeartbeat: () => {}, release: () => Promise.resolve() }
+    }
     const arrivedAt = Date.now()
-    await this.initializeRoot()
+    await this.ensureRoot()
     return this.tryAcquire(join(this.root, lockName(key)), arrivedAt)
+  }
+
+  private async ensureRoot(): Promise<void> {
+    if (this.rootInitialized) return
+    if (!this.rootInitPromise) {
+      this.rootInitPromise = this.initializeRoot()
+        .then(() => {
+          this.rootInitialized = true
+        })
+        .finally(() => {
+          this.rootInitPromise = undefined
+        })
+    }
+    await this.rootInitPromise
   }
 
   private async initializeRoot(): Promise<void> {
@@ -510,11 +538,14 @@ export class CrossProcessTurnCoordinator {
 
   async acquire(key: string, signal?: AbortSignal): Promise<CrossProcessTurnLease> {
     if (signal?.aborted) throw abortError(signal.reason)
+    if (this.disabled) {
+      return { waitedMs: 0, stopHeartbeat: () => {}, release: () => Promise.resolve() }
+    }
 
     const arrivedAt = Date.now()
     const deadline = arrivedAt + this.acquireTimeoutMs
     const lockPath = join(this.root, lockName(key))
-    await this.initializeRoot()
+    await this.ensureRoot()
 
     while (true) {
       if (signal?.aborted) throw abortError(signal.reason)
@@ -547,6 +578,22 @@ export class CrossProcessTurnCoordinator {
   }
 
   private async tryAcquire(
+    lockPath: string,
+    arrivedAt: number,
+  ): Promise<CrossProcessTurnLease | undefined> {
+    try {
+      return await this.tryAcquireOnce(lockPath, arrivedAt)
+    } catch (error) {
+      if (!isErrno(error, "ENOENT")) throw error
+      // The cached turn-locks root was removed externally; re-create it once
+      // and retry the acquisition.
+      this.rootInitialized = false
+      await this.ensureRoot()
+      return this.tryAcquireOnce(lockPath, arrivedAt)
+    }
+  }
+
+  private async tryAcquireOnce(
     lockPath: string,
     arrivedAt: number,
   ): Promise<CrossProcessTurnLease | undefined> {

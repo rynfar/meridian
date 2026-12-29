@@ -586,3 +586,68 @@ describe("cross-process turn coordinator: locks without a readable owner", () =>
     }
   }, 20_000)
 })
+
+describe("CrossProcessTurnCoordinator root caching and disabled mode", () => {
+  test("caches initializeRoot() across acquires and recovers automatically on ENOENT", async () => {
+    const { existsSync } = await import("node:fs")
+    const { stat } = await import("node:fs/promises")
+    const { locks } = await makeFiles()
+    const coordinator = new CrossProcessTurnCoordinator(locks, {
+      acquireTimeoutMs: 5_000,
+      staleAfterMs: 1_000,
+      heartbeatIntervalMs: 200,
+      retryDelayMs: 10,
+    })
+
+    const first = await coordinator.acquire("session:cached-root")
+    await first.release()
+    expect(existsSync(locks)).toBe(true)
+    expect((await stat(locks)).mode & 0o777).toBe(0o700)
+
+    // Change root permissions; a cached initializeRoot() must NOT re-run chmod
+    // on the hot path.
+    await chmod(locks, 0o755)
+    const second = await coordinator.acquire("session:cached-root")
+    await second.release()
+    expect((await stat(locks)).mode & 0o777).toBe(0o755)
+
+    // If the root directory is deleted externally, the next acquire recovers on
+    // ENOENT by re-running initializeRoot() and restoring 0o700.
+    await rm(locks, { recursive: true, force: true })
+    expect(existsSync(locks)).toBe(false)
+    const third = await coordinator.acquire("session:cached-root")
+    await third.release()
+    expect(existsSync(locks)).toBe(true)
+    expect((await stat(locks)).mode & 0o777).toBe(0o700)
+  })
+
+  test("disabled mode skips all filesystem operations while honoring AbortSignal", async () => {
+    const { existsSync } = await import("node:fs")
+    const { locks } = await makeFiles()
+    const root = join(dirname(locks), "never-created-turn-locks")
+    const coordinator = new CrossProcessTurnCoordinator(root, { disabled: true })
+
+    expect(coordinator.isHeld("session:single-instance")).toBe(false)
+    const lease = await coordinator.acquire("session:single-instance")
+    expect(lease.waitedMs).toBe(0)
+    lease.stopHeartbeat?.()
+    await lease.release()
+
+    const idleLease = await coordinator.tryAcquireIdle("session:single-instance")
+    expect(idleLease).toBeDefined()
+    expect(idleLease!.waitedMs).toBe(0)
+    idleLease!.stopHeartbeat?.()
+    await idleLease!.release()
+
+    expect(existsSync(root)).toBe(false)
+
+    const aborted = new AbortController()
+    aborted.abort("cancelled")
+    const err = await coordinator.acquire("session:single-instance", aborted.signal).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(err).toBeDefined()
+    expect((err as Error).name).toBe("AbortError")
+  })
+})

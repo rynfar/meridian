@@ -1056,9 +1056,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // created for. Work a response leaves running (fork abandonment, the sweep
   // after it) must not follow a later setSessionStoreDir into another store.
   const sessionStoreDir = getSessionStoreDir()
+  const disableCrossProcessTurnLocks = envBool("DISABLE_CROSS_PROCESS_TURN_LOCKS")
+  if (disableCrossProcessTurnLocks && !envBool("QUIET")) {
+    console.error("[PROXY] Cross-process turn locks disabled via MERIDIAN_DISABLE_CROSS_PROCESS_TURN_LOCKS (in-process SessionTurnCoordinator remains active)")
+  }
   const crossProcessSessionTurns = new CrossProcessTurnCoordinator(
     join(sessionStoreDir, "turn-locks"),
     {
+      disabled: disableCrossProcessTurnLocks,
       acquireTimeoutMs: Math.max(
         1_000,
         envInt("SESSION_TURN_ACQUIRE_TIMEOUT_MS", SESSION_TURN_MAX_HOLD_MS + 30_000),
