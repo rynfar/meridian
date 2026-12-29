@@ -95,23 +95,82 @@ const CLEANUP_INTERVAL = 1000
 const SUMMARY_MAX_ROWS = 100_000
 
 /**
- * How long a write waits for another connection's write lock. libsql's own
- * default is zero, so a row recorded while anything else writes the file - a
- * second process importing history, an operator's sqlite3 - fails at once and
- * is dropped, and a migration below fails as if its column already existed.
- * The driver is synchronous, so the wait blocks the event loop: long enough
- * for another connection's ordinary transaction. This cap applies to each
- * write, including diagnostic logs; a held lock can therefore stall every
- * stream for one second per attempted write and still drop that write.
+ * Keep the synchronous SQLite lock wait short so telemetry never stalls the
+ * proxy event loop for a full second when another connection holds a lock
+ * (for example an external reader in DELETE journal mode or an import).
+ * Failed flushes stay buffered in memory and retry on the next tick.
  */
-const BUSY_TIMEOUT_MS = 1000
+const DEFAULT_BUSY_TIMEOUT_MS = 50
+const DEFAULT_FLUSH_INTERVAL_MS = 1_000
+const DEFAULT_FLUSH_BATCH_SIZE = 200
+const DEFAULT_MAX_PENDING_METRICS = 4_096
+const DEFAULT_MAX_PENDING_LOGS = 8_192
+const DEFAULT_CLEANUP_BATCH_LIMIT = 5_000
+const DEFAULT_CLEANUP_CHUNK_PAUSE_MS = 250
+const DEFAULT_WARN_RATE_LIMIT_MS = 30_000
 
-function initializeDatabase(db: Database.Database): void {
-  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`)
+export interface SqliteTelemetryOptions {
+  /** SQLite busy_timeout in milliseconds. Defaults to 50ms. */
+  busyTimeoutMs?: number
+  /** Periodic flush cadence in milliseconds. Defaults to 1000ms. */
+  flushIntervalMs?: number
+  /** Trigger an immediate async flush once pending rows reach this count. */
+  flushBatchSize?: number
+  /** Maximum buffered metrics before dropping oldest entries. */
+  maxPendingMetrics?: number
+  /** Maximum buffered diagnostic logs before dropping oldest entries. */
+  maxPendingLogs?: number
+  /** Maximum rows deleted per table in one cleanup step. */
+  cleanupBatchLimit?: number
+  /** Pause between chunked cleanup steps when more expired rows remain. */
+  cleanupChunkPauseMs?: number
+  /** Minimum interval between repeated warning logs of the same kind. */
+  warnRateLimitMs?: number
+}
+
+export interface TelemetryFlushResult {
+  flushedMetrics: number
+  flushedLogs: number
+  busy: boolean
+}
+
+export interface TelemetryCleanupResult {
+  deletedMetrics: number
+  deletedLogs: number
+  hasMore: boolean
+}
+
+export interface TelemetryBufferStats {
+  pendingMetrics: number
+  pendingLogs: number
+  droppedMetrics: number
+  droppedLogs: number
+  busyFlushCount: number
+}
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const record = err as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown }
+  if (typeof record.code === "string" && (record.code.startsWith("SQLITE_BUSY") || record.code === "SQLITE_LOCKED")) {
+    return true
+  }
+  if (record.errcode === 5 || record.errcode === 6) return true
+  if (typeof record.errstr === "string" && /locked|busy/i.test(record.errstr)) return true
+  if (typeof record.message === "string" && /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(record.message)) {
+    return true
+  }
+  return false
+}
+
+function initializeDatabase(db: Database.Database, busyTimeoutMs: number): void {
+  db.pragma(`busy_timeout = ${busyTimeoutMs}`)
   try {
+    // Keep DELETE journal mode (#1677): WAL mode triggered the upstream
+    // SQLite WAL-reset bug. Write throughput is handled by batched transactions
+    // rather than switching back to WAL.
     db.pragma("journal_mode = DELETE")
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error
+    if (!isSqliteBusyError(error)) throw error
   }
   db.pragma("synchronous = NORMAL")
   db.exec(METRICS_SCHEMA)
@@ -123,21 +182,98 @@ function initializeDatabase(db: Database.Database): void {
   }
 }
 
-class SqliteTelemetryStore implements ITelemetryStore {
-  private db: Database.Database
-  private retentionMs: number
-  private retentionDays: number
-  private insertCount = 0
-  private insertStmt: Database.Statement
-  private countStmt: Database.Statement
-  private oldestStmt: Database.Statement
+function metricToParams(metric: RequestMetric): Record<string, unknown> {
+  return {
+    requestId: metric.requestId,
+    timestamp: metric.timestamp,
+    adapter: metric.adapter ?? null,
+    requestSource: metric.requestSource ?? null,
+    model: metric.model,
+    requestModel: metric.requestModel ?? null,
+    resolvedModel: metric.resolvedModel ?? null,
+    mode: metric.mode,
+    isResume: metric.isResume ? 1 : 0,
+    isPassthrough: metric.isPassthrough ? 1 : 0,
+    lineageType: metric.lineageType ?? null,
+    hasDeferredTools: metric.hasDeferredTools ? 1 : metric.hasDeferredTools === false ? 0 : null,
+    deferredToolCount: metric.deferredToolCount ?? null,
+    toolCount: metric.toolCount ?? null,
+    discoveredTools: metric.discoveredTools ? JSON.stringify(metric.discoveredTools) : null,
+    sessionDiscoveredCount: metric.sessionDiscoveredCount ?? null,
+    messageCount: metric.messageCount ?? null,
+    sdkSessionId: metric.sdkSessionId ?? null,
+    status: metric.status,
+    queueWaitMs: metric.queueWaitMs,
+    sessionQueueWaitMs: metric.sessionQueueWaitMs ?? 0,
+    sdkQueueWaitMs: metric.sdkQueueWaitMs ?? 0,
+    proxyOverheadMs: metric.proxyOverheadMs,
+    ttfbMs: metric.ttfbMs ?? null,
+    upstreamDurationMs: metric.upstreamDurationMs,
+    totalDurationMs: metric.totalDurationMs,
+    contentBlocks: metric.contentBlocks,
+    textEvents: metric.textEvents,
+    error: metric.error ?? null,
+    inputTokens: metric.inputTokens ?? null,
+    outputTokens: metric.outputTokens ?? null,
+    cacheReadInputTokens: metric.cacheReadInputTokens ?? null,
+    cacheCreationInputTokens: metric.cacheCreationInputTokens ?? null,
+    cacheHitRate: metric.cacheHitRate ?? null,
+    profileId: metric.profileId ?? null,
+    // JSON text; the common clean case stays NULL.
+    envelopeViolations: metric.envelopeViolations && metric.envelopeViolations.length > 0
+      ? JSON.stringify(metric.envelopeViolations)
+      : null,
+    routeKind: metric.routeKind ?? null,
+    routeGroupId: metric.routeGroupId ?? null,
+    routeAttempt: metric.routeAttempt ?? null,
+    routeRefusedBucket: metric.routeRefusedBucket ?? null,
+    reasoningOutputTokens: metric.reasoningOutputTokens ?? null,
+    fallbackFromModel: metric.fallbackFromModel ?? null,
+  }
+}
 
-  constructor(db: Database.Database, retentionDays: number, private readonly dbPath: string) {
-    this.db = db
-    this.retentionDays = retentionDays
+class TelemetryWriteBuffer {
+  private pendingMetrics: RequestMetric[] = []
+  private pendingLogs: DiagnosticLog[] = []
+  private droppedMetrics = 0
+  private droppedLogs = 0
+  private busyFlushCount = 0
+  private persistedMetricsSinceCleanup = 0
+  private closed = false
+
+  private flushTimer: ReturnType<typeof setInterval> | null = null
+  private immediateFlushTimer: ReturnType<typeof setTimeout> | null = null
+  private cleanupTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly lastWarnAt = new Map<string, number>()
+
+  private readonly insertMetricStmt: Database.Statement
+  private readonly insertLogStmt: Database.Statement
+  private readonly deleteMetricsChunkStmt: Database.Statement
+  private readonly deleteLogsChunkStmt: Database.Statement
+
+  private readonly flushBatchSize: number
+  private readonly maxPendingMetrics: number
+  private readonly maxPendingLogs: number
+  private readonly cleanupBatchLimit: number
+  private readonly cleanupChunkPauseMs: number
+  private readonly warnRateLimitMs: number
+  private readonly retentionMs: number
+
+  constructor(
+    private readonly db: Database.Database,
+    retentionDays: number,
+    options: SqliteTelemetryOptions = {},
+  ) {
     this.retentionMs = retentionDays * 24 * 60 * 60 * 1000
+    const flushIntervalMs = Math.max(10, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS)
+    this.flushBatchSize = Math.max(1, options.flushBatchSize ?? DEFAULT_FLUSH_BATCH_SIZE)
+    this.maxPendingMetrics = Math.max(1, options.maxPendingMetrics ?? DEFAULT_MAX_PENDING_METRICS)
+    this.maxPendingLogs = Math.max(1, options.maxPendingLogs ?? DEFAULT_MAX_PENDING_LOGS)
+    this.cleanupBatchLimit = Math.max(1, options.cleanupBatchLimit ?? DEFAULT_CLEANUP_BATCH_LIMIT)
+    this.cleanupChunkPauseMs = Math.max(1, options.cleanupChunkPauseMs ?? DEFAULT_CLEANUP_CHUNK_PAUSE_MS)
+    this.warnRateLimitMs = Math.max(0, options.warnRateLimitMs ?? DEFAULT_WARN_RATE_LIMIT_MS)
 
-    this.insertStmt = db.prepare(`
+    this.insertMetricStmt = db.prepare(`
       INSERT INTO metrics (
         request_id, timestamp, adapter, request_source, model, request_model, resolved_model, mode,
         is_resume, is_passthrough, lineage_type,
@@ -163,6 +299,289 @@ class SqliteTelemetryStore implements ITelemetryStore {
       )
     `)
 
+    this.insertLogStmt = db.prepare(`
+      INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message)
+      VALUES (@timestamp, @level, @category, @requestId, @message)
+    `)
+
+    // Uses idx_metrics_ts / idx_logs_ts as covering index scans (id is rowid)
+    // so each chunk only touches up to cleanupBatchLimit rows.
+    this.deleteMetricsChunkStmt = db.prepare(`
+      DELETE FROM metrics WHERE id IN (
+        SELECT id FROM metrics WHERE timestamp < ? ORDER BY timestamp ASC LIMIT ?
+      )
+    `)
+
+    this.deleteLogsChunkStmt = db.prepare(`
+      DELETE FROM diagnostic_logs WHERE id IN (
+        SELECT id FROM diagnostic_logs WHERE timestamp < ? ORDER BY timestamp ASC LIMIT ?
+      )
+    `)
+
+    this.flushTimer = setInterval(() => {
+      this.flush()
+    }, flushIntervalMs)
+    this.flushTimer.unref()
+  }
+
+  enqueueMetric(metric: RequestMetric): void {
+    if (this.closed) {
+      this.droppedMetrics++
+      return
+    }
+    if (this.pendingMetrics.length >= this.maxPendingMetrics) {
+      this.pendingMetrics.shift()
+      this.droppedMetrics++
+      this.warnRateLimited(
+        "overflow-metrics",
+        `[telemetry] Pending metrics queue full (${this.maxPendingMetrics}); dropped oldest metric (total dropped: ${this.droppedMetrics})`,
+      )
+    }
+    this.pendingMetrics.push(metric)
+    this.maybeScheduleImmediateFlush()
+  }
+
+  enqueueLog(entry: DiagnosticLog): void {
+    if (this.closed) {
+      this.droppedLogs++
+      return
+    }
+    if (this.pendingLogs.length >= this.maxPendingLogs) {
+      this.pendingLogs.shift()
+      this.droppedLogs++
+      this.warnRateLimited(
+        "overflow-logs",
+        `[telemetry] Pending diagnostic log queue full (${this.maxPendingLogs}); dropped oldest log (total dropped: ${this.droppedLogs})`,
+      )
+    }
+    this.pendingLogs.push(entry)
+    this.maybeScheduleImmediateFlush()
+  }
+
+  findLatestPendingForSession(sdkSessionId: string): RequestMetric | undefined {
+    let best: RequestMetric | undefined
+    for (let i = this.pendingMetrics.length - 1; i >= 0; i--) {
+      const m = this.pendingMetrics[i]!
+      if (m.sdkSessionId !== sdkSessionId) continue
+      if (m.error !== null && m.error !== undefined) continue
+      if (m.requestSource === CACHE_KEEPALIVE_REQUEST_SOURCE) continue
+      if (!best || m.timestamp > best.timestamp) {
+        best = m
+      }
+    }
+    return best
+  }
+
+  clearMetrics(): void {
+    this.pendingMetrics.length = 0
+  }
+
+  clearLogs(): void {
+    this.pendingLogs.length = 0
+  }
+
+  stats(): TelemetryBufferStats {
+    return {
+      pendingMetrics: this.pendingMetrics.length,
+      pendingLogs: this.pendingLogs.length,
+      droppedMetrics: this.droppedMetrics,
+      droppedLogs: this.droppedLogs,
+      busyFlushCount: this.busyFlushCount,
+    }
+  }
+
+  flush(): TelemetryFlushResult {
+    if (this.immediateFlushTimer) {
+      clearTimeout(this.immediateFlushTimer)
+      this.immediateFlushTimer = null
+    }
+    if (this.closed || (this.pendingMetrics.length === 0 && this.pendingLogs.length === 0)) {
+      return { flushedMetrics: 0, flushedLogs: 0, busy: false }
+    }
+
+    const metricsBatch = this.pendingMetrics.splice(0, this.pendingMetrics.length)
+    const logsBatch = this.pendingLogs.splice(0, this.pendingLogs.length)
+
+    try {
+      this.db.exec("BEGIN IMMEDIATE")
+      for (const metric of metricsBatch) {
+        this.insertMetricStmt.run(metricToParams(metric))
+      }
+      for (const entry of logsBatch) {
+        this.insertLogStmt.run({
+          timestamp: entry.timestamp,
+          level: entry.level,
+          category: entry.category,
+          requestId: entry.requestId ?? null,
+          message: entry.message,
+        })
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      if (this.db.inTransaction) {
+        try { this.db.exec("ROLLBACK") } catch { /* ignore */ }
+      }
+      if (isSqliteBusyError(err)) {
+        this.requeueMetrics(metricsBatch)
+        this.requeueLogs(logsBatch)
+        this.busyFlushCount++
+        this.warnRateLimited(
+          "busy",
+          `[telemetry] SQLite busy during batch flush (${metricsBatch.length} metrics, ${logsBatch.length} logs deferred; pending=${this.pendingMetrics.length}/${this.pendingLogs.length})`,
+        )
+        return { flushedMetrics: 0, flushedLogs: 0, busy: true }
+      }
+      this.droppedMetrics += metricsBatch.length
+      this.droppedLogs += logsBatch.length
+      this.warnRateLimited(
+        "write-error",
+        `[telemetry] SQLite batch flush failed, dropping ${metricsBatch.length} metrics and ${logsBatch.length} logs: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return { flushedMetrics: 0, flushedLogs: 0, busy: false }
+    }
+
+    this.persistedMetricsSinceCleanup += metricsBatch.length
+    if (this.persistedMetricsSinceCleanup >= CLEANUP_INTERVAL) {
+      this.persistedMetricsSinceCleanup %= CLEANUP_INTERVAL
+      this.scheduleCleanup(0)
+    }
+
+    return {
+      flushedMetrics: metricsBatch.length,
+      flushedLogs: logsBatch.length,
+      busy: false,
+    }
+  }
+
+  cleanupStep(flushFirst = false): TelemetryCleanupResult {
+    if (this.closed) return { deletedMetrics: 0, deletedLogs: 0, hasMore: false }
+    if (flushFirst) this.flush()
+
+    const cutoff = Date.now() - this.retentionMs
+    let deletedMetrics = 0
+    let deletedLogs = 0
+    try {
+      this.db.exec("BEGIN IMMEDIATE")
+      deletedMetrics = Number(this.deleteMetricsChunkStmt.run(cutoff, this.cleanupBatchLimit).changes ?? 0)
+      deletedLogs = Number(this.deleteLogsChunkStmt.run(cutoff, this.cleanupBatchLimit).changes ?? 0)
+      this.db.exec("COMMIT")
+    } catch (err) {
+      if (this.db.inTransaction) {
+        try { this.db.exec("ROLLBACK") } catch { /* ignore */ }
+      }
+      if (isSqliteBusyError(err)) {
+        this.warnRateLimited("cleanup-busy", "[telemetry] SQLite busy during chunked cleanup; deferring next chunk")
+        this.scheduleCleanup(this.cleanupChunkPauseMs)
+        return { deletedMetrics: 0, deletedLogs: 0, hasMore: true }
+      }
+      this.warnRateLimited(
+        "cleanup-error",
+        `[telemetry] SQLite cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return { deletedMetrics: 0, deletedLogs: 0, hasMore: false }
+    }
+
+    const hasMore = deletedMetrics >= this.cleanupBatchLimit || deletedLogs >= this.cleanupBatchLimit
+    if (hasMore) {
+      this.scheduleCleanup(this.cleanupChunkPauseMs)
+    }
+    return { deletedMetrics, deletedLogs, hasMore }
+  }
+
+  close(): void {
+    if (this.closed) return
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer)
+      this.flushTimer = null
+    }
+    if (this.immediateFlushTimer) {
+      clearTimeout(this.immediateFlushTimer)
+      this.immediateFlushTimer = null
+    }
+    if (this.cleanupTimer) {
+      clearTimeout(this.cleanupTimer)
+      this.cleanupTimer = null
+    }
+    this.flush()
+    this.closed = true
+    try { this.db.close() } catch { /* ignore */ }
+  }
+
+  private maybeScheduleImmediateFlush(): void {
+    if (this.closed || this.immediateFlushTimer) return
+    if (this.pendingMetrics.length + this.pendingLogs.length < this.flushBatchSize) return
+    this.immediateFlushTimer = setTimeout(() => {
+      this.immediateFlushTimer = null
+      this.flush()
+    }, 0)
+    this.immediateFlushTimer.unref()
+  }
+
+  private scheduleCleanup(delayMs: number): void {
+    if (this.closed || this.cleanupTimer) return
+    this.cleanupTimer = setTimeout(() => {
+      this.cleanupTimer = null
+      this.cleanupStep(false)
+    }, delayMs)
+    this.cleanupTimer.unref()
+  }
+
+  private requeueMetrics(batch: RequestMetric[]): void {
+    if (batch.length === 0) return
+    const combined = batch.concat(this.pendingMetrics)
+    if (combined.length > this.maxPendingMetrics) {
+      const overflow = combined.length - this.maxPendingMetrics
+      this.droppedMetrics += overflow
+      this.pendingMetrics = combined.slice(overflow)
+      this.warnRateLimited(
+        "overflow-metrics",
+        `[telemetry] Pending metrics queue overflowed while retrying busy DB; dropped ${overflow} oldest metrics (total dropped: ${this.droppedMetrics})`,
+      )
+    } else {
+      this.pendingMetrics = combined
+    }
+  }
+
+  private requeueLogs(batch: DiagnosticLog[]): void {
+    if (batch.length === 0) return
+    const combined = batch.concat(this.pendingLogs)
+    if (combined.length > this.maxPendingLogs) {
+      const overflow = combined.length - this.maxPendingLogs
+      this.droppedLogs += overflow
+      this.pendingLogs = combined.slice(overflow)
+      this.warnRateLimited(
+        "overflow-logs",
+        `[telemetry] Pending diagnostic log queue overflowed while retrying busy DB; dropped ${overflow} oldest logs (total dropped: ${this.droppedLogs})`,
+      )
+    } else {
+      this.pendingLogs = combined
+    }
+  }
+
+  private warnRateLimited(key: string, message: string): void {
+    const now = Date.now()
+    const prev = this.lastWarnAt.get(key)
+    if (prev !== undefined && now - prev < this.warnRateLimitMs) return
+    this.lastWarnAt.set(key, now)
+    console.warn(message)
+  }
+}
+
+class SqliteTelemetryStore implements ITelemetryStore {
+  private db: Database.Database
+  private retentionDays: number
+  private countStmt: Database.Statement
+  private oldestStmt: Database.Statement
+
+  constructor(
+    db: Database.Database,
+    retentionDays: number,
+    private readonly dbPath: string,
+    private readonly buffer: TelemetryWriteBuffer,
+  ) {
+    this.db = db
+    this.retentionDays = retentionDays
+
     this.countStmt = db.prepare("SELECT COUNT(*) as cnt FROM metrics")
     // Served by idx_metrics_ts, so this stays a b-tree seek rather than the
     // table scan a MIN() over an unindexed column would be.
@@ -170,64 +589,11 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   record(metric: RequestMetric): void {
-    try {
-      this.insertStmt.run({
-        requestId: metric.requestId,
-        timestamp: metric.timestamp,
-        adapter: metric.adapter ?? null,
-        requestSource: metric.requestSource ?? null,
-        model: metric.model,
-        requestModel: metric.requestModel ?? null,
-        resolvedModel: metric.resolvedModel ?? null,
-        mode: metric.mode,
-        isResume: metric.isResume ? 1 : 0,
-        isPassthrough: metric.isPassthrough ? 1 : 0,
-        lineageType: metric.lineageType ?? null,
-        hasDeferredTools: metric.hasDeferredTools ? 1 : metric.hasDeferredTools === false ? 0 : null,
-        deferredToolCount: metric.deferredToolCount ?? null,
-        toolCount: metric.toolCount ?? null,
-        discoveredTools: metric.discoveredTools ? JSON.stringify(metric.discoveredTools) : null,
-        sessionDiscoveredCount: metric.sessionDiscoveredCount ?? null,
-        messageCount: metric.messageCount ?? null,
-        sdkSessionId: metric.sdkSessionId ?? null,
-        status: metric.status,
-        queueWaitMs: metric.queueWaitMs,
-        sessionQueueWaitMs: metric.sessionQueueWaitMs ?? 0,
-        sdkQueueWaitMs: metric.sdkQueueWaitMs ?? 0,
-        proxyOverheadMs: metric.proxyOverheadMs,
-        ttfbMs: metric.ttfbMs ?? null,
-        upstreamDurationMs: metric.upstreamDurationMs,
-        totalDurationMs: metric.totalDurationMs,
-        contentBlocks: metric.contentBlocks,
-        textEvents: metric.textEvents,
-        error: metric.error ?? null,
-        inputTokens: metric.inputTokens ?? null,
-        outputTokens: metric.outputTokens ?? null,
-        cacheReadInputTokens: metric.cacheReadInputTokens ?? null,
-        cacheCreationInputTokens: metric.cacheCreationInputTokens ?? null,
-        cacheHitRate: metric.cacheHitRate ?? null,
-        profileId: metric.profileId ?? null,
-        // JSON text; the common clean case stays NULL.
-        envelopeViolations: metric.envelopeViolations && metric.envelopeViolations.length > 0
-          ? JSON.stringify(metric.envelopeViolations)
-          : null,
-        routeKind: metric.routeKind ?? null,
-        routeGroupId: metric.routeGroupId ?? null,
-        routeAttempt: metric.routeAttempt ?? null,
-        routeRefusedBucket: metric.routeRefusedBucket ?? null,
-        reasoningOutputTokens: metric.reasoningOutputTokens ?? null,
-        fallbackFromModel: metric.fallbackFromModel ?? null,
-      })
-    } catch (err) {
-      console.error("[telemetry] SQLite write failed, skipping:", err)
-      return
-    }
-    if (++this.insertCount % CLEANUP_INTERVAL === 0) {
-      this.cleanup()
-    }
+    this.buffer.enqueueMetric(metric)
   }
 
   get size(): number {
+    this.buffer.flush()
     try {
       return (this.countStmt.get() as { cnt: number }).cnt
     } catch {
@@ -236,6 +602,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   describe(): TelemetryRetention {
+    this.buffer.flush()
     let oldestTimestamp: number | null = null
     try {
       oldestTimestamp = (this.oldestStmt.get() as { oldest: number | null }).oldest ?? null
@@ -250,8 +617,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
     }
   }
 
-  /** Database plus its write-ahead log, which after a busy hour and before a
-   *  checkpoint holds a real share of the bytes on disk. */
+  /** Database plus any journal/WAL sidecar present on disk. */
   private fileBytes(): number | undefined {
     let total: number | undefined
     for (const suffix of ["", "-wal"]) {
@@ -263,6 +629,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   getRecent(options: { limit?: number; since?: number; until?: number; model?: string } = {}): RequestMetric[] {
+    this.buffer.flush()
     const { limit = 50, since, until, model } = options
     const conditions: string[] = []
     const params: Record<string, unknown> = { limit }
@@ -291,7 +658,14 @@ class SqliteTelemetryStore implements ITelemetryStore {
     }
   }
 
+  /**
+   * Hot-path lookup called during request handling. Checks the in-memory write
+   * buffer first so a locked database never stalls inference, and falls back to
+   * a read-only indexed query without triggering a synchronous flush.
+   */
   getLastForSession(sdkSessionId: string): RequestMetric | undefined {
+    const buffered = this.buffer.findLatestPendingForSession(sdkSessionId)
+    if (buffered) return buffered
     try {
       const row = this.db.prepare(
         `SELECT * FROM metrics WHERE sdk_session_id = ? AND error IS NULL
@@ -315,6 +689,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   summarizeCost(windowMs: number = 60 * 60 * 1000): TelemetryCostSummary {
+    this.buffer.flush()
     const now = Date.now()
     const since = now - windowMs
     const overrides = getPricingOverrides()
@@ -380,47 +755,31 @@ class SqliteTelemetryStore implements ITelemetryStore {
   }
 
   clear(): void {
+    this.buffer.clearMetrics()
     try {
       this.db.exec("DELETE FROM metrics")
     } catch { /* ignore */ }
   }
 
-  cleanup(): void {
-    try {
-      const cutoff = Date.now() - this.retentionMs
-      this.db.prepare("DELETE FROM metrics WHERE timestamp < ?").run(cutoff)
-      this.db.prepare("DELETE FROM diagnostic_logs WHERE timestamp < ?").run(cutoff)
-      this.db.pragma("wal_checkpoint(TRUNCATE)")
-    } catch (err) {
-      console.error("[telemetry] SQLite cleanup failed:", err)
-    }
+  cleanup(): TelemetryCleanupResult {
+    return this.buffer.cleanupStep(true)
   }
 }
 
 class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
-  private db: Database.Database
-  private insertStmt: Database.Statement
-
-  constructor(db: Database.Database) {
-    this.db = db
-    this.insertStmt = db.prepare(`
-      INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message)
-      VALUES (@timestamp, @level, @category, @requestId, @message)
-    `)
-  }
+  constructor(
+    private readonly db: Database.Database,
+    private readonly buffer: TelemetryWriteBuffer,
+  ) {}
 
   log(entry: Omit<DiagnosticLog, "timestamp">): void {
-    try {
-      this.insertStmt.run({
-        timestamp: Date.now(),
-        level: entry.level,
-        category: entry.category,
-        requestId: entry.requestId ?? null,
-        message: entry.message,
-      })
-    } catch (err) {
-      console.error("[telemetry] SQLite log write failed:", err)
-    }
+    this.buffer.enqueueLog({
+      timestamp: Date.now(),
+      level: entry.level,
+      category: entry.category,
+      requestId: entry.requestId,
+      message: entry.message,
+    })
   }
 
   session(message: string, requestId?: string): void {
@@ -436,6 +795,7 @@ class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
   }
 
   getRecent(options: { limit?: number; since?: number; category?: string } = {}): DiagnosticLog[] {
+    this.buffer.flush()
     const { limit = 100, since, category } = options
     const conditions: string[] = []
     const params: Record<string, unknown> = { limit }
@@ -467,6 +827,7 @@ class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
   }
 
   clear(): void {
+    this.buffer.clearLogs()
     try {
       this.db.exec("DELETE FROM diagnostic_logs")
     } catch { /* ignore */ }
@@ -530,14 +891,22 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
   }
 }
 
-export function createSqliteStores(dbPath: string, retentionDays: number) {
+export function createSqliteStores(
+  dbPath: string,
+  retentionDays: number,
+  options: SqliteTelemetryOptions = {},
+) {
+  const busyTimeoutMs = Math.max(1, options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS)
   const db = new Database(dbPath)
   try {
-    initializeDatabase(db)
+    initializeDatabase(db, busyTimeoutMs)
+    const buffer = new TelemetryWriteBuffer(db, retentionDays, options)
     return {
-      telemetry: new SqliteTelemetryStore(db, retentionDays, dbPath) as ITelemetryStore,
-      diagnostics: new SqliteDiagnosticLogStore(db) as IDiagnosticLogStore,
-      close: () => { try { db.close() } catch { /* ignore */ } },
+      telemetry: new SqliteTelemetryStore(db, retentionDays, dbPath, buffer) as ITelemetryStore,
+      diagnostics: new SqliteDiagnosticLogStore(db, buffer) as IDiagnosticLogStore,
+      flush: () => buffer.flush(),
+      stats: () => buffer.stats(),
+      close: () => buffer.close(),
     }
   } catch (error) {
     db.close()

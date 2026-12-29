@@ -93,6 +93,7 @@ export function telemetryEnvSources(): Record<"telemetryPersist" | "telemetryRet
 function createStores(): {
   telemetry: ITelemetryStore
   diagnostics: IDiagnosticLogStore
+  flush: () => void
   /** Null while persisting: SQLite diagnostics are bounded by retention, not
    *  by a ring, so there is no capacity to report. */
   diagnosticLogCapacity: number | null
@@ -102,6 +103,7 @@ function createStores(): {
     return {
       telemetry: new MemoryTelemetryStore(wanted.telemetrySize),
       diagnostics: new MemoryDiagnosticLogStore(wanted.diagnosticLogSize),
+      flush: () => {},
       diagnosticLogCapacity: wanted.diagnosticLogSize,
     }
   }
@@ -113,7 +115,12 @@ function createStores(): {
     if (!envBool("QUIET")) {
       console.error(`[telemetry] SQLite persistence enabled: ${dbPath} (${retention}d retention)`)
     }
-    return { telemetry: stores.telemetry, diagnostics: stores.diagnostics, diagnosticLogCapacity: null }
+    return {
+      telemetry: stores.telemetry,
+      diagnostics: stores.diagnostics,
+      flush: () => { stores.flush() },
+      diagnosticLogCapacity: null,
+    }
   } catch (err) {
     // This catch covers the whole setup, not just the import: a bad
     // MERIDIAN_TELEMETRY_DB path, a directory that cannot be created, a file
@@ -126,6 +133,7 @@ function createStores(): {
     return {
       telemetry: new MemoryTelemetryStore(wanted.telemetrySize),
       diagnostics: new MemoryDiagnosticLogStore(wanted.diagnosticLogSize),
+      flush: () => {},
       diagnosticLogCapacity: wanted.diagnosticLogSize,
     }
   }
@@ -135,6 +143,16 @@ const stores = createStores()
 
 export const telemetryStore: ITelemetryStore = stores.telemetry
 export const diagnosticLog: IDiagnosticLogStore = stores.diagnostics
+
+/**
+ * Flush any buffered telemetry metrics and diagnostic logs to disk.
+ * Safe no-op for in-memory stores.
+ */
+export function flushTelemetry(): void {
+  stores.flush()
+}
+
+process.once("beforeExit", flushTelemetry)
 
 /**
  * Entries the running diagnostic ring holds, null when persisting.

@@ -337,23 +337,32 @@ describe("SqliteTelemetryStore error handling", () => {
 })
 
 describe("SqliteTelemetryStore beside another writer", () => {
-  it("gives up on a held lock and records normally after its release", () => {
+  it("does not block record() on a held lock, fails flush fast, and persists once released", () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "meridian-test-"))
     const dbPath = join(tmpDir, "held.db")
-    const stores = createSqliteStores(dbPath, 7)
+    const stores = createSqliteStores(dbPath, 7, { flushIntervalMs: 60_000, busyTimeoutMs: 50 })
     const writer = new Database(dbPath)
     try {
       writer.exec("BEGIN IMMEDIATE")
-      const start = performance.now()
+      const recordStart = performance.now()
       stores.telemetry.record(makeMetric({ requestId: "held" }))
-      const elapsed = performance.now() - start
-      expect(elapsed).toBeGreaterThanOrEqual(750)
-      expect(elapsed).toBeLessThan(3000)
+      const recordElapsed = performance.now() - recordStart
+      expect(recordElapsed).toBeLessThan(50)
+
+      const flushStart = performance.now()
+      const flushResult = stores.flush()
+      const flushElapsed = performance.now() - flushStart
+      expect(flushResult.busy).toBe(true)
+      expect(flushElapsed).toBeLessThan(300)
+      expect(stores.stats().pendingMetrics).toBe(1)
       expect(stores.telemetry.size).toBe(0)
 
       writer.exec("ROLLBACK")
       stores.telemetry.record(makeMetric({ requestId: "released" }))
-      expect(stores.telemetry.getRecent().map(m => m.requestId)).toEqual(["released"])
+      const recent = stores.telemetry.getRecent().map(m => m.requestId)
+      expect(recent).toHaveLength(2)
+      expect(new Set(recent)).toEqual(new Set(["held", "released"]))
+      expect(stores.stats().pendingMetrics).toBe(0)
     } finally {
       writer.close()
       stores.close()
@@ -745,4 +754,173 @@ describe("SqliteTelemetryStore — memory-store parity for newer fields", () => 
       reopened.close()
     }
   }, 30_000)
+})
+
+describe("SqliteTelemetryStore buffered batching and chunked cleanup", () => {
+  it("batches metrics and diagnostic logs in memory and flushes on interval", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-batch-"))
+    const dbPath = join(tmpDir, "batch.db")
+    const stores = createSqliteStores(dbPath, 7, { flushIntervalMs: 60, flushBatchSize: 100 })
+    const reader = new Database(dbPath)
+    try {
+      stores.telemetry.record(makeMetric({ requestId: "b1" }))
+      stores.telemetry.record(makeMetric({ requestId: "b2" }))
+      stores.telemetry.record(makeMetric({ requestId: "b3" }))
+      stores.diagnostics.session("log-1")
+      stores.diagnostics.error("log-2")
+
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM metrics").get() as { cnt: number }).cnt).toBe(0)
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM diagnostic_logs").get() as { cnt: number }).cnt).toBe(0)
+
+      await Bun.sleep(160)
+
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM metrics").get() as { cnt: number }).cnt).toBe(3)
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM diagnostic_logs").get() as { cnt: number }).cnt).toBe(2)
+      expect(stores.stats().pendingMetrics).toBe(0)
+      expect(stores.stats().pendingLogs).toBe(0)
+    } finally {
+      reader.close()
+      stores.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("flushes promptly when pending queue hits flushBatchSize", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-threshold-"))
+    const dbPath = join(tmpDir, "threshold.db")
+    const stores = createSqliteStores(dbPath, 7, { flushIntervalMs: 60_000, flushBatchSize: 5 })
+    const reader = new Database(dbPath)
+    try {
+      for (let i = 0; i < 5; i++) {
+        stores.telemetry.record(makeMetric({ requestId: `t-${i}` }))
+      }
+      await Bun.sleep(60)
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM metrics").get() as { cnt: number }).cnt).toBe(5)
+    } finally {
+      reader.close()
+      stores.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("flushes buffered metrics and logs on graceful close()", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-shutdown-"))
+    const dbPath = join(tmpDir, "shutdown.db")
+    const stores = createSqliteStores(dbPath, 7, { flushIntervalMs: 60_000, flushBatchSize: 1000 })
+    stores.telemetry.record(makeMetric({ requestId: "s1" }))
+    stores.telemetry.record(makeMetric({ requestId: "s2" }))
+    stores.diagnostics.session("d1")
+    stores.diagnostics.error("d2")
+    stores.close()
+
+    const reader = new Database(dbPath)
+    try {
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM metrics").get() as { cnt: number }).cnt).toBe(2)
+      expect((reader.prepare("SELECT COUNT(*) as cnt FROM diagnostic_logs").get() as { cnt: number }).cnt).toBe(2)
+    } finally {
+      reader.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("caps pending queues by dropping oldest rows and tracking drop counters", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-cap-"))
+    const dbPath = join(tmpDir, "cap.db")
+    const stores = createSqliteStores(dbPath, 7, {
+      flushIntervalMs: 60_000,
+      flushBatchSize: 1000,
+      maxPendingMetrics: 3,
+      maxPendingLogs: 2,
+    })
+    try {
+      for (let i = 1; i <= 5; i++) {
+        stores.telemetry.record(makeMetric({ requestId: `m${i}`, timestamp: 1000 + i }))
+      }
+      for (let i = 1; i <= 4; i++) {
+        stores.diagnostics.session(`l${i}`)
+      }
+
+      const beforeFlush = stores.stats()
+      expect(beforeFlush.pendingMetrics).toBe(3)
+      expect(beforeFlush.droppedMetrics).toBe(2)
+      expect(beforeFlush.pendingLogs).toBe(2)
+      expect(beforeFlush.droppedLogs).toBe(2)
+
+      expect(stores.telemetry.getRecent({ limit: 10 }).map(m => m.requestId)).toEqual(["m5", "m4", "m3"])
+      expect(stores.diagnostics.getRecent({ limit: 10 }).map(l => l.message)).toEqual(["l4", "l3"])
+    } finally {
+      stores.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("getLastForSession serves buffered metrics without blocking on a locked DB", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-hotread-"))
+    const dbPath = join(tmpDir, "hotread.db")
+    const stores = createSqliteStores(dbPath, 7, { flushIntervalMs: 60_000, busyTimeoutMs: 50 })
+    const locker = new Database(dbPath)
+    try {
+      locker.exec("BEGIN EXCLUSIVE")
+      stores.telemetry.record(makeMetric({
+        requestId: "buffered-session-hit",
+        sdkSessionId: "sess-hot-1",
+        inputTokens: 777,
+      }))
+      const start = performance.now()
+      const hit = stores.telemetry.getLastForSession("sess-hot-1")
+      const elapsed = performance.now() - start
+      expect(elapsed).toBeLessThan(20)
+      expect(hit?.requestId).toBe("buffered-session-hit")
+      expect(hit?.inputTokens).toBe(777)
+      locker.exec("ROLLBACK")
+    } finally {
+      locker.close()
+      stores.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("deletes expired rows in LIMIT-bounded chunks and drains remaining chunks asynchronously", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "meridian-chunk-cleanup-"))
+    const dbPath = join(tmpDir, "chunk.db")
+    const stores = createSqliteStores(dbPath, 1, {
+      flushIntervalMs: 60_000,
+      cleanupBatchLimit: 3,
+      cleanupChunkPauseMs: 25,
+    })
+    try {
+      const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000
+      const now = Date.now()
+      for (let i = 0; i < 7; i++) {
+        stores.telemetry.record(makeMetric({ requestId: `old-${i}`, timestamp: twoDaysAgo + i }))
+      }
+      stores.telemetry.record(makeMetric({ requestId: "fresh", timestamp: now }))
+      stores.flush()
+
+      const seed = new Database(dbPath)
+      try {
+        seed.exec("BEGIN IMMEDIATE")
+        const stmt = seed.prepare(
+          "INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message) VALUES (?, 'info', 'session', NULL, ?)"
+        )
+        for (let i = 0; i < 7; i++) stmt.run(twoDaysAgo + i, `old-log-${i}`)
+        stmt.run(now, "fresh-log")
+        seed.exec("COMMIT")
+      } finally {
+        seed.close()
+      }
+
+      const firstChunk = (stores.telemetry as any).cleanup()
+      expect(firstChunk).toEqual({ deletedMetrics: 3, deletedLogs: 3, hasMore: true })
+      expect(stores.telemetry.size).toBe(5)
+
+      await Bun.sleep(200)
+
+      expect(stores.telemetry.getRecent({ limit: 100 }).map(m => m.requestId)).toEqual(["fresh"])
+      expect(stores.diagnostics.getRecent({ limit: 100 }).map(l => l.message)).toEqual(["fresh-log"])
+    } finally {
+      stores.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })
