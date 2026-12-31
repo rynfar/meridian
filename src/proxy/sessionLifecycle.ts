@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
 import { spawn, spawnSync } from "node:child_process"
-import { realpathSync, statSync } from "node:fs"
 import {
   chmod,
   link,
@@ -29,6 +28,7 @@ export type { TranscriptLocator, TranscriptResourceState } from "./session/bookk
 import { lifecycleLockQueue } from "./session/lifecycleLockQueue"
 import { activeLifecycleBackend } from "./session/bookkeeping/lifecycleBackend"
 import { deletionChildClosure } from "./session/deletionChildClosure"
+import { otherNodeExecutable, resolveNodeExecutable } from "./session/nodeExecutable"
 import { ownSessionDeletionWork, trackSessionDeletionCleanup } from "./session/deletionCleanup"
 export { setSessionLifecycleBackendForTest } from "./session/bookkeeping/lifecycleBackend"
 import {
@@ -1138,7 +1138,42 @@ async function waitForDeletionClosure(
   }
 }
 
-async function deleteWithSdkChild(
+/** A deletion child's first output. Without it, none of its script ran. */
+const DELETION_CHILD_STARTED = "meridian-deletion-child-started\n"
+const DELETION_CHILD_ANNOUNCES = `process.stdout.write(${JSON.stringify(DELETION_CHILD_STARTED)});`
+
+interface DeletionChildLaunch {
+  readonly node: string
+  /** Set when the child has ended and never ran its script. */
+  diedUnstarted: boolean
+}
+
+/**
+ * Runs a deletion child, and once more with another Node when the first ended
+ * before it ran any of its script: an upgrade can leave the resolved binary in
+ * place and take away a library it needs. The first child is joined by then.
+ */
+async function withStartingNode<T>(run: (launch: DeletionChildLaunch) => Promise<T>): Promise<T> {
+  const first: DeletionChildLaunch = { node: getSessionGcNodeExecutable(), diedUnstarted: false }
+  const outcome = await run(first).then((value) => () => value, (error: unknown) => (): T => { throw error })
+  const other = first.diedUnstarted ? otherNodeExecutable(first.node) : null
+  if (other === null) return outcome()
+  console.error(`[sessionLifecycle] ${first.node} no longer runs; deleting with ${other}`)
+  return run({ node: other, diedUnstarted: false })
+}
+
+function deleteWithSdkChild(...args: LaunchArguments<typeof launchSdkDeletion>): Promise<void> {
+  return withStartingNode((launch) => launchSdkDeletion(launch, ...args))
+}
+
+function deleteBatchWithSdkChild(...args: LaunchArguments<typeof launchSdkBatchDeletion>): Promise<BatchDeletionResult> {
+  return withStartingNode((launch) => launchSdkBatchDeletion(launch, ...args))
+}
+
+type LaunchArguments<Launch> = Launch extends (launch: DeletionChildLaunch, ...args: infer Args) => unknown ? Args : never
+
+async function launchSdkDeletion(
+  launch: DeletionChildLaunch,
   locator: TranscriptLocator,
   deletionToken: string,
   timeoutMs: number,
@@ -1162,6 +1197,7 @@ async function deleteWithSdkChild(
     if (!hasCode(error, "ENOENT")) throw error
   })
   const script = `
+${DELETION_CHILD_ANNOUNCES}
 const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
@@ -1197,7 +1233,7 @@ try {
   process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
 }
 `
-  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+  const child = spawn(launch.node, ["--input-type=module", "--eval", script], {
     env: {
       ...process.env,
       CLAUDE_CONFIG_DIR: locator.configDir,
@@ -1348,7 +1384,7 @@ try {
       )
     }
     if (status.code !== 0) {
-      throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output)}`)
+      throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output.replace(DELETION_CHILD_STARTED, ""))}`)
     }
   } finally {
     if (timer) clearTimeout(timer)
@@ -1370,13 +1406,15 @@ try {
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
+    launch.diedUnstarted = joined && processGroupId !== undefined && !output.includes(DELETION_CHILD_STARTED)
     if (unjoined) {
       throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
     }
   }
 }
 
-async function deleteBatchWithSdkChild(
+async function launchSdkBatchDeletion(
+  launch: DeletionChildLaunch,
   configDir: string,
   items: readonly BatchDeletionItem[],
   timeoutMs: number,
@@ -1411,6 +1449,7 @@ async function deleteBatchWithSdkChild(
   // so long paths across 32 items cannot hit ARG_MAX / env limits and a parent
   // crash leaves no extra residue inside deletion-gates/.
   const script = `
+${DELETION_CHILD_ANNOUNCES}
 const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
@@ -1456,7 +1495,7 @@ for (const item of batch) {
   }
 }
 `
-  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+  const child = spawn(launch.node, ["--input-type=module", "--eval", script], {
     env: {
       ...process.env,
       CLAUDE_CONFIG_DIR: configDir,
@@ -1775,7 +1814,7 @@ for (const item of batch) {
     if (status?.code !== 0) {
       return {
         verdicts,
-        failure: new Error(`session deletion batch child exited ${status?.code ?? status?.signal}: ${clipChildOutput(stderr || stdout)}`),
+        failure: new Error(`session deletion batch child exited ${status?.code ?? status?.signal}: ${clipChildOutput(stderr || stdout.replace(DELETION_CHILD_STARTED, ""))}`),
       }
     }
     for (const item of items) {
@@ -1804,6 +1843,7 @@ for (const item of batch) {
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
+    launch.diedUnstarted = joined && processGroupId !== undefined && !stdout.includes(DELETION_CHILD_STARTED)
     if (unjoined) {
       throw new DeletionStillRunningError("session deletion child, pipes or process group remain unjoined")
     }
@@ -2464,38 +2504,9 @@ function isNotFoundError(error: unknown, sessionId: string): boolean {
   return errorMessage(error).includes(sessionAbsentPhrase(sessionId))
 }
 
-/** Resolve a real Node runtime even when Meridian itself is bundled under Bun. */
-let sessionGcNodeExecutable: string | undefined
-
 export function getSessionGcNodeExecutable(): string {
-  if (typeof process.versions.bun !== "string") return process.execPath
-  if (sessionGcNodeExecutable) {
-    try {
-      statSync(sessionGcNodeExecutable)
-      return sessionGcNodeExecutable
-    } catch (cause) {
-      if (!hasCode(cause, "ENOENT")) throw deletionLaunchError("cannot inspect cached Node executable for session deletion", cause)
-    }
-  }
-
-  // PATH may select a version-manager shim rather than Node. Volta on Windows
-  // loses multiline --eval arguments, and its PID identifies the shim instead
-  // of the executor we need to fence. Use a short single-line probe, then spawn
-  // the actual Node binary directly. Cache only successful resolutions.
-  const probe = spawnSync("node", ["-p", "process.execPath"], {
-    encoding: "utf8",
-    timeout: 5_000,
-    maxBuffer: 16 * 1024,
-    windowsHide: true,
-  })
-  const executable = probe.stdout?.trim()
-  if (probe.error) throw deletionLaunchError("cannot resolve Node executable for session deletion", probe.error)
-  if (probe.status !== 0 || !executable || !isAbsolute(executable)) {
-    throw new SessionLifecycleError("cannot resolve Node executable for session deletion")
-  }
   try {
-    sessionGcNodeExecutable = realpathSync(executable)
-    return sessionGcNodeExecutable
+    return resolveNodeExecutable()
   } catch (cause) {
     throw deletionLaunchError("cannot resolve Node executable for session deletion", cause)
   }

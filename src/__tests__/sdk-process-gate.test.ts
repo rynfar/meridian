@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import * as childProcess from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs"
 import { open, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { createSdkProcessGate, getSdkGateNodeExecutable } from "../proxy/session/sdkProcessGate"
 import * as processIncarnation from "../proxy/session/processIncarnation"
 import { captureProcessIncarnation, type ProcessIncarnation } from "../proxy/session/processIncarnation"
@@ -40,6 +40,36 @@ describe("SDK process gate", () => {
       expect(basename(executable).toLowerCase()).toMatch(/^node(?:\.exe)?$/)
     }
   })
+
+  // Only the Windows wrapper runs under Node. The cached one is replaced by a
+  // program that ends at once, as a Node with a missing library does.
+  it.if(process.platform === "win32")("opens with the Node on PATH when the cached one no longer runs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
+    roots.push(root)
+    const node = getSdkGateNodeExecutable()
+    const oldNode = join(root, "old", "node.exe")
+    mkdirSync(dirname(oldNode))
+    copyFileSync(node, oldNode)
+    const script = `
+      import { copyFileSync } from "node:fs"
+      import { createSdkProcessGate, getSdkGateNodeExecutable } from ${JSON.stringify(join(import.meta.dir, "..", "proxy", "session", "sdkProcessGate"))}
+      const before = getSdkGateNodeExecutable()
+      copyFileSync(process.env.SystemRoot + "\\\\System32\\\\where.exe", before)
+      process.env.PATH = process.env.NEXT_PATH
+      const gate = await createSdkProcessGate(${JSON.stringify(join(root, "gates"))}, async () => {})
+      console.log(JSON.stringify({ before, after: getSdkGateNodeExecutable(), closed: await gate.closeAndJoin() }))
+    `
+    // The rest of PATH stays: identifying a process needs PowerShell.
+    const { Path, PATH = Path, ...env } = process.env
+    const child = Bun.spawnSync([process.execPath, "-e", script], {
+      env: { ...env, PATH: `${dirname(oldNode)};${PATH}`, NEXT_PATH: `${dirname(node)};${PATH}` }, stdout: "pipe", stderr: "pipe", timeout: 50_000,
+    })
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+    const { before, after, closed } = JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")
+    expect(before.toLowerCase()).toBe(realpathSync(oldNode).toLowerCase())
+    expect(after.toLowerCase()).toBe(node.toLowerCase())
+    expect(closed).toBe(true)
+  }, 60_000)
 
   it("persists the exact wrapper incarnation before opening the child command", async () => {
     const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
