@@ -2,12 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   rmSync,
 } from "node:fs"
 import { open, rename, rm, type FileHandle } from "node:fs/promises"
 import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import type {
   SpawnedProcess,
   SpawnOptions,
@@ -97,8 +99,15 @@ function asSpawnedProcess(child: ChildProcess, killOwned: (signal: NodeJS.Signal
   } as SpawnedProcess
 }
 
+interface GatePaths {
+  readonly gatePath: string
+  readonly cancelPath: string
+  /** The Windows wrapper's sign that it runs: a Node an upgrade broke can take a while to end without ever running it. */
+  readonly startedPath: string
+}
+
 /** `node` runs the Windows wrapper; null selects the POSIX one, which needs none. */
-function spawnGateWrapper(node: string | null, gatePath: string, cancelPath: string): ChildProcess {
+function spawnGateWrapper(node: string | null, { gatePath, cancelPath, startedPath }: GatePaths): ChildProcess {
   if (node === null) {
     const wrapper = String.raw`
 gate=$1
@@ -121,9 +130,10 @@ exit $?
   // exact child settles. A cancel request terminates the child handle rather
   // than killing the wrapper first.
   const wrapper = String.raw`
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
+writeFileSync(process.env.MERIDIAN_SDK_STARTED_PATH, "");
 const gate = process.env.MERIDIAN_SDK_GATE_PATH;
 const cancel = process.env.MERIDIAN_SDK_CANCEL_PATH;
 const gateDeadline = Date.now() + 60_000;
@@ -159,10 +169,21 @@ process.exit(status.code ?? (status.signal ? 1 : 0));
       ...process.env,
       MERIDIAN_SDK_GATE_PATH: gatePath,
       MERIDIAN_SDK_CANCEL_PATH: cancelPath,
+      MERIDIAN_SDK_STARTED_PATH: startedPath,
     },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   })
+}
+
+/** A wrapper this slow to start is taken as it is, as one was before it said so. */
+const WRAPPER_START_WAIT_MS = 10_000
+
+/** Waits until the Windows wrapper runs or has ended. */
+async function startOrEnd(startedPath: string, ended: () => boolean): Promise<void> {
+  const deadline = performance.now() + WRAPPER_START_WAIT_MS
+  while (!existsSync(startedPath) && !ended() && performance.now() < deadline) await delay(10)
+  rmSync(startedPath, { force: true })
 }
 
 async function waitForExit(exited: Promise<void>, timeoutMs: number): Promise<boolean> {
@@ -217,7 +238,8 @@ async function openSdkProcessGate(
   const token = `${process.pid}-${randomUUID()}`
   const gatePath = join(root, `${token}.gate`)
   const cancelPath = join(root, `${token}.cancel`)
-  const child = spawnGateWrapper(node, gatePath, cancelPath)
+  const startedPath = join(root, `${token}.started`)
+  const child = spawnGateWrapper(node, { gatePath, cancelPath, startedPath })
   const recoverableAfterCrash = process.platform !== "win32"
   const killOwned = (signal: NodeJS.Signals): void => {
     if (process.platform === "win32") {
@@ -256,6 +278,7 @@ async function openSdkProcessGate(
     if (!child.pid) throw new Error("SDK gate process has no PID")
     // Awaited: other requests stream while the wrapper is probed.
     const executor = await captureProcessIncarnationAsync(child.pid)
+    if (node !== null) await startOrEnd(startedPath, () => hasClosed || child.exitCode !== null || child.signalCode !== null)
     // The event loop ran during the probe, so a wrapper that died meanwhile
     // may already be reaped and its pid reused: the capture could then
     // describe another process. Node records the exit when it reaps.
@@ -321,6 +344,7 @@ async function openSdkProcessGate(
         const cleanup = (): void => {
           rmSync(gatePath, { force: true })
           rmSync(cancelPath, { force: true })
+          rmSync(startedPath, { force: true })
         }
         if (publicationSettled) {
           cleanup()
@@ -340,6 +364,7 @@ async function openSdkProcessGate(
     await waitForExit(exited, 2_000)
     rmSync(gatePath, { force: true })
     rmSync(cancelPath, { force: true })
+    rmSync(startedPath, { force: true })
     throw error
   }
 }

@@ -6,7 +6,7 @@
  * because the resolved path is module state.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -39,12 +39,20 @@ kill -ABRT $$
 const realNode = () => dirname(Bun.which("node")!)
 const lines = (name: string) => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8").trim().split("\n") : []
 
-/** Resolves Node on `before`, then deletes with `after` on PATH. */
+/**
+ * Resolves Node while the folder on PATH leads to `before`, then deletes once
+ * it leads to `after`. PATH itself stays, as it does in a running process when
+ * Node is upgraded; Bun 1.3 looks programs up in the PATH it started with.
+ */
 function deleteAfterUpgrade(before: string, after: string, kind: "single" | "batch") {
+  const bin = join(root, "bin")
+  symlinkSync(before, bin)
   const script = `
+    import { symlinkSync, unlinkSync } from "node:fs"
     import { getSessionGcNodeExecutable, sessionDeletionRuntime } from ${JSON.stringify(LIFECYCLE)}
     getSessionGcNodeExecutable()
-    process.env.PATH = ${JSON.stringify(after)} + ":/usr/bin:/bin"
+    unlinkSync(${JSON.stringify(bin)})
+    symlinkSync(${JSON.stringify(after)}, ${JSON.stringify(bin)})
     const options = { storeDir: ${JSON.stringify(join(root, "store"))}, sdkModuleUrl: ${JSON.stringify(pathToFileURL(join(root, "sdk.mjs")).href)} }
     const configDir = ${JSON.stringify(root)}
     let bound = 0
@@ -57,7 +65,7 @@ function deleteAfterUpgrade(before: string, after: string, kind: "single" | "bat
     console.log(JSON.stringify({ outcome, bound }))
   `
   const child = Bun.spawnSync([process.execPath, "-e", script], {
-    cwd: join(import.meta.dir, "..", ".."), env: { ...process.env, PATH: `${before}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 25_000,
+    cwd: join(import.meta.dir, "..", ".."), env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 25_000,
   })
   expect(child.exitCode, child.stderr.toString()).toBe(0)
   return JSON.parse(child.stdout.toString().trim().split("\n").at(-1)!) as { outcome: string; bound: number }
