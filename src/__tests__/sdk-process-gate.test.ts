@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import * as childProcess from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { open, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { createSdkProcessGate, getSdkGateNodeExecutable } from "../proxy/session/sdkProcessGate"
 import * as processIncarnation from "../proxy/session/processIncarnation"
 import { captureProcessIncarnation, type ProcessIncarnation } from "../proxy/session/processIncarnation"
@@ -40,6 +40,51 @@ describe("SDK process gate", () => {
       expect(basename(executable).toLowerCase()).toMatch(/^node(?:\.exe)?$/)
     }
   })
+
+  // Only the Windows wrapper runs under Node. The cached one is replaced by a
+  // program that ends at once, as a Node with a missing library does. PATH
+  // stays and what it leads to changes, as in an upgrade under a running
+  // process; Bun 1.3 looks programs up in the PATH it started with.
+  // Identifying a process takes PowerShell half a second or more, so one that
+  // lives longer is still there by then and must not pass for a wrapper.
+  it.if(process.platform === "win32").each(["at once", "after three seconds"])("opens with the Node on PATH when the cached one no longer runs, ending %s", async (ending) => {
+    const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
+    roots.push(root)
+    const node = getSdkGateNodeExecutable()
+    const oldNode = join(root, "old", "node.exe")
+    mkdirSync(dirname(oldNode))
+    copyFileSync(node, oldNode)
+    let broken = join(process.env.SystemRoot!, "System32", "where.exe")
+    if (ending !== "at once") {
+      broken = join(root, "slow.exe")
+      writeFileSync(join(root, "slow.ts"), "await Bun.sleep(3_000); process.exit(1)")
+      const build = Bun.spawnSync([process.execPath, "build", "--compile", join(root, "slow.ts"), "--outfile", broken], { stdout: "pipe", stderr: "pipe" })
+      expect(build.exitCode, build.stderr.toString()).toBe(0)
+    }
+    const bin = join(root, "bin")
+    symlinkSync(dirname(oldNode), bin, "junction")
+    const script = `
+      import { copyFileSync, renameSync, symlinkSync } from "node:fs"
+      import { createSdkProcessGate, getSdkGateNodeExecutable } from ${JSON.stringify(join(import.meta.dir, "..", "proxy", "session", "sdkProcessGate"))}
+      const before = getSdkGateNodeExecutable()
+      copyFileSync(${JSON.stringify(broken)}, before)
+      renameSync(${JSON.stringify(bin)}, ${JSON.stringify(`${bin}-before`)})
+      symlinkSync(${JSON.stringify(dirname(node))}, ${JSON.stringify(bin)}, "junction")
+      const gate = await createSdkProcessGate(${JSON.stringify(join(root, "gates"))}, async () => {})
+      console.log(JSON.stringify({ before, after: getSdkGateNodeExecutable(), closed: await gate.closeAndJoin() }))
+    `
+    // The rest of PATH stays: identifying a process needs PowerShell.
+    const { Path, PATH = Path, ...env } = process.env
+    const child = Bun.spawnSync([process.execPath, "-e", script], {
+      env: { ...env, PATH: `${bin};${PATH}` }, stdout: "pipe", stderr: "pipe", timeout: 50_000,
+    })
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+    const { before, after, closed } = JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "")
+    expect(before.toLowerCase()).toBe(realpathSync(oldNode).toLowerCase())
+    expect(after.toLowerCase()).toBe(node.toLowerCase())
+    expect(closed).toBe(true)
+    expect(readdirSync(join(root, "gates"))).toEqual([])
+  }, 60_000)
 
   it("persists the exact wrapper incarnation before opening the child command", async () => {
     const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))

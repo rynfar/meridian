@@ -95,6 +95,7 @@ Code: `src/proxy/session/`, plus `sessionStore.ts`, `sessionLifecycle.ts` and
   → *Decisions*), but a cleanup started elsewhere in the root can still retire
   one by age, after which the conversation replays (see `architecture` →
   *Transcript publication lifetime*).
+- Under Bun, Meridian-run transcript GC caches the real Node executable and resolves it again if it has disappeared, or if a deletion child ended before it ran any of its script, as one does whose binary an upgrade left behind without its libraries. The same deletion then starts once more, only with a different executable, and only after the first child and its pipes have closed. Permission or other resolution errors are recorded for retry rather than selecting a different executable. A child launch without a PID is a retryable launch failure only after the original child and pipes close; otherwise the deletion claim stays fenced.
 
 Detailed contracts live in [`architecture`](../../../ARCHITECTURE.md): *Session
 Management*, *Lineage Verification*, *SQLite bookkeeping boundary*, *Transcript

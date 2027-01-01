@@ -1,18 +1,20 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
-  realpathSync,
   rmSync,
 } from "node:fs"
 import { open, rename, rm, type FileHandle } from "node:fs/promises"
-import { isAbsolute, join } from "node:path"
+import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import type {
   SpawnedProcess,
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk"
+import { otherNodeExecutable, resolveNodeExecutable } from "./nodeExecutable"
 import {
   captureProcessIncarnationAsync,
   type ProcessIncarnation,
@@ -27,25 +29,12 @@ export interface SdkProcessGate {
   closeAndJoin(timeoutMs?: number): Promise<boolean>
 }
 
-let sdkGateNodeExecutable: string | undefined
-
-/** Resolve Node itself when an embedded Bun host exposes its own binary as process.execPath. */
 export function getSdkGateNodeExecutable(): string {
-  if (typeof process.versions.bun !== "string") return process.execPath
-  if (sdkGateNodeExecutable) return sdkGateNodeExecutable
-
-  const probe = spawnSync("node", ["-p", "process.execPath"], {
-    encoding: "utf8",
-    timeout: 5_000,
-    maxBuffer: 16 * 1024,
-    windowsHide: true,
-  })
-  const executable = probe.stdout?.trim()
-  if (probe.error || probe.status !== 0 || !executable || !isAbsolute(executable)) {
-    throw new Error("cannot resolve Node executable for SDK process gate")
+  try {
+    return resolveNodeExecutable()
+  } catch (cause) {
+    throw new Error("cannot resolve Node executable for SDK process gate", { cause })
   }
-  sdkGateNodeExecutable = realpathSync(executable)
-  return sdkGateNodeExecutable
 }
 
 function shellQuote(value: string): string {
@@ -110,8 +99,16 @@ function asSpawnedProcess(child: ChildProcess, killOwned: (signal: NodeJS.Signal
   } as SpawnedProcess
 }
 
-function spawnGateWrapper(gatePath: string, cancelPath: string): ChildProcess {
-  if (process.platform !== "win32") {
+interface GatePaths {
+  readonly gatePath: string
+  readonly cancelPath: string
+  /** The Windows wrapper's sign that it runs: a Node an upgrade broke can take a while to end without ever running it. */
+  readonly startedPath: string
+}
+
+/** `node` runs the Windows wrapper; null selects the POSIX one, which needs none. */
+function spawnGateWrapper(node: string | null, { gatePath, cancelPath, startedPath }: GatePaths): ChildProcess {
+  if (node === null) {
     const wrapper = String.raw`
 gate=$1
 remaining=6000
@@ -133,9 +130,10 @@ exit $?
   // exact child settles. A cancel request terminates the child handle rather
   // than killing the wrapper first.
   const wrapper = String.raw`
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
+writeFileSync(process.env.MERIDIAN_SDK_STARTED_PATH, "");
 const gate = process.env.MERIDIAN_SDK_GATE_PATH;
 const cancel = process.env.MERIDIAN_SDK_CANCEL_PATH;
 const gateDeadline = Date.now() + 60_000;
@@ -166,15 +164,26 @@ const status = await new Promise((resolve) => {
 clearInterval(cancellation);
 process.exit(status.code ?? (status.signal ? 1 : 0));
 `
-  return spawn(getSdkGateNodeExecutable(), ["--input-type=module", "--eval", wrapper], {
+  return spawn(node, ["--input-type=module", "--eval", wrapper], {
     env: {
       ...process.env,
       MERIDIAN_SDK_GATE_PATH: gatePath,
       MERIDIAN_SDK_CANCEL_PATH: cancelPath,
+      MERIDIAN_SDK_STARTED_PATH: startedPath,
     },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   })
+}
+
+/** A wrapper this slow to start is taken as it is, as one was before it said so. */
+const WRAPPER_START_WAIT_MS = 10_000
+
+/** Waits until the Windows wrapper runs or has ended. */
+async function startOrEnd(startedPath: string, ended: () => boolean): Promise<void> {
+  const deadline = performance.now() + WRAPPER_START_WAIT_MS
+  while (!existsSync(startedPath) && !ended() && performance.now() < deadline) await delay(10)
+  rmSync(startedPath, { force: true })
 }
 
 async function waitForExit(exited: Promise<void>, timeoutMs: number): Promise<boolean> {
@@ -202,11 +211,35 @@ export async function createSdkProcessGate(
   attachExecutor: (executor: ProcessIncarnation, recoverableAfterCrash: boolean) => Promise<void>,
   onStderr?: (data: string) => void,
 ): Promise<SdkProcessGate> {
+  if (process.platform !== "win32") return openSdkProcessGate(null, root, attachExecutor, onStderr)
+  const node = getSdkGateNodeExecutable()
+  let attaching = false
+  const attach: typeof attachExecutor = (executor, recoverable) => {
+    attaching = true
+    return attachExecutor(executor, recoverable)
+  }
+  try {
+    return await openSdkProcessGate(node, root, attach, onStderr)
+  } catch (error) {
+    const other = attaching ? null : otherNodeExecutable(node)
+    if (other === null) throw error
+    console.error(`[sdkProcessGate] ${node} did not start; using ${other}:`, error)
+    return openSdkProcessGate(other, root, attachExecutor, onStderr)
+  }
+}
+
+async function openSdkProcessGate(
+  node: string | null,
+  root: string,
+  attachExecutor: (executor: ProcessIncarnation, recoverableAfterCrash: boolean) => Promise<void>,
+  onStderr?: (data: string) => void,
+): Promise<SdkProcessGate> {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const token = `${process.pid}-${randomUUID()}`
   const gatePath = join(root, `${token}.gate`)
   const cancelPath = join(root, `${token}.cancel`)
-  const child = spawnGateWrapper(gatePath, cancelPath)
+  const startedPath = join(root, `${token}.started`)
+  const child = spawnGateWrapper(node, { gatePath, cancelPath, startedPath })
   const recoverableAfterCrash = process.platform !== "win32"
   const killOwned = (signal: NodeJS.Signals): void => {
     if (process.platform === "win32") {
@@ -245,6 +278,7 @@ export async function createSdkProcessGate(
     if (!child.pid) throw new Error("SDK gate process has no PID")
     // Awaited: other requests stream while the wrapper is probed.
     const executor = await captureProcessIncarnationAsync(child.pid)
+    if (node !== null) await startOrEnd(startedPath, () => hasClosed || child.exitCode !== null || child.signalCode !== null)
     // The event loop ran during the probe, so a wrapper that died meanwhile
     // may already be reaped and its pid reused: the capture could then
     // describe another process. Node records the exit when it reaps.
@@ -310,6 +344,7 @@ export async function createSdkProcessGate(
         const cleanup = (): void => {
           rmSync(gatePath, { force: true })
           rmSync(cancelPath, { force: true })
+          rmSync(startedPath, { force: true })
         }
         if (publicationSettled) {
           cleanup()
@@ -329,6 +364,7 @@ export async function createSdkProcessGate(
     await waitForExit(exited, 2_000)
     rmSync(gatePath, { force: true })
     rmSync(cancelPath, { force: true })
+    rmSync(startedPath, { force: true })
     throw error
   }
 }
