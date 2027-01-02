@@ -72,6 +72,13 @@ provider service*; public routes and headers are in
 [`api-contract`](../../../.agents/references/api-contract.md); feature status in
 `docs/antigravity-support.md`.
 
+## Quota reporting
+
+The CLI can omit `reset_time` on individual quota buckets. Publish only dated
+windows so provider snapshots carry finite reset timestamps for web and desktop
+clients. An invalid reported reset time fails the refresh and preserves the
+last successful snapshot.
+
 ## Durable state journal
 
 Private libsql state prefers a rollback journal (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Opening the state converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch defers conversion to a later open; other failures reject initialization. The separate single-owner guard is unchanged, so a second Meridian service still cannot open the same `statePath`.
