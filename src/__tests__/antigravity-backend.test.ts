@@ -10,6 +10,7 @@ import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
 import { agResponseScope } from "../proxy/backends/antigravityResponses"
 import { AgState } from "../proxy/backends/antigravityState"
+import { parseProviderSnapshot } from "../telemetry/providerView"
 
 interface TestReply {
   id: string
@@ -868,6 +869,45 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     expect(provider.accounts[0]!.windows[0]).toMatchObject({ group: "Gemini Models", utilization: 0.25 })
     const page = await server.app.fetch(new Request("http://local/providers/view?provider=antigravity"))
     expect(await page.text()).toContain('data-provider-card="antigravity"')
+  })
+
+  it("reports dated quota windows even when agy omits other reset times", async () => {
+    const { runtime, server } = fixture()
+    const resetTime = "2099-01-01T00:00:00Z"
+    runtime.childEnv.AGY_FIXTURE_USAGE = JSON.stringify({ command: { data: { groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-5h", window: "5h", remaining_fraction: 0.75, reset_time: resetTime },
+        { id: "gemini-weekly", window: "7d", remaining_fraction: 0.5, reset_time: resetTime },
+      ] },
+      { name: "Claude/GPT Models", buckets: [
+        { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+        { id: "3p-weekly", window: "7d", remaining_fraction: 1 },
+      ] },
+    ] } } })
+    await runtime.accountQuota()
+
+    const response = await server.app.fetch(new Request("http://local/providers/status"))
+    expect(response.status).toBe(200)
+    const provider = parseProviderSnapshot(await response.json()).providers.find(p => p.id === "antigravity")
+    expect(provider?.status).toBe("healthy")
+    expect(provider?.error).toBeUndefined()
+    expect(provider?.accounts[0]?.windows).toEqual([
+      { type: "gemini-5h", group: "Gemini Models", utilization: 0.25, resetsAt: Date.parse(resetTime) },
+      { type: "gemini-weekly", group: "Gemini Models", utilization: 0.5, resetsAt: Date.parse(resetTime) },
+    ])
+    const page = await server.app.fetch(new Request("http://local/providers/view?provider=antigravity"))
+    expect(await page.text()).toContain("25% used")
+  })
+
+  it("still rejects an invalid reset time reported by agy", async () => {
+    const { runtime } = fixture()
+    runtime.childEnv.AGY_FIXTURE_USAGE = JSON.stringify({ command: { data: { groups: [
+      { name: "Gemini Models", buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.75, reset_time: "invalid-date" }] },
+    ] } } })
+
+    const quota = await runtime.accountQuota()
+    expect(quota.windows).toEqual([])
+    expect(quota.error).toBe("CLI returned an invalid quota reset time")
   })
 
   it("serves the favicon its provider page links", async () => {
